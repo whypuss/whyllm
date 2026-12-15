@@ -1350,6 +1350,7 @@ public class MainActivity extends Activity {
         bubble.setText(text);
         bubble.setTextColor(Color.parseColor("#111827"));
         bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+        bubble.setTextIsSelectable(true);
         bubble.setPadding(dp(16), dp(10), dp(16), dp(10));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.parseColor("#F3F4F6"));
@@ -1375,27 +1376,41 @@ public class MainActivity extends Activity {
         body.setText(text);
         body.setTextColor(Color.parseColor("#111827"));
         body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        body.setOnLongClickListener(v -> {
+        body.setTextIsSelectable(true);
+        box.addView(body);
+
+        // PocketPal 同款底部操作列：[複製圖示] + 算式與耗時
+        LinearLayout metaRow = new LinearLayout(this);
+        metaRow.setOrientation(LinearLayout.HORIZONTAL);
+        metaRow.setGravity(Gravity.CENTER_VERTICAL);
+        metaRow.setPadding(0, dp(6), 0, 0);
+
+        View copyBtn = makeIconButton(new CopyIconDrawable(dpF(1.5f), Color.parseColor("#6B7280")), dp(30));
+        copyBtn.setOnClickListener(v -> {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
                 cm.setPrimaryClip(ClipData.newPlainText("whyllm", body.getText()));
                 Toast.makeText(this, "已複製", Toast.LENGTH_SHORT).show();
             }
-            return true;
         });
-        box.addView(body);
+        LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(dp(30), dp(30));
+        cpLp.leftMargin = -dp(6);
+        cpLp.rightMargin = dp(4);
+        metaRow.addView(copyBtn, cpLp);
 
         TextView metaTv = new TextView(this);
         metaTv.setTextColor(Color.parseColor("#9CA3AF"));
         metaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        metaTv.setPadding(0, dp(4), 0, 0);
+        metaTv.setTextIsSelectable(true);
+        metaTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (meta != null && !meta.isEmpty()) {
             metaTv.setText(meta);
             metaTv.setVisibility(View.VISIBLE);
         } else {
             metaTv.setVisibility(View.GONE);
         }
-        box.addView(metaTv);
+        metaRow.addView(metaTv);
+        box.addView(metaRow);
 
         chatContainer.addView(box);
         scrollToBottom();
@@ -1572,6 +1587,22 @@ public class MainActivity extends Activity {
                 float cos = (float) Math.cos(a), sin = (float) Math.sin(a);
                 c.drawLine(cx + cos * rOut, cy + sin * rOut, cx + cos * rTip, cy + sin * rTip, paint);
             }
+        }
+    }
+
+    private static class CopyIconDrawable extends StrokeIconDrawable {
+        CopyIconDrawable(float strokePx, int color) { super(strokePx, color); }
+        @Override public void draw(Canvas c) {
+            float w = getBounds().width(), h = getBounds().height();
+            float r = w * 0.10f;
+            c.drawRoundRect(new RectF(w * 0.34f, h * 0.34f, w * 0.84f, h * 0.84f), r, r, paint);
+            Path back = new Path();
+            back.moveTo(w * 0.66f, h * 0.34f);
+            back.lineTo(w * 0.66f, h * 0.18f);
+            back.lineTo(w * 0.18f, h * 0.18f);
+            back.lineTo(w * 0.18f, h * 0.66f);
+            back.lineTo(w * 0.34f, h * 0.66f);
+            c.drawPath(back, paint);
         }
     }
 }

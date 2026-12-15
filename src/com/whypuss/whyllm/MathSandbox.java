@@ -144,12 +144,33 @@ public class MathSandbox {
 
         double parsePower() {
             double base = parsePrimary();
+            while (isPostfixPercent()) {
+                eat('%');
+                base *= 0.01;
+            }
             if (eat('^')) {
                 double exp = parseUnary();
                 if (Math.abs(exp) > 100) throw new IllegalArgumentException("exp too large");
                 return Math.pow(base, exp);
             }
             return base;
+        }
+
+        boolean isPostfixPercent() {
+            int save = pos;
+            skipWs();
+            if (pos >= s.length() || s.charAt(pos) != '%') {
+                pos = save;
+                return false;
+            }
+            pos++;
+            skipWs();
+            boolean startsRightOperand = pos < s.length() && (
+                Character.isDigit(s.charAt(pos)) || Character.isLetter(s.charAt(pos))
+                    || s.charAt(pos) == '(' || s.charAt(pos) == '.'
+            );
+            pos = save;
+            return !startsRightOperand;
         }
 
         double parsePrimary() {
