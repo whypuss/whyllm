@@ -27,6 +27,7 @@ aapt2 link \
 # 3. 編譯 Java 原始碼
 javac --release 11 -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" \
   "$APP_DIR/src/com/whypuss/whyllm/SafeTensorsLoader.java" \
+  "$APP_DIR/src/com/whypuss/whyllm/GenerationConfig.java" \
   "$APP_DIR/src/com/whypuss/whyllm/Tokenizer2048.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MathSandbox.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MicroAddEngine.java" \

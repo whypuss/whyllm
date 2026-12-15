@@ -1,8 +1,10 @@
 package com.whypuss.whyllm;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 
 /**
  * 純 Java WhyLLM-Math-5M 推論引擎（含 KV Cache，零外部 ML 框架）：
@@ -102,6 +104,11 @@ public class WhyLLMMath5MEngine {
     }
 
     public synchronized SolveResult solve(String question) {
+        return solve(question, GenerationConfig.defaults());
+    }
+
+    public synchronized SolveResult solve(String question, GenerationConfig cfg) {
+        if (cfg == null) cfg = GenerationConfig.defaults();
         String langTag = detectLangTag(question);
         String prompt = langTag + "<q>" + question.trim() + "</q><calc>";
         int[] promptIds = tokenizer.encode(prompt, true, false);
@@ -118,13 +125,14 @@ public class WhyLLMMath5MEngine {
             pos++;
         }
 
+        Random rng = (cfg.seed >= 0) ? new Random(cfg.seed) : new Random();
         List<Integer> genIds = new ArrayList<>();
-        int maxNew = 56;
+        int maxNew = Math.max(8, Math.min(cfg.nPredict, MAX_SEQ - pos));
         int calcEndId = 6; // </calc>
         int ansEndId = 8;  // </ans>
 
         for (int step = 0; step < maxNew && pos < MAX_SEQ; step++) {
-            int nextId = argmax(logits);
+            int nextId = sampleNextToken(logits, genIds, cfg, rng);
             genIds.add(nextId);
             if (nextId == tokenizer.eosId || nextId == ansEndId) break;
             // 一旦產出 </calc> 就已足夠交給沙盒 100% 精算，立即提前結束加速 2 倍！
@@ -143,6 +151,83 @@ public class WhyLLMMath5MEngine {
         String sandboxAns = MathSandbox.evalCalc(calcExpr);
 
         return new SolveResult(calcExpr, sandboxAns, directAns, genIds.size());
+    }
+
+    private int sampleNextToken(float[] rawLogits, List<Integer> history, GenerationConfig cfg, Random rng) {
+        float[] logits = Arrays.copyOf(rawLogits, rawLogits.length);
+
+        // 1. Repeat / Frequency / Presence Penalty over last N generated tokens
+        if (cfg.penaltyLastN > 0 && !history.isEmpty()
+            && (cfg.penaltyRepeat > 1.0001f || cfg.penaltyFreq > 0.0001f || cfg.penaltyPresent > 0.0001f)) {
+            int start = Math.max(0, history.size() - cfg.penaltyLastN);
+            int[] counts = new int[VOCAB_SIZE];
+            for (int i = start; i < history.size(); i++) {
+                int tid = history.get(i);
+                if (tid >= 0 && tid < VOCAB_SIZE) counts[tid]++;
+            }
+            for (int tid = 0; tid < VOCAB_SIZE; tid++) {
+                int c = counts[tid];
+                if (c > 0) {
+                    if (cfg.penaltyRepeat > 1.0001f) {
+                        logits[tid] = (logits[tid] > 0f) ? (logits[tid] / cfg.penaltyRepeat) : (logits[tid] * cfg.penaltyRepeat);
+                    }
+                    logits[tid] -= cfg.penaltyFreq * c + cfg.penaltyPresent;
+                }
+            }
+        }
+
+        // 2. Temperature <= 0 -> 確定性貪婪解碼
+        if (cfg.temperature <= 0.001f) {
+            return argmax(logits);
+        }
+
+        // 3. Softmax with temperature
+        float invT = 1.0f / cfg.temperature;
+        float maxL = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < VOCAB_SIZE; i++) {
+            logits[i] *= invT;
+            if (logits[i] > maxL) maxL = logits[i];
+        }
+        float[] probs = new float[VOCAB_SIZE];
+        float sum = 0f;
+        float maxProb = 0f;
+        for (int i = 0; i < VOCAB_SIZE; i++) {
+            float p = (float) Math.exp(logits[i] - maxL);
+            probs[i] = p;
+            sum += p;
+            if (p > maxProb) maxProb = p;
+        }
+        float invSum = 1f / sum;
+        maxProb *= invSum;
+        for (int i = 0; i < VOCAB_SIZE; i++) probs[i] *= invSum;
+
+        // 4. Min-P filter + Top-K + Top-P
+        float minThreshold = cfg.minP * maxProb;
+        Integer[] order = new Integer[VOCAB_SIZE];
+        for (int i = 0; i < VOCAB_SIZE; i++) order[i] = i;
+        Arrays.sort(order, (a, b) -> Float.compare(probs[b], probs[a]));
+
+        int kLimit = Math.max(1, Math.min(cfg.topK, VOCAB_SIZE));
+        float cum = 0f;
+        int keep = 0;
+        for (int i = 0; i < kLimit; i++) {
+            int tid = order[i];
+            float p = probs[tid];
+            if (i > 0 && p < minThreshold) break;
+            cum += p;
+            keep++;
+            if (cum >= cfg.topP) break;
+        }
+        if (keep <= 1) return order[0];
+
+        float r = rng.nextFloat() * cum;
+        float acc = 0f;
+        for (int i = 0; i < keep; i++) {
+            int tid = order[i];
+            acc += probs[tid];
+            if (acc >= r) return tid;
+        }
+        return order[keep - 1];
     }
 
     private float[] forwardToken(int tokenId, int pos, float[][] kCache, float[][] vCache, boolean computeLogits) {

@@ -1,6 +1,7 @@
 package com.whypuss.whyllm;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -20,6 +21,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -27,12 +29,14 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -108,6 +112,7 @@ public class MainActivity extends Activity {
 
     // State
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private GenerationConfig genConfig = GenerationConfig.defaults();
     private Tokenizer2048 tokenizer2048;
     private MicroAddEngine microAddEngine;
     private WhyLLMMath5MEngine math5mEngine;
@@ -125,6 +130,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         try {
+            genConfig = GenerationConfig.load(getSharedPreferences(PREFS_NAME, MODE_PRIVATE));
             buildUI();
             setupLightSystemBars();
             loadBundledTokenizer();
@@ -566,6 +572,14 @@ public class MainActivity extends Activity {
                 closeDrawer();
             }
         ));
+        drawerPanel.addView(makeDrawerNavItem(
+            new GearIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
+            "生成設定",
+            () -> {
+                closeDrawer();
+                showGenerationSettingsSheet();
+            }
+        ));
 
         View div = new View(this);
         LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
@@ -666,6 +680,15 @@ public class MainActivity extends Activity {
         popup.setElevation(dpF(10));
 
         card.addView(makePopupRow(
+            new GearIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
+            "生成設定",
+            false,
+            () -> {
+                popup.dismiss();
+                showGenerationSettingsSheet();
+            }
+        ));
+        card.addView(makePopupRow(
             new GridIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
             "模型",
             true,
@@ -715,6 +738,312 @@ public class MainActivity extends Activity {
             row.addView(ch);
         }
         return row;
+    }
+
+    // ==================== 4.5 聊天生成設定（1:1 PocketPal 底部設定頁） ====================
+
+    private void showGenerationSettingsSheet() {
+        final Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        final GenerationConfig draft = genConfig.copy();
+
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable sheetBg = new GradientDrawable();
+        sheetBg.setColor(Color.WHITE);
+        sheetBg.setCornerRadii(new float[]{dp(20), dp(20), dp(20), dp(20), 0, 0, 0, 0});
+        sheet.setBackground(sheetBg);
+
+        // 頂部拖曳條
+        View handle = new View(this);
+        GradientDrawable handleBg = new GradientDrawable();
+        handleBg.setColor(Color.parseColor("#D1D5DB"));
+        handleBg.setCornerRadius(dp(3));
+        handle.setBackground(handleBg);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(dp(40), dp(4));
+        hLp.gravity = Gravity.CENTER_HORIZONTAL;
+        hLp.topMargin = dp(10);
+        hLp.bottomMargin = dp(6);
+        sheet.addView(handle, hLp);
+
+        // 標題列：聊天生成設定（預設） + X
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(20), dp(8), dp(14), dp(12));
+
+        TextView title = new TextView(this);
+        title.setText("聊天生成設定（預設）");
+        title.setTextColor(Color.parseColor("#111827"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(title);
+
+        TextView closeBtn = new TextView(this);
+        closeBtn.setText("✕");
+        closeBtn.setTextColor(Color.parseColor("#4B5563"));
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        closeBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+        closeBtn.setOnClickListener(v -> dlg.dismiss());
+        header.addView(closeBtn);
+        sheet.addView(header);
+
+        View topDiv = new View(this);
+        topDiv.setBackgroundColor(Color.parseColor("#F1F3F5"));
+        sheet.addView(topDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+        // 捲動參數區
+        ScrollView scroll = new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ));
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(14), dp(20), dp(16));
+
+        final List<Runnable> refreshers = new ArrayList<>();
+
+        refreshers.add(addIntSlider(content, "N_PREDICT", "最大生成詞元數（計算算式建議 48–96）",
+            8, 192, () -> draft.nPredict, v -> draft.nPredict = v));
+
+        refreshers.add(addFloatSlider(content, "TEMPERATURE", "控制隨機性。0 為最精準確定性輸出，數值越高越隨機",
+            0f, 2.0f, 100, () -> draft.temperature, v -> draft.temperature = v));
+
+        refreshers.add(addIntSlider(content, "TOP_K", "將候選詞元限制為最可能的前 K 項",
+            1, 100, () -> draft.topK, v -> draft.topK = v));
+
+        refreshers.add(addFloatSlider(content, "TOP_P", "核採樣累積機率門檻（較高值允許更多多樣性）",
+            0.05f, 1.0f, 100, () -> draft.topP, v -> draft.topP = v));
+
+        refreshers.add(addFloatSlider(content, "MIN_P", "最低詞元機率門檻，過濾極不可能出現的詞元",
+            0f, 1.0f, 100, () -> draft.minP, v -> draft.minP = v));
+
+        refreshers.add(addIntSlider(content, "PENALTY_LAST_N", "檢查重複的回溯視窗詞元數",
+            0, 128, () -> draft.penaltyLastN, v -> draft.penaltyLastN = v));
+
+        refreshers.add(addFloatSlider(content, "PENALTY_REPEAT", "懲罰重複詞元，1.0 為停用",
+            1.0f, 2.0f, 100, () -> draft.penaltyRepeat, v -> draft.penaltyRepeat = v));
+
+        refreshers.add(addFloatSlider(content, "PENALTY_FREQ", "依出現頻率懲罰詞元，0 為停用",
+            0f, 2.0f, 100, () -> draft.penaltyFreq, v -> draft.penaltyFreq = v));
+
+        refreshers.add(addFloatSlider(content, "PENALTY_PRESENT", "減少重複已出現詞元的機率，0 為停用",
+            0f, 2.0f, 100, () -> draft.penaltyPresent, v -> draft.penaltyPresent = v));
+
+        // SEED 輸入欄
+        TextView seedTitle = new TextView(this);
+        seedTitle.setText("SEED");
+        seedTitle.setTextColor(Color.parseColor("#111827"));
+        seedTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        seedTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        seedTitle.setPadding(0, dp(10), 0, dp(2));
+        content.addView(seedTitle);
+
+        TextView seedDesc = new TextView(this);
+        seedDesc.setText("設定隨機數種子（-1 為每次隨機）");
+        seedDesc.setTextColor(Color.parseColor("#6B7280"));
+        seedDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        seedDesc.setPadding(0, 0, 0, dp(8));
+        content.addView(seedDesc);
+
+        EditText seedEdit = new EditText(this);
+        seedEdit.setText(String.valueOf(draft.seed));
+        seedEdit.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        seedEdit.setTextColor(Color.parseColor("#111827"));
+        seedEdit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        seedEdit.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable seedBg = new GradientDrawable();
+        seedBg.setColor(Color.parseColor("#F9FAFB"));
+        seedBg.setCornerRadius(dp(10));
+        seedBg.setStroke(1, Color.parseColor("#E5E7EB"));
+        seedEdit.setBackground(seedBg);
+        content.addView(seedEdit, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        scroll.addView(content);
+        sheet.addView(scroll);
+
+        // 底部固定按鈕列：重設為系統預設 + 儲存更改
+        View botDiv = new View(this);
+        botDiv.setBackgroundColor(Color.parseColor("#F1F3F5"));
+        sheet.addView(botDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setPadding(dp(20), dp(12), dp(20), dp(16));
+
+        TextView resetBtn = new TextView(this);
+        resetBtn.setText("重設為系統預設");
+        resetBtn.setTextColor(Color.parseColor("#374151"));
+        resetBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        resetBtn.setPadding(dp(4), dp(8), dp(12), dp(8));
+        resetBtn.setOnClickListener(v -> {
+            GenerationConfig def = GenerationConfig.defaults();
+            draft.nPredict = def.nPredict;
+            draft.temperature = def.temperature;
+            draft.topK = def.topK;
+            draft.topP = def.topP;
+            draft.minP = def.minP;
+            draft.penaltyLastN = def.penaltyLastN;
+            draft.penaltyRepeat = def.penaltyRepeat;
+            draft.penaltyFreq = def.penaltyFreq;
+            draft.penaltyPresent = def.penaltyPresent;
+            draft.seed = def.seed;
+            seedEdit.setText(String.valueOf(draft.seed));
+            for (Runnable r : refreshers) r.run();
+        });
+        footer.addView(resetBtn);
+
+        View sp = new View(this);
+        footer.addView(sp, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView saveBtn = new TextView(this);
+        saveBtn.setText("儲存更改");
+        saveBtn.setTextColor(Color.WHITE);
+        saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        saveBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        saveBtn.setPadding(dp(20), dp(10), dp(20), dp(10));
+        GradientDrawable saveBg = new GradientDrawable();
+        saveBg.setColor(Color.parseColor("#111827"));
+        saveBg.setCornerRadius(dp(20));
+        saveBtn.setBackground(saveBg);
+        saveBtn.setOnClickListener(v -> {
+            try {
+                draft.seed = Integer.parseInt(seedEdit.getText().toString().trim());
+            } catch (Exception ignored) {
+                draft.seed = -1;
+            }
+            genConfig = draft.copy();
+            genConfig.save(getSharedPreferences(PREFS_NAME, MODE_PRIVATE));
+            Toast.makeText(this, "已儲存生成設定", Toast.LENGTH_SHORT).show();
+            dlg.dismiss();
+        });
+        footer.addView(saveBtn);
+        sheet.addView(footer);
+
+        dlg.setContentView(sheet);
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int h = Math.round(getResources().getDisplayMetrics().heightPixels * 0.86f);
+            win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, h);
+            win.setGravity(Gravity.BOTTOM);
+            win.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+        }
+        dlg.show();
+    }
+
+    private interface IntGetter { int get(); }
+    private interface IntSetter { void set(int v); }
+    private interface FloatGetter { float get(); }
+    private interface FloatSetter { void set(float v); }
+
+    private Runnable addIntSlider(LinearLayout parent, String label, String desc,
+                                  int min, int max, IntGetter get, IntSetter set) {
+        addSettingHeader(parent, label, desc);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, 0, 0, dp(14));
+
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(max - min);
+        sb.setProgress(Math.max(0, Math.min(max - min, get.get() - min)));
+        sb.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView valBox = makeValueBox(String.valueOf(get.get()));
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                int v = min + p;
+                set.set(v);
+                valBox.setText(String.valueOf(v));
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+
+        row.addView(sb);
+        row.addView(valBox);
+        parent.addView(row);
+        return () -> {
+            int v = get.get();
+            sb.setProgress(Math.max(0, Math.min(max - min, v - min)));
+            valBox.setText(String.valueOf(v));
+        };
+    }
+
+    private Runnable addFloatSlider(LinearLayout parent, String label, String desc,
+                                    float min, float max, int steps, FloatGetter get, FloatSetter set) {
+        addSettingHeader(parent, label, desc);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, 0, 0, dp(14));
+
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(steps);
+        sb.setProgress(Math.round((get.get() - min) / (max - min) * steps));
+        sb.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView valBox = makeValueBox(String.format(java.util.Locale.US, "%.2f", get.get()));
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                float v = min + (max - min) * (p / (float) steps);
+                set.set(v);
+                valBox.setText(String.format(java.util.Locale.US, "%.2f", v));
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+
+        row.addView(sb);
+        row.addView(valBox);
+        parent.addView(row);
+        return () -> {
+            float v = get.get();
+            sb.setProgress(Math.round((v - min) / (max - min) * steps));
+            valBox.setText(String.format(java.util.Locale.US, "%.2f", v));
+        };
+    }
+
+    private void addSettingHeader(LinearLayout parent, String label, String desc) {
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextColor(Color.parseColor("#111827"));
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setPadding(0, dp(6), 0, dp(2));
+        parent.addView(t);
+
+        TextView d = new TextView(this);
+        d.setText(desc);
+        d.setTextColor(Color.parseColor("#6B7280"));
+        d.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        d.setPadding(0, 0, 0, dp(6));
+        parent.addView(d);
+    }
+
+    private TextView makeValueBox(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(Color.parseColor("#111827"));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(8), dp(6), dp(8), dp(6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#F9FAFB"));
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(1, Color.parseColor("#E5E7EB"));
+        tv.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(10);
+        tv.setLayoutParams(lp);
+        return tv;
     }
 
     // ==================== 5. 本地模型存取（增加 / 刪除 / 載入） ====================
@@ -960,7 +1289,7 @@ public class MainActivity extends Activity {
 
             worker.execute(() -> {
                 long t0 = System.nanoTime();
-                WhyLLMMath5MEngine.SolveResult res = active5M.solve(text);
+                WhyLLMMath5MEngine.SolveResult res = active5M.solve(text, genConfig.copy());
                 double ms = (System.nanoTime() - t0) / 1e6;
 
                 String finalAns = (res.sandboxAnswer != null && !res.sandboxAnswer.isEmpty())
@@ -1227,6 +1556,22 @@ public class MainActivity extends Activity {
             float w = getBounds().width(), h = getBounds().height();
             c.drawLine(w * 0.5f, h * 0.18f, w * 0.5f, h * 0.82f, paint);
             c.drawLine(w * 0.18f, h * 0.5f, w * 0.82f, h * 0.5f, paint);
+        }
+    }
+
+    private static class GearIconDrawable extends StrokeIconDrawable {
+        GearIconDrawable(float strokePx, int color) { super(strokePx, color); }
+        @Override public void draw(Canvas c) {
+            float w = getBounds().width(), h = getBounds().height();
+            float cx = w * 0.5f, cy = h * 0.5f;
+            float rIn = w * 0.15f, rOut = w * 0.30f, rTip = w * 0.41f;
+            c.drawCircle(cx, cy, rIn, paint);
+            c.drawCircle(cx, cy, rOut, paint);
+            for (int i = 0; i < 8; i++) {
+                double a = i * Math.PI / 4.0;
+                float cos = (float) Math.cos(a), sin = (float) Math.sin(a);
+                c.drawLine(cx + cos * rOut, cy + sin * rOut, cx + cos * rTip, cy + sin * rTip, paint);
+            }
         }
     }
 }
