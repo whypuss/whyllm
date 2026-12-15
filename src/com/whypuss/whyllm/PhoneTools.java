@@ -1,0 +1,457 @@
+package com.whypuss.whyllm;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
+import android.media.AudioManager;
+import android.net.Uri;
+import android.os.BatteryManager;
+import android.provider.AlarmClock;
+import android.provider.Settings;
+
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 確定性生活工具（單位換算／進制轉換／日期）＋ Android 原生手機控制工具（無需 Root）：
+ *   - 手電筒開關、設鬧鐘、倒數計時器、查詢電量、音量調整
+ *   - 打開系統設定（Wi-Fi / 藍牙 / 電量 / 顯示 / 聲音）、打開任意已安裝 App、網頁搜尋、撥號盤
+ *   - 同時支援「直接自然語句 0 延遲觸發」與「LLM 輸出 <tool>name(args)</tool> 呼叫」
+ */
+public class PhoneTools {
+
+    public static class ToolResult {
+        public final String reply;
+        public final String tag;
+
+        public ToolResult(String reply, String tag) {
+            this.reply = reply;
+            this.tag = tag;
+        }
+    }
+
+    /** 直接解析確定性工具與手機控制指令（0 延遲，不需載入模型也能直接執行）。 */
+    public static ToolResult tryHandleDirect(Context ctx, String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        if (s.isEmpty()) return null;
+        String lower = s.toLowerCase(Locale.US);
+
+        // 1. 進制轉換（255 to hex / 0xFF to dec / 255 to bin / 0b1010 to dec）
+        ToolResult baseRes = tryBaseConvert(lower);
+        if (baseRes != null) return baseRes;
+
+        // 2. 單位換算（長度 / 重量 / 溫度）
+        ToolResult unitRes = tryUnitConvert(s);
+        if (unitRes != null) return unitRes;
+
+        // 3. 日期與時間計算
+        ToolResult dateRes = tryDateTime(s);
+        if (dateRes != null) return dateRes;
+
+        // 4. 手電筒開關
+        if (s.contains("打開手電筒") || s.contains("開啟手電筒") || s.contains("開手電筒") || lower.equals("flashlight on")) {
+            return setFlashlight(ctx, true);
+        }
+        if (s.contains("關閉手電筒") || s.contains("關手電筒") || s.contains("關掉手電筒") || lower.equals("flashlight off")) {
+            return setFlashlight(ctx, false);
+        }
+
+        // 5. 電量查詢
+        if (s.contains("查電量") || s.contains("電量多少") || s.contains("剩餘電量") || lower.equals("battery")) {
+            return getBatteryStatus(ctx);
+        }
+
+        // 6. 音量控制
+        if (s.contains("調大音量") || s.contains("音量加大") || s.contains("大聲一點") || lower.equals("volume up")) {
+            return adjustVolume(ctx, "up");
+        }
+        if (s.contains("調小音量") || s.contains("音量減小") || s.contains("小聲一點") || lower.equals("volume down")) {
+            return adjustVolume(ctx, "down");
+        }
+        if (s.equals("靜音") || s.contains("媒體靜音") || lower.equals("mute")) {
+            return adjustVolume(ctx, "mute");
+        }
+
+        // 7. 設鬧鐘（例如：設 7:30 鬧鐘、設定早上 8:15 鬧鐘）
+        if (s.contains("鬧鐘") || lower.startsWith("set alarm")) {
+            Matcher m = Pattern.compile("(\\d{1,2})[:：點时](\\d{1,2})?").matcher(s);
+            if (m.find()) {
+                int h = Integer.parseInt(m.group(1));
+                int min = (m.group(2) != null && !m.group(2).isEmpty()) ? Integer.parseInt(m.group(2)) : 0;
+                if ((s.contains("下午") || s.contains("晚上") || lower.contains("pm")) && h < 12) h += 12;
+                return setAlarm(ctx, h, min, "whyllm 鬧鐘");
+            }
+        }
+
+        // 8. 倒數計時器（例如：倒數 5 分鐘、計時 30 秒）
+        if (s.contains("倒數") || s.contains("計時") || lower.startsWith("timer ")) {
+            Matcher m = Pattern.compile("(\\d+)\\s*(小時|小时|分鐘|分钟|分|秒|min|sec|h|m|s)").matcher(lower);
+            if (m.find()) {
+                int val = Integer.parseInt(m.group(1));
+                String u = m.group(2);
+                int sec = val;
+                if (u.startsWith("小") || u.equals("h")) sec = val * 3600;
+                else if (u.startsWith("分") || u.equals("m") || u.equals("min")) sec = val * 60;
+                return setTimer(ctx, sec, "whyllm 計時器");
+            }
+        }
+
+        // 9. 系統設定捷徑
+        if (s.contains("打開wifi") || s.contains("打開 wi-fi") || s.contains("wifi設定") || lower.equals("open wifi")) {
+            return openSettings(ctx, "wifi");
+        }
+        if (s.contains("打開藍牙") || s.contains("打開藍芽") || s.contains("藍牙設定") || lower.equals("open bluetooth")) {
+            return openSettings(ctx, "bluetooth");
+        }
+        if (s.equals("打開設定") || s.equals("系統設定") || lower.equals("open settings")) {
+            return openSettings(ctx, "main");
+        }
+
+        // 10. 網頁搜尋或開網址
+        if (s.startsWith("搜尋 ") || s.startsWith("搜索 ") || lower.startsWith("search ")) {
+            String q = s.replaceFirst("^(搜尋|搜索|[Ss]earch)\\s+", "").trim();
+            if (!q.isEmpty()) return webSearch(ctx, q);
+        }
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            return openUrl(ctx, s);
+        }
+
+        // 11. 撥號盤（僅跳轉撥號介面，安全不偷撥）
+        if (s.startsWith("撥打") || s.startsWith("打電話給") || lower.startsWith("dial ")) {
+            String num = s.replaceAll("[^0-9+#*]", "");
+            if (!num.isEmpty()) return openDialer(ctx, num);
+        }
+
+        // 12. 打開已安裝 App（例如：打開微信、打開相機、打開地圖）
+        if ((s.startsWith("打開") || s.startsWith("開啟") || lower.startsWith("open ")) && s.length() <= 24) {
+            String appName = s.replaceFirst("^(打開|開啟|[Oo]pen\\s+)", "").trim();
+            if (!appName.isEmpty()) {
+                ToolResult appRes = openAppByName(ctx, appName);
+                if (appRes != null) return appRes;
+            }
+        }
+
+        return null;
+    }
+
+    /** 執行 LLM 吐出的 <tool>name(arg1, arg2)</tool> 指令。 */
+    public static ToolResult executeToolCall(Context ctx, String call) {
+        if (call == null) return null;
+        Matcher m = Pattern.compile("^\\s*([a-zA-Z0-9_]+)\\s*\\((.*)\\)\\s*$").matcher(call.trim());
+        if (!m.matches()) return null;
+        String fn = m.group(1).toLowerCase(Locale.US);
+        String rawArgs = m.group(2).trim();
+        String[] args = rawArgs.isEmpty() ? new String[0] : rawArgs.split("\\s*,\\s*");
+        for (int i = 0; i < args.length; i++) {
+            args[i] = args[i].replaceAll("^[\"']|[\"']$", "").trim();
+        }
+
+        switch (fn) {
+            case "flashlight":
+                return setFlashlight(ctx, args.length == 0 || "on".equalsIgnoreCase(args[0]) || "true".equalsIgnoreCase(args[0]));
+            case "get_battery":
+                return getBatteryStatus(ctx);
+            case "set_volume":
+                return adjustVolume(ctx, args.length > 0 ? args[0] : "up");
+            case "set_alarm":
+                if (args.length >= 2) {
+                    return setAlarm(ctx, Integer.parseInt(args[0]), Integer.parseInt(args[1]),
+                        args.length >= 3 ? args[2] : "whyllm 鬧鐘");
+                }
+                return null;
+            case "set_timer":
+                if (args.length >= 1) {
+                    return setTimer(ctx, Integer.parseInt(args[0]), args.length >= 2 ? args[1] : "whyllm 計時器");
+                }
+                return null;
+            case "open_settings":
+                return openSettings(ctx, args.length > 0 ? args[0] : "main");
+            case "open_app":
+                return args.length > 0 ? openAppByName(ctx, args[0]) : null;
+            case "web_search":
+                return args.length > 0 ? webSearch(ctx, args[0]) : null;
+            case "open_url":
+                return args.length > 0 ? openUrl(ctx, args[0]) : null;
+            case "dial":
+                return args.length > 0 ? openDialer(ctx, args[0]) : null;
+            default:
+                return null;
+        }
+    }
+
+    // ==================== 確定性工具：進制 / 單位 / 日期 ====================
+
+    private static ToolResult tryBaseConvert(String lower) {
+        Matcher m = Pattern.compile("^\\s*(0x[0-9a-f]+|0b[01]+|\\d+)\\s*(?:to|轉|->)\\s*(hex|bin|dec|oct)\\s*$").matcher(lower);
+        if (!m.matches()) return null;
+        String numStr = m.group(1);
+        String target = m.group(2);
+        try {
+            long val;
+            if (numStr.startsWith("0x")) val = Long.parseLong(numStr.substring(2), 16);
+            else if (numStr.startsWith("0b")) val = Long.parseLong(numStr.substring(2), 2);
+            else val = Long.parseLong(numStr, 10);
+
+            String out;
+            switch (target) {
+                case "hex": out = "0x" + Long.toHexString(val).toUpperCase(Locale.US); break;
+                case "bin": out = "0b" + Long.toBinaryString(val); break;
+                case "oct": out = "0o" + Long.toOctalString(val); break;
+                default: out = Long.toString(val); break;
+            }
+            return new ToolResult(out, "進制轉換");
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static ToolResult tryUnitConvert(String s) {
+        Matcher m = Pattern.compile(
+            "^\\s*(-?\\d+(?:\\.\\d+)?)\\s*°?\\s*(km|m|cm|mm|mile|miles|ft|inch|in|kg|g|lb|lbs|oz|c|f|k|公里|公尺|公分|英里|公斤|克|磅)\\s*(?:to|轉|->|=)\\s*°?\\s*(km|m|cm|mm|mile|miles|ft|inch|in|kg|g|lb|lbs|oz|c|f|k|公里|公尺|公分|英里|公斤|克|磅)\\s*$",
+            Pattern.CASE_INSENSITIVE
+        ).matcher(s);
+        if (!m.matches()) return null;
+
+        double val = Double.parseDouble(m.group(1));
+        String from = normUnit(m.group(2));
+        String to = normUnit(m.group(3));
+
+        // 溫度
+        if (isTemp(from) && isTemp(to)) {
+            double c;
+            if ("c".equals(from)) c = val;
+            else if ("f".equals(from)) c = (val - 32.0) * 5.0 / 9.0;
+            else c = val - 273.15;
+
+            double res;
+            if ("c".equals(to)) res = c;
+            else if ("f".equals(to)) res = c * 9.0 / 5.0 + 32.0;
+            else res = c + 273.15;
+            return new ToolResult(MathSandbox.fmtNum(res) + " °" + to.toUpperCase(Locale.US), "溫度換算");
+        }
+
+        // 長度（統一轉公尺）
+        double mFrom = lenToMeters(from), mTo = lenToMeters(to);
+        if (mFrom > 0 && mTo > 0) {
+            double res = val * mFrom / mTo;
+            return new ToolResult(MathSandbox.fmtNum(res) + " " + to, "長度換算");
+        }
+
+        // 重量（統一轉公克）
+        double gFrom = massToGrams(from), gTo = massToGrams(to);
+        if (gFrom > 0 && gTo > 0) {
+            double res = val * gFrom / gTo;
+            return new ToolResult(MathSandbox.fmtNum(res) + " " + to, "重量換算");
+        }
+        return null;
+    }
+
+    private static String normUnit(String u) {
+        switch (u.toLowerCase(Locale.US)) {
+            case "公里": return "km";
+            case "公尺": return "m";
+            case "公分": return "cm";
+            case "英里": case "miles": return "mile";
+            case "in": return "inch";
+            case "公斤": return "kg";
+            case "克": return "g";
+            case "磅": case "lbs": return "lb";
+            default: return u.toLowerCase(Locale.US);
+        }
+    }
+
+    private static boolean isTemp(String u) { return "c".equals(u) || "f".equals(u) || "k".equals(u); }
+
+    private static double lenToMeters(String u) {
+        switch (u) {
+            case "km": return 1000.0;
+            case "m": return 1.0;
+            case "cm": return 0.01;
+            case "mm": return 0.001;
+            case "mile": return 1609.344;
+            case "ft": return 0.3048;
+            case "inch": return 0.0254;
+            default: return -1;
+        }
+    }
+
+    private static double massToGrams(String u) {
+        switch (u) {
+            case "kg": return 1000.0;
+            case "g": return 1.0;
+            case "lb": return 453.59237;
+            case "oz": return 28.349523125;
+            default: return -1;
+        }
+    }
+
+    private static ToolResult tryDateTime(String s) {
+        if (s.equals("現在幾點") || s.equals("現在時間") || s.equalsIgnoreCase("time")) {
+            String t = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss (EEE)", Locale.TRADITIONAL_CHINESE).format(new Date());
+            return new ToolResult(t, "系統時間");
+        }
+        if (s.equals("今天幾號") || s.equals("今天日期") || s.equalsIgnoreCase("date")) {
+            String d = new SimpleDateFormat("yyyy 年 M 月 d 日 EEEE", Locale.TRADITIONAL_CHINESE).format(new Date());
+            return new ToolResult(d, "系統日期");
+        }
+        Matcher m = Pattern.compile("^\\s*(\\d{4}-\\d{1,2}-\\d{1,2})\\s*-\\s*(\\d{4}-\\d{1,2}-\\d{1,2})\\s*$").matcher(s);
+        if (m.matches()) {
+            try {
+                SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                Date d1 = sdf.parse(m.group(1));
+                Date d2 = sdf.parse(m.group(2));
+                if (d1 != null && d2 != null) {
+                    long days = Math.round((d1.getTime() - d2.getTime()) / (86400.0 * 1000.0));
+                    return new ToolResult(days + " 天", "日期天數差");
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    // ==================== 手機原生控制工具 ====================
+
+    private static ToolResult setFlashlight(Context ctx, boolean on) {
+        try {
+            CameraManager cm = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
+            if (cm != null) {
+                for (String id : cm.getCameraIdList()) {
+                    Boolean hasFlash = cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                    if (Boolean.TRUE.equals(hasFlash)) {
+                        cm.setTorchMode(id, on);
+                        return new ToolResult(on ? "已打開手電筒" : "已關閉手電筒", "手機工具 · 手電筒");
+                    }
+                }
+            }
+            return new ToolResult("找不到可用的閃光燈", "手機工具");
+        } catch (Exception e) {
+            return new ToolResult("手電筒操作失敗：" + e.getMessage(), "手機工具");
+        }
+    }
+
+    private static ToolResult getBatteryStatus(Context ctx) {
+        Intent bat = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (bat == null) return new ToolResult("無法讀取電量資訊", "手機工具");
+        int level = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        int scale = bat.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+        int status = bat.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        int pct = Math.round(level * 100f / Math.max(1, scale));
+        boolean charging = (status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL);
+        return new ToolResult("目前電量 " + pct + "%（" + (charging ? "充電中" : "未充電") + "）", "手機工具 · 電量");
+    }
+
+    private static ToolResult adjustVolume(Context ctx, String mode) {
+        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return new ToolResult("無法存取音量控制", "手機工具");
+        if ("mute".equalsIgnoreCase(mode)) {
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, AudioManager.FLAG_SHOW_UI);
+            return new ToolResult("已將媒體音量設為靜音", "手機工具 · 音量");
+        }
+        int dir = "down".equalsIgnoreCase(mode) ? AudioManager.ADJUST_LOWER : AudioManager.ADJUST_RAISE;
+        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI);
+        return new ToolResult(dir == AudioManager.ADJUST_RAISE ? "已調大媒體音量" : "已調小媒體音量", "手機工具 · 音量");
+    }
+
+    private static ToolResult setAlarm(Context ctx, int hour, int minute, String label) {
+        try {
+            Intent i = new Intent(AlarmClock.ACTION_SET_ALARM)
+                .putExtra(AlarmClock.EXTRA_HOUR, Math.max(0, Math.min(23, hour)))
+                .putExtra(AlarmClock.EXTRA_MINUTES, Math.max(0, Math.min(59, minute)))
+                .putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                .putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+            return new ToolResult(String.format(Locale.US, "已設定 %02d:%02d 鬧鐘（%s）", hour, minute, label), "手機工具 · 鬧鐘");
+        } catch (Exception e) {
+            return new ToolResult("無法啟動鬧鐘 App：" + e.getMessage(), "手機工具");
+        }
+    }
+
+    private static ToolResult setTimer(Context ctx, int seconds, String label) {
+        try {
+            Intent i = new Intent(AlarmClock.ACTION_SET_TIMER)
+                .putExtra(AlarmClock.EXTRA_LENGTH, Math.max(1, seconds))
+                .putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                .putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+            return new ToolResult("已啟動 " + seconds + " 秒倒數計時（" + label + "）", "手機工具 · 計時器");
+        } catch (Exception e) {
+            return new ToolResult("無法啟動計時器：" + e.getMessage(), "手機工具");
+        }
+    }
+
+    private static ToolResult openSettings(Context ctx, String section) {
+        String action = Settings.ACTION_SETTINGS;
+        String name = "系統設定";
+        if ("wifi".equalsIgnoreCase(section)) { action = Settings.ACTION_WIFI_SETTINGS; name = "Wi-Fi 設定"; }
+        else if ("bluetooth".equalsIgnoreCase(section)) { action = Settings.ACTION_BLUETOOTH_SETTINGS; name = "藍牙設定"; }
+        else if ("display".equalsIgnoreCase(section)) { action = Settings.ACTION_DISPLAY_SETTINGS; name = "顯示設定"; }
+        else if ("sound".equalsIgnoreCase(section)) { action = Settings.ACTION_SOUND_SETTINGS; name = "聲音設定"; }
+        else if ("battery".equalsIgnoreCase(section)) { action = Intent.ACTION_POWER_USAGE_SUMMARY; name = "電池設定"; }
+        try {
+            ctx.startActivity(new Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return new ToolResult("已打開" + name, "手機工具 · 設定");
+        } catch (Exception e) {
+            return new ToolResult("無法打開設定：" + e.getMessage(), "手機工具");
+        }
+    }
+
+    private static ToolResult openAppByName(Context ctx, String target) {
+        PackageManager pm = ctx.getPackageManager();
+        Intent query = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> apps = pm.queryIntentActivities(query, 0);
+        String needle = target.toLowerCase(Locale.US);
+        for (ResolveInfo ri : apps) {
+            String label = ri.loadLabel(pm).toString();
+            String pkg = ri.activityInfo.packageName;
+            if (label.toLowerCase(Locale.US).contains(needle) || pkg.toLowerCase(Locale.US).contains(needle)) {
+                Intent launch = pm.getLaunchIntentForPackage(pkg);
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(launch);
+                    return new ToolResult("已打開 " + label, "手機工具 · 啟動 App");
+                }
+            }
+        }
+        return null;
+    }
+
+    private static ToolResult webSearch(Context ctx, String query) {
+        try {
+            String url = "https://www.google.com/search?q=" + Uri.encode(query);
+            ctx.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return new ToolResult("已在瀏覽器搜尋：「" + query + "」", "手機工具 · 搜尋");
+        } catch (Exception e) {
+            return new ToolResult("無法開啟瀏覽器：" + e.getMessage(), "手機工具");
+        }
+    }
+
+    private static ToolResult openUrl(Context ctx, String url) {
+        try {
+            ctx.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return new ToolResult("已開啟網址：" + url, "手機工具 · 瀏覽器");
+        } catch (Exception e) {
+            return new ToolResult("無法開啟網址：" + e.getMessage(), "手機工具");
+        }
+    }
+
+    private static ToolResult openDialer(Context ctx, String number) {
+        try {
+            ctx.startActivity(new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + number)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return new ToolResult("已帶入號碼 " + number + " 到撥號介面", "手機工具 · 撥號");
+        } catch (Exception e) {
+            return new ToolResult("無法開啟撥號介面：" + e.getMessage(), "手機工具");
+        }
+    }
+}

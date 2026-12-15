@@ -117,6 +117,8 @@ public class MainActivity extends Activity {
     private MicroAddEngine microAddEngine;
     private WhyLLMMath5MEngine math5mEngine;
     private boolean gemma3Loaded = false;
+    private String gemma3Info = "";
+    private int activeModeIndex = 0;
     private String currentModelName = null;
     private long currentModelParams = 0;
 
@@ -131,10 +133,14 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         try {
-            genConfig = GenerationConfig.load(getSharedPreferences(PREFS_NAME, MODE_PRIVATE));
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            genConfig = GenerationConfig.load(prefs);
+            activeModeIndex = prefs.getInt("active_mode_index", 0);
+            if (activeModeIndex < 0 || activeModeIndex >= Gemma3NativeEngine.MODE_NAMES.length) activeModeIndex = 0;
             buildUI();
             setupLightSystemBars();
             loadBundledTokenizer();
+            loadChatHistoryFromDisk();
             ensureBundledModelInstalled();
             loadInitialModel();
             refreshModelsList();
@@ -690,6 +696,15 @@ public class MainActivity extends Activity {
             }
         ));
         card.addView(makePopupRow(
+            new ChatNavIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
+            "切換模式",
+            false,
+            () -> {
+                popup.dismiss();
+                showModePickerDialog();
+            }
+        ));
+        card.addView(makePopupRow(
             new GridIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
             "模型",
             true,
@@ -1176,20 +1191,21 @@ public class MainActivity extends Activity {
                     throw new IllegalArgumentException("無效的 .safetensors 標頭");
                 }
 
-                // 1. 優先判斷是否為 Gemma-3-270M MLX 4-bit .safetensors（走 C++ NEON mmap，零 Java Heap 壓力！）
-                if (header.contains("model.embed_tokens.scales") && header.contains("model.layers.17.")) {
-                    Gemma3NativeEngine.load(getApplicationContext(), file);
+                // 1. 優先判斷是否為 Gemma-3 (270M / 1B) MLX 4-bit .safetensors（走 C++ NEON mmap，零 Java Heap 壓力！）
+                if (header.contains("model.embed_tokens.scales") && header.contains("model.layers.0.self_attn.q_norm.weight")) {
+                    String info = Gemma3NativeEngine.load(getApplicationContext(), file);
                     runOnUiThread(() -> {
                         microAddEngine = null;
                         math5mEngine = null;
                         gemma3Loaded = true;
+                        gemma3Info = info != null ? info : "Gemma-3";
                         currentModelName = name;
-                        currentModelParams = 268_098_000L;
+                        currentModelParams = 0;
                         chatModelSubView.setText(currentModelName);
                         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                             .edit().putString(KEY_LAST_MODEL, currentModelName).apply();
                         if (notifyUser) {
-                            Toast.makeText(this, "已載入 Gemma-3-270M（ARM64 NEON 原生引擎）", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(this, "已載入 " + gemma3Info + "（ARM64 NEON 原生引擎）", Toast.LENGTH_SHORT).show();
                         }
                         refreshModelsList();
                     });
@@ -1280,12 +1296,86 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void showModePickerDialog() {
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("選擇助理模式")
+            .setSingleChoiceItems(Gemma3NativeEngine.MODE_NAMES, activeModeIndex, (dialog, which) -> {
+                activeModeIndex = which;
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit().putInt("active_mode_index", activeModeIndex).apply();
+                Toast.makeText(this, "已切換：" + Gemma3NativeEngine.MODE_NAMES[which], Toast.LENGTH_SHORT).show();
+                dialog.dismiss();
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void saveChatHistoryToDisk() {
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray();
+            List<ChatSession> all = new ArrayList<>();
+            if (!activeSession.messages.isEmpty()) all.add(activeSession);
+            for (ChatSession s : sessions) {
+                if (s != activeSession && !s.messages.isEmpty()) all.add(s);
+            }
+            int limit = Math.min(all.size(), 30);
+            for (int i = 0; i < limit; i++) {
+                ChatSession s = all.get(i);
+                org.json.JSONObject so = new org.json.JSONObject();
+                so.put("title", s.title);
+                org.json.JSONArray msgs = new org.json.JSONArray();
+                for (ChatMsg m : s.messages) {
+                    org.json.JSONObject mo = new org.json.JSONObject();
+                    mo.put("u", m.isUser);
+                    mo.put("t", m.text);
+                    if (m.meta != null) mo.put("m", m.meta);
+                    msgs.put(mo);
+                }
+                so.put("msgs", msgs);
+                arr.put(so);
+            }
+            File f = new File(getFilesDir(), "chats.json");
+            try (FileOutputStream fos = new FileOutputStream(f)) {
+                fos.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void loadChatHistoryFromDisk() {
+        File f = new File(getFilesDir(), "chats.json");
+        if (!f.exists()) return;
+        try (FileInputStream fis = new FileInputStream(f)) {
+            String json = new String(readAllBytes(fis), StandardCharsets.UTF_8);
+            org.json.JSONArray arr = new org.json.JSONArray(json);
+            sessions.clear();
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject so = arr.getJSONObject(i);
+                ChatSession s = new ChatSession(so.optString("title", "聊天"));
+                org.json.JSONArray msgs = so.optJSONArray("msgs");
+                if (msgs != null) {
+                    for (int j = 0; j < msgs.length(); j++) {
+                        org.json.JSONObject mo = msgs.getJSONObject(j);
+                        s.messages.add(new ChatMsg(
+                            mo.optBoolean("u", false),
+                            mo.optString("t", ""),
+                            mo.has("m") ? mo.optString("m", null) : null
+                        ));
+                    }
+                }
+                if (!s.messages.isEmpty()) sessions.add(s);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     // ==================== 6. 對話與歷史紀錄 ====================
 
     private void startNewChat() {
         if (!activeSession.messages.isEmpty() && !sessions.contains(activeSession)) {
             sessions.add(0, activeSession);
         }
+        saveChatHistoryToDisk();
         activeSession = new ChatSession("聊天");
         chatTitleView.setText("聊天");
         chatContainer.removeAllViews();
@@ -1323,6 +1413,18 @@ public class MainActivity extends Activity {
             tv.setEllipsize(TextUtils.TruncateAt.END);
             tv.setPadding(dp(14), dp(12), dp(8), dp(12));
             tv.setOnClickListener(v -> openSession(s));
+            tv.setOnLongClickListener(v -> {
+                sessions.remove(s);
+                if (s == activeSession) {
+                    activeSession = new ChatSession("聊天");
+                    chatTitleView.setText("聊天");
+                    chatContainer.removeAllViews();
+                }
+                saveChatHistoryToDisk();
+                refreshDrawerHistory();
+                Toast.makeText(this, "已刪除紀錄", Toast.LENGTH_SHORT).show();
+                return true;
+            });
             drawerHistoryContainer.addView(tv);
         }
     }
@@ -1339,6 +1441,18 @@ public class MainActivity extends Activity {
         activeSession.messages.add(new ChatMsg(true, text, null));
         renderUserBubble(text);
 
+        // -1. 優先分流：手機控制指令與確定性生活工具（單位換算 / 進制 / 日期 / 手電筒 / 鬧鐘 / 計時器 / 開 App）
+        long tTool0 = System.nanoTime();
+        PhoneTools.ToolResult directTool = PhoneTools.tryHandleDirect(this, text);
+        if (directTool != null) {
+            double ms = (System.nanoTime() - tTool0) / 1e6;
+            String meta = String.format("%s · %.1f 毫秒", directTool.tag, ms);
+            activeSession.messages.add(new ChatMsg(false, directTool.reply, meta));
+            renderAssistantBubble(directTool.reply, meta);
+            saveChatHistoryToDisk();
+            return;
+        }
+
         // 0. 自動分流：純數學與標準代數方程直接走確定性 CAS 引擎（0 延遲、100% 精確、零幻覺）
         long tCas0 = System.nanoTime();
         MathSandbox.CasResult cas = MathSandbox.trySolve(text);
@@ -1348,6 +1462,7 @@ public class MainActivity extends Activity {
             String meta = String.format("%s · %.2f 毫秒 · %s", tag, ms, cas.normalizedExpr);
             activeSession.messages.add(new ChatMsg(false, cas.answer, meta));
             renderAssistantBubble(cas.answer, meta);
+            saveChatHistoryToDisk();
             return;
         }
 
@@ -1355,44 +1470,73 @@ public class MainActivity extends Activity {
             String msg = "尚未載入模型，請點左上角 ≡ → 模型，載入或匯入 .safetensors。";
             activeSession.messages.add(new ChatMsg(false, msg, null));
             renderAssistantBubble(msg, null);
+            saveChatHistoryToDisk();
             return;
         }
 
-        // 0.5 若載入的是 Gemma-3-270M（原生 C++ NEON 引擎）：支援中英文應用題 (<calc>→CAS) + 正常日常對話
+        // 0.5 若載入的是 Gemma-3 (270M / 1B 原生 C++ NEON 引擎)：多輪記憶 + <calc>→CAS + <tool>→手機控制
         if (gemma3Loaded) {
             final String modelLabel = currentModelName;
             final ChatSession targetSession = activeSession;
             final GenerationConfig cfgCopy = genConfig.copy();
+            final String sysPrompt = Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex];
+
+            final List<String> roles = new ArrayList<>();
+            final List<String> contents = new ArrayList<>();
+            for (ChatMsg m : targetSession.messages) {
+                roles.add(m.isUser ? "user" : "model");
+                contents.add(m.text);
+            }
+
             final TextView[] placeholder = renderAssistantBubble("思考中…", null);
 
             worker.execute(() -> {
                 long t0 = System.nanoTime();
-                String rawOut = Gemma3NativeEngine.chat(text, cfgCopy).trim();
+                String rawOut = Gemma3NativeEngine.chatMultiTurn(sysPrompt, roles, contents, cfgCopy).trim();
                 double ms = (System.nanoTime() - t0) / 1e6;
 
                 String finalAns = rawOut;
                 String meta = String.format("%.0f 毫秒 · %s", ms, modelLabel);
+                String pendingTool = null;
 
-                // 若模型吐出 <calc>...</calc>，自動交給確定性 CAS 精算
-                int cs = rawOut.indexOf("<calc>");
-                int ce = rawOut.indexOf("</calc>");
-                if (cs >= 0 && ce > cs) {
-                    String expr = rawOut.substring(cs + 6, ce).trim();
-                    String casAns = MathSandbox.evalCalc(expr);
-                    if (casAns != null) {
-                        finalAns = casAns;
-                        meta = String.format("算式：%s · %.0f 毫秒 · %s", expr, ms, modelLabel);
+                // 若模型吐出 <tool>...</tool>，標記到主執行緒執行手機控制
+                int ts = rawOut.indexOf("<tool>");
+                int te = rawOut.indexOf("</tool>");
+                if (ts >= 0 && te > ts) {
+                    pendingTool = rawOut.substring(ts + 6, te).trim();
+                } else {
+                    // 若模型吐出 <calc>...</calc>，自動交給確定性 CAS 精算
+                    int cs = rawOut.indexOf("<calc>");
+                    int ce = rawOut.indexOf("</calc>");
+                    if (cs >= 0 && ce > cs) {
+                        String expr = rawOut.substring(cs + 6, ce).trim();
+                        String casAns = MathSandbox.evalCalc(expr);
+                        if (casAns != null) {
+                            finalAns = casAns;
+                            meta = String.format("算式：%s · %.0f 毫秒 · %s", expr, ms, modelLabel);
+                        }
                     }
                 }
                 if (finalAns.isEmpty()) finalAns = "（無輸出）";
 
-                final String fAns = finalAns;
-                final String fMeta = meta;
+                final String fTool = pendingTool;
+                final String fAnsInit = finalAns;
+                final String fMetaInit = meta;
                 runOnUiThread(() -> {
-                    targetSession.messages.add(new ChatMsg(false, fAns, fMeta));
+                    String shownAns = fAnsInit;
+                    String shownMeta = fMetaInit;
+                    if (fTool != null) {
+                        PhoneTools.ToolResult tr = PhoneTools.executeToolCall(MainActivity.this, fTool);
+                        if (tr != null) {
+                            shownAns = tr.reply;
+                            shownMeta = String.format("%s · %.0f 毫秒 · %s", tr.tag, ms, modelLabel);
+                        }
+                    }
+                    targetSession.messages.add(new ChatMsg(false, shownAns, shownMeta));
+                    saveChatHistoryToDisk();
                     if (targetSession == activeSession) {
-                        placeholder[0].setText(fAns);
-                        placeholder[1].setText(fMeta);
+                        placeholder[0].setText(shownAns);
+                        placeholder[1].setText(shownMeta);
                         placeholder[1].setVisibility(View.VISIBLE);
                         scrollToBottom();
                     }

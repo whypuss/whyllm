@@ -9,7 +9,6 @@
 #include <random>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <thread>
 #include <unistd.h>
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -17,6 +16,65 @@
 #endif
 
 namespace whyllm {
+
+SimpleThreadPool::SimpleThreadPool(int n_threads) {
+    int count = std::max(1, n_threads);
+    for (int tid = 0; tid < count; tid++) {
+        workers_.emplace_back([this, tid, count]() {
+            uint64_t seen_gen = 0;
+            while (true) {
+                std::function<void(int, int)> fn;
+                int total = 0;
+                {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_work_.wait(lk, [&]() { return stop_ || generation_ != seen_gen; });
+                    if (stop_) return;
+                    seen_gen = generation_;
+                    fn = task_;
+                    total = total_items_;
+                }
+                int chunk = (total + count - 1) / count;
+                int r0 = tid * chunk;
+                int r1 = std::min(total, r0 + chunk);
+                if (r0 < r1) fn(r0, r1);
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (--active_workers_ == 0) cv_done_.notify_one();
+                }
+            }
+        });
+    }
+}
+
+SimpleThreadPool::~SimpleThreadPool() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_work_.notify_all();
+    for (auto& w : workers_) {
+        if (w.joinable()) w.join();
+    }
+}
+
+void SimpleThreadPool::parallel_for(int n_items, const std::function<void(int, int)>& fn) {
+    if (n_items < 256 || workers_.size() <= 1) {
+        fn(0, n_items);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        task_ = fn;
+        total_items_ = n_items;
+        active_workers_ = static_cast<int>(workers_.size());
+        generation_++;
+    }
+    cv_work_.notify_all();
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return active_workers_ == 0; });
+    }
+}
 
 namespace {
 
@@ -27,14 +85,14 @@ inline float bf16_to_f32(uint16_t b) {
     return f;
 }
 
-// 輕量 safetensors JSON 標頭解析器（只取每個張量的 data_offsets[0]）
-struct TensorSpan {
+struct TensorInfo {
     size_t start = 0;
     size_t end = 0;
+    std::vector<int> shape;
 };
 
-std::unordered_map<std::string, TensorSpan> parse_safetensors_header(const char* json, size_t len) {
-    std::unordered_map<std::string, TensorSpan> map;
+std::unordered_map<std::string, TensorInfo> parse_safetensors_header(const char* json, size_t len) {
+    std::unordered_map<std::string, TensorInfo> map;
     size_t i = 0;
     auto skip_ws = [&]() {
         while (i < len && (json[i] == ' ' || json[i] == '\n' || json[i] == '\r' || json[i] == '\t')) i++;
@@ -45,9 +103,7 @@ std::unordered_map<std::string, TensorSpan> parse_safetensors_header(const char*
         i++;
         std::string out;
         while (i < len && json[i] != '"') {
-            if (json[i] == '\\' && i + 1 < len) {
-                i++;
-            }
+            if (json[i] == '\\' && i + 1 < len) i++;
             out.push_back(json[i++]);
         }
         if (i < len && json[i] == '"') i++;
@@ -67,8 +123,7 @@ std::unordered_map<std::string, TensorSpan> parse_safetensors_header(const char*
                 else if (!in_str) {
                     if (c == '{' || c == '[') depth++;
                     else if (c == '}' || c == ']') {
-                        depth--;
-                        if (depth == 0) break;
+                        if (--depth == 0) break;
                     }
                 }
             }
@@ -90,8 +145,8 @@ std::unordered_map<std::string, TensorSpan> parse_safetensors_header(const char*
         if (key == "__metadata__" || i >= len || json[i] != '{') {
             skip_value();
         } else {
-            i++; // '{'
-            TensorSpan span{};
+            i++;
+            TensorInfo info{};
             while (i < len) {
                 skip_ws();
                 if (i >= len || json[i] == '}') { i++; break; }
@@ -102,20 +157,30 @@ std::unordered_map<std::string, TensorSpan> parse_safetensors_header(const char*
                 if (fkey == "data_offsets" && i < len && json[i] == '[') {
                     i++;
                     skip_ws();
-                    span.start = std::strtoull(json + i, nullptr, 10);
+                    info.start = std::strtoull(json + i, nullptr, 10);
                     while (i < len && json[i] != ',' && json[i] != ']') i++;
                     if (i < len && json[i] == ',') i++;
                     skip_ws();
-                    span.end = std::strtoull(json + i, nullptr, 10);
+                    info.end = std::strtoull(json + i, nullptr, 10);
                     while (i < len && json[i] != ']') i++;
                     if (i < len && json[i] == ']') i++;
+                } else if (fkey == "shape" && i < len && json[i] == '[') {
+                    i++;
+                    while (i < len) {
+                        skip_ws();
+                        if (i >= len || json[i] == ']') { i++; break; }
+                        int dim = static_cast<int>(std::strtol(json + i, nullptr, 10));
+                        info.shape.push_back(dim);
+                        while (i < len && json[i] != ',' && json[i] != ']') i++;
+                        if (i < len && json[i] == ',') i++;
+                    }
                 } else {
                     skip_value();
                 }
                 skip_ws();
                 if (i < len && json[i] == ',') i++;
             }
-            map[key] = span;
+            map[key] = std::move(info);
         }
         skip_ws();
         if (i < len && json[i] == ',') i++;
@@ -138,7 +203,6 @@ inline float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + std::tanh(c));
 }
 
-// 4-bit MLX Quantized MatVec（單列內積，已針對 group_size=64 預先算好 sum_x[g]）
 inline float q4_dot_row(const uint32_t* w_row, const uint16_t* s_row, const uint16_t* b_row,
                         const float* x, const float* sum_x, int n_groups) {
     float total = 0.0f;
@@ -168,8 +232,7 @@ inline float q4_dot_row(const uint32_t* w_row, const uint16_t* s_row, const uint
             acc0 = vmlaq_f32(acc0, vld1q_f32(q0), vld1q_f32(xp + u * 8));
             acc1 = vmlaq_f32(acc1, vld1q_f32(q1), vld1q_f32(xp + u * 8 + 4));
         }
-        float32x4_t s4 = vaddq_f32(acc0, acc1);
-        float dot = vaddvq_f32(s4);
+        float dot = vaddvq_f32(vaddq_f32(acc0, acc1));
 #else
         float dot = 0.0f;
         for (int u = 0; u < 8; u++) {
@@ -188,46 +251,6 @@ inline float q4_dot_row(const uint32_t* w_row, const uint16_t* s_row, const uint
         total += sc * dot + bi * sum_x[g];
     }
     return total;
-}
-
-void matvec_q4(const Q4Tensor& t, const float* x, float* out, int n_threads = 4) {
-    int n_groups = t.cols / 64;
-    int stride_w = t.cols / 8;
-    float sum_x[64]; // max cols = 2048 -> 32 groups
-    for (int g = 0; g < n_groups; g++) {
-        float s = 0.0f;
-        const float* xp = x + g * 64;
-        for (int i = 0; i < 64; i++) s += xp[i];
-        sum_x[g] = s;
-    }
-
-    if (n_threads <= 1 || t.rows < 512) {
-        for (int r = 0; r < t.rows; r++) {
-            out[r] = q4_dot_row(t.weight + static_cast<size_t>(r) * stride_w,
-                                t.scales + static_cast<size_t>(r) * n_groups,
-                                t.biases + static_cast<size_t>(r) * n_groups,
-                                x, sum_x, n_groups);
-        }
-        return;
-    }
-
-    std::vector<std::thread> workers;
-    workers.reserve(n_threads);
-    int chunk = (t.rows + n_threads - 1) / n_threads;
-    for (int th = 0; th < n_threads; th++) {
-        int r0 = th * chunk;
-        int r1 = std::min(t.rows, r0 + chunk);
-        if (r0 >= r1) break;
-        workers.emplace_back([&, r0, r1]() {
-            for (int r = r0; r < r1; r++) {
-                out[r] = q4_dot_row(t.weight + static_cast<size_t>(r) * stride_w,
-                                    t.scales + static_cast<size_t>(r) * n_groups,
-                                    t.biases + static_cast<size_t>(r) * n_groups,
-                                    x, sum_x, n_groups);
-            }
-        });
-    }
-    for (auto& w : workers) w.join();
 }
 
 void apply_rope(float* vec, int n_heads, int head_dim, const float* cos_p, const float* sin_p) {
@@ -261,14 +284,35 @@ void Gemma3Engine::unload() {
         close(fd_);
         fd_ = -1;
     }
+    layers_.clear();
     id_to_tok_.clear();
     tok_to_id_.clear();
+}
+
+void Gemma3Engine::matvec_q4(const Q4Tensor& t, const float* x, float* out) {
+    int n_groups = t.cols / 64;
+    int stride_w = t.cols / 8;
+    float sum_x[256]; // 支援最大 cols = 16384
+    for (int g = 0; g < n_groups; g++) {
+        float s = 0.0f;
+        const float* xp = x + g * 64;
+        for (int i = 0; i < 64; i++) s += xp[i];
+        sum_x[g] = s;
+    }
+    pool_.parallel_for(t.rows, [&](int r0, int r1) {
+        for (int r = r0; r < r1; r++) {
+            out[r] = q4_dot_row(t.weight + static_cast<size_t>(r) * stride_w,
+                                t.scales + static_cast<size_t>(r) * n_groups,
+                                t.biases + static_cast<size_t>(r) * n_groups,
+                                x, sum_x, n_groups);
+        }
+    });
 }
 
 bool Gemma3Engine::load(const std::string& safetensors_path, const std::string& vocab_bin_path, std::string& err_out) {
     unload();
 
-    // 1. 載入精簡 262K 詞表 gemma3_vocab.bin
+    // 1. 載入 262K 詞表
     {
         std::ifstream vf(vocab_bin_path, std::ios::binary);
         if (!vf) {
@@ -277,8 +321,8 @@ bool Gemma3Engine::load(const std::string& safetensors_path, const std::string& 
         }
         uint32_t n_vocab = 0;
         vf.read(reinterpret_cast<char*>(&n_vocab), 4);
-        if (n_vocab != VOCAB_SIZE) {
-            err_out = "詞表大小不符: " + std::to_string(n_vocab);
+        if (n_vocab == 0 || n_vocab > 300000) {
+            err_out = "詞表大小無效: " + std::to_string(n_vocab);
             return false;
         }
         id_to_tok_.resize(n_vocab);
@@ -328,6 +372,40 @@ bool Gemma3Engine::load(const std::string& safetensors_path, const std::string& 
     auto spans = parse_safetensors_header(reinterpret_cast<const char*>(base + 8), static_cast<size_t>(header_len));
     const uint8_t* data_base = base + 8 + header_len;
 
+    // 3. 動態從張量形狀自動偵測 Gemma-3-270M / Gemma-3-1B 規格
+    auto it_emb = spans.find("model.embed_tokens.weight");
+    auto it_qn = spans.find("model.layers.0.self_attn.q_norm.weight");
+    auto it_qp = spans.find("model.layers.0.self_attn.q_proj.weight");
+    auto it_kp = spans.find("model.layers.0.self_attn.k_proj.weight");
+    auto it_gp = spans.find("model.layers.0.mlp.gate_proj.weight");
+    if (it_emb == spans.end() || it_qn == spans.end() || it_qp == spans.end() ||
+        it_kp == spans.end() || it_gp == spans.end() ||
+        it_emb->second.shape.size() != 2 || it_qn->second.shape.size() != 1) {
+        err_out = "非 Gemma-3 4-bit .safetensors 結構";
+        unload();
+        return false;
+    }
+
+    cfg_.vocab_size = it_emb->second.shape[0];
+    cfg_.d_model = it_emb->second.shape[1] * 8; // U32 packs 8 x 4-bit
+    cfg_.head_dim = it_qn->second.shape[0];
+    cfg_.n_heads = it_qp->second.shape[0] / cfg_.head_dim;
+    cfg_.n_kv_heads = it_kp->second.shape[0] / cfg_.head_dim;
+    cfg_.d_ff = it_gp->second.shape[0];
+    cfg_.max_seq = 1024;
+    cfg_.sliding_window = 512;
+
+    int n_layers = 0;
+    while (spans.find("model.layers." + std::to_string(n_layers) + ".input_layernorm.weight") != spans.end()) {
+        n_layers++;
+    }
+    if (n_layers <= 0) {
+        err_out = "偵測不到 Transformer 層";
+        unload();
+        return false;
+    }
+    cfg_.n_layers = n_layers;
+
     auto req_u16 = [&](const std::string& k) -> const uint16_t* {
         auto it = spans.find(k);
         if (it == spans.end()) { err_out = "缺少張量: " + k; return nullptr; }
@@ -338,7 +416,7 @@ bool Gemma3Engine::load(const std::string& safetensors_path, const std::string& 
         auto is = spans.find(prefix + ".scales");
         auto ib = spans.find(prefix + ".biases");
         if (iw == spans.end() || is == spans.end() || ib == spans.end()) {
-            err_out = "缺少 4-bit 量化張量: " + prefix;
+            err_out = "缺少 4-bit 張量: " + prefix;
             return false;
         }
         out.weight = reinterpret_cast<const uint32_t*>(data_base + iw->second.start);
@@ -349,14 +427,15 @@ bool Gemma3Engine::load(const std::string& safetensors_path, const std::string& 
         return true;
     };
 
-    if (!req_q4("model.embed_tokens", VOCAB_SIZE, D, embed_tokens_)) { unload(); return false; }
+    if (!req_q4("model.embed_tokens", cfg_.vocab_size, cfg_.d_model, embed_tokens_)) { unload(); return false; }
     final_norm_ = req_u16("model.norm.weight");
     if (!final_norm_) { unload(); return false; }
 
-    for (int l = 0; l < N_LAYERS; l++) {
+    layers_.resize(cfg_.n_layers);
+    for (int l = 0; l < cfg_.n_layers; l++) {
         std::string p = "model.layers." + std::to_string(l) + ".";
         Gemma3Layer& L = layers_[l];
-        L.is_global = ((l + 1) % 6 == 0); // layers 5, 11, 17
+        L.is_global = ((l + 1) % 6 == 0);
         L.input_ln = req_u16(p + "input_layernorm.weight");
         L.post_attn_ln = req_u16(p + "post_attention_layernorm.weight");
         L.pre_ff_ln = req_u16(p + "pre_feedforward_layernorm.weight");
@@ -367,28 +446,27 @@ bool Gemma3Engine::load(const std::string& safetensors_path, const std::string& 
             unload();
             return false;
         }
-        if (!req_q4(p + "self_attn.q_proj", N_HEADS * HEAD_DIM, D, L.q_proj) ||
-            !req_q4(p + "self_attn.k_proj", N_KV_HEADS * HEAD_DIM, D, L.k_proj) ||
-            !req_q4(p + "self_attn.v_proj", N_KV_HEADS * HEAD_DIM, D, L.v_proj) ||
-            !req_q4(p + "self_attn.o_proj", D, N_HEADS * HEAD_DIM, L.o_proj) ||
-            !req_q4(p + "mlp.gate_proj", D_FF, D, L.gate_proj) ||
-            !req_q4(p + "mlp.up_proj", D_FF, D, L.up_proj) ||
-            !req_q4(p + "mlp.down_proj", D, D_FF, L.down_proj)) {
+        if (!req_q4(p + "self_attn.q_proj", cfg_.n_heads * cfg_.head_dim, cfg_.d_model, L.q_proj) ||
+            !req_q4(p + "self_attn.k_proj", cfg_.n_kv_heads * cfg_.head_dim, cfg_.d_model, L.k_proj) ||
+            !req_q4(p + "self_attn.v_proj", cfg_.n_kv_heads * cfg_.head_dim, cfg_.d_model, L.v_proj) ||
+            !req_q4(p + "self_attn.o_proj", cfg_.d_model, cfg_.n_heads * cfg_.head_dim, L.o_proj) ||
+            !req_q4(p + "mlp.gate_proj", cfg_.d_ff, cfg_.d_model, L.gate_proj) ||
+            !req_q4(p + "mlp.up_proj", cfg_.d_ff, cfg_.d_model, L.up_proj) ||
+            !req_q4(p + "mlp.down_proj", cfg_.d_model, cfg_.d_ff, L.down_proj)) {
             unload();
             return false;
         }
     }
 
-    // 3. 預計算 RoPE 表（local=10000, global=1000000）
-    int half = HEAD_DIM / 2;
-    rope_cos_local_.resize(MAX_SEQ * half);
-    rope_sin_local_.resize(MAX_SEQ * half);
-    rope_cos_global_.resize(MAX_SEQ * half);
-    rope_sin_global_.resize(MAX_SEQ * half);
-    for (int pos = 0; pos < MAX_SEQ; pos++) {
+    int half = cfg_.head_dim / 2;
+    rope_cos_local_.resize(cfg_.max_seq * half);
+    rope_sin_local_.resize(cfg_.max_seq * half);
+    rope_cos_global_.resize(cfg_.max_seq * half);
+    rope_sin_global_.resize(cfg_.max_seq * half);
+    for (int pos = 0; pos < cfg_.max_seq; pos++) {
         for (int i = 0; i < half; i++) {
-            double inv_l = 1.0 / std::pow(10000.0, (2.0 * i) / HEAD_DIM);
-            double inv_g = 1.0 / std::pow(1000000.0, (2.0 * i) / HEAD_DIM);
+            double inv_l = 1.0 / std::pow(10000.0, (2.0 * i) / cfg_.head_dim);
+            double inv_g = 1.0 / std::pow(1000000.0, (2.0 * i) / cfg_.head_dim);
             rope_cos_local_[pos * half + i] = static_cast<float>(std::cos(pos * inv_l));
             rope_sin_local_[pos * half + i] = static_cast<float>(std::sin(pos * inv_l));
             rope_cos_global_[pos * half + i] = static_cast<float>(std::cos(pos * inv_g));
@@ -399,7 +477,6 @@ bool Gemma3Engine::load(const std::string& safetensors_path, const std::string& 
 }
 
 std::vector<int> Gemma3Engine::encode_text(const std::string& text) const {
-    // 將 ASCII 空格轉為 SentencePiece ▁ (\xE2\x96\x81)
     std::string sp;
     sp.reserve(text.size() * 2);
     for (unsigned char c : text) {
@@ -424,7 +501,6 @@ std::vector<int> Gemma3Engine::encode_text(const std::string& text) const {
         if (hit >= 0) {
             ids.push_back(hit);
         } else {
-            // Byte fallback (<0x00>..<0xFF> -> 238..493)
             ids.push_back(238 + static_cast<unsigned char>(sp[i]));
             i++;
         }
@@ -435,13 +511,12 @@ std::vector<int> Gemma3Engine::encode_text(const std::string& text) const {
 std::string Gemma3Engine::decode_tokens(const std::vector<int>& ids) const {
     std::string raw;
     for (int id : ids) {
-        if (id < 0 || id >= VOCAB_SIZE) continue;
+        if (id < 0 || id >= static_cast<int>(id_to_tok_.size())) continue;
         if (id == BOS_ID || id == EOS_ID || id == START_TURN_ID || id == END_TURN_ID) continue;
         if (id >= 238 && id <= 493) {
             raw.push_back(static_cast<char>(id - 238));
         } else {
             const std::string& t = id_to_tok_[id];
-            // 將 ▁ 轉回空白
             for (size_t p = 0; p < t.size(); ) {
                 if (p + 2 < t.size() &&
                     static_cast<unsigned char>(t[p]) == 0xE2 &&
@@ -461,10 +536,21 @@ std::string Gemma3Engine::decode_tokens(const std::vector<int>& ids) const {
 void Gemma3Engine::forward_token(int token_id, int pos,
                                  std::vector<float>& k_cache, std::vector<float>& v_cache,
                                  std::vector<float>& logits_out, bool compute_logits) {
-    float x[D];
-    // 1. Dequantize embedding row + scale by sqrt(D)
-    const int n_groups = D / 64; // 10
-    const int stride_w = D / 8;  // 80
+    const int D = cfg_.d_model;
+    const int H = cfg_.n_heads;
+    const int KVH = cfg_.n_kv_heads;
+    const int HD = cfg_.head_dim;
+    const int DFF = cfg_.d_ff;
+    const int kv_dim = KVH * HD;
+    const int heads_per_kv = H / KVH;
+
+    std::vector<float> x(D), xn(D), proj(D);
+    std::vector<float> q(H * HD), k(kv_dim), v(kv_dim), attn_out(H * HD);
+    std::vector<float> gate(DFF), up(DFF);
+    std::vector<float> scores(pos + 1);
+
+    const int n_groups = D / 64;
+    const int stride_w = D / 8;
     const uint32_t* ew = embed_tokens_.weight + static_cast<size_t>(token_id) * stride_w;
     const uint16_t* es = embed_tokens_.scales + static_cast<size_t>(token_id) * n_groups;
     const uint16_t* eb = embed_tokens_.biases + static_cast<size_t>(token_id) * n_groups;
@@ -474,58 +560,51 @@ void Gemma3Engine::forward_token(int token_id, int pos,
         float bi = bf16_to_f32(eb[g]);
         for (int u = 0; u < 8; u++) {
             uint32_t p = ew[g * 8 + u];
-            for (int k = 0; k < 8; k++) {
-                float q = static_cast<float>((p >> (4 * k)) & 0xFu);
-                x[g * 64 + u * 8 + k] = (q * sc + bi) * emb_scale;
+            for (int kk = 0; kk < 8; kk++) {
+                float qv = static_cast<float>((p >> (4 * kk)) & 0xFu);
+                x[g * 64 + u * 8 + kk] = (qv * sc + bi) * emb_scale;
             }
         }
     }
 
-    float xn[D];
-    float q[N_HEADS * HEAD_DIM];
-    float k[HEAD_DIM];
-    float v[HEAD_DIM];
-    float attn_out[N_HEADS * HEAD_DIM];
-    float proj[D];
-    float gate[D_FF];
-    float up[D_FF];
-    float scores[MAX_SEQ];
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    const int half = HD / 2;
 
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HEAD_DIM)); // 1/16
-    const int half = HEAD_DIM / 2;
-
-    for (int l = 0; l < N_LAYERS; l++) {
+    for (int l = 0; l < cfg_.n_layers; l++) {
         const Gemma3Layer& L = layers_[l];
-        rms_norm_gemma3(x, L.input_ln, xn, D);
+        rms_norm_gemma3(x.data(), L.input_ln, xn.data(), D);
 
-        matvec_q4(L.q_proj, xn, q, 2);
-        matvec_q4(L.k_proj, xn, k, 1);
-        matvec_q4(L.v_proj, xn, v, 1);
+        matvec_q4(L.q_proj, xn.data(), q.data());
+        matvec_q4(L.k_proj, xn.data(), k.data());
+        matvec_q4(L.v_proj, xn.data(), v.data());
 
-        for (int h = 0; h < N_HEADS; h++) {
-            rms_norm_gemma3(q + h * HEAD_DIM, L.q_norm, q + h * HEAD_DIM, HEAD_DIM);
+        for (int h = 0; h < H; h++) {
+            rms_norm_gemma3(q.data() + h * HD, L.q_norm, q.data() + h * HD, HD);
         }
-        rms_norm_gemma3(k, L.k_norm, k, HEAD_DIM);
+        for (int kh = 0; kh < KVH; kh++) {
+            rms_norm_gemma3(k.data() + kh * HD, L.k_norm, k.data() + kh * HD, HD);
+        }
 
         const float* cos_p = L.is_global ? (rope_cos_global_.data() + pos * half)
                                          : (rope_cos_local_.data() + pos * half);
         const float* sin_p = L.is_global ? (rope_sin_global_.data() + pos * half)
                                          : (rope_sin_local_.data() + pos * half);
-        apply_rope(q, N_HEADS, HEAD_DIM, cos_p, sin_p);
-        apply_rope(k, 1, HEAD_DIM, cos_p, sin_p);
+        apply_rope(q.data(), H, HD, cos_p, sin_p);
+        apply_rope(k.data(), KVH, HD, cos_p, sin_p);
 
-        size_t layer_base = static_cast<size_t>(l) * MAX_SEQ * HEAD_DIM;
-        std::memcpy(k_cache.data() + layer_base + static_cast<size_t>(pos) * HEAD_DIM, k, HEAD_DIM * sizeof(float));
-        std::memcpy(v_cache.data() + layer_base + static_cast<size_t>(pos) * HEAD_DIM, v, HEAD_DIM * sizeof(float));
+        size_t layer_base = static_cast<size_t>(l) * cfg_.max_seq * kv_dim;
+        std::memcpy(k_cache.data() + layer_base + static_cast<size_t>(pos) * kv_dim, k.data(), kv_dim * sizeof(float));
+        std::memcpy(v_cache.data() + layer_base + static_cast<size_t>(pos) * kv_dim, v.data(), kv_dim * sizeof(float));
 
-        int start_t = L.is_global ? 0 : std::max(0, pos - 511);
-        for (int h = 0; h < N_HEADS; h++) {
-            const float* qh = q + h * HEAD_DIM;
+        int start_t = L.is_global ? 0 : std::max(0, pos - (cfg_.sliding_window - 1));
+        for (int h = 0; h < H; h++) {
+            int kv_h = h / heads_per_kv;
+            const float* qh = q.data() + h * HD;
             float max_sc = -1e30f;
             for (int t = start_t; t <= pos; t++) {
-                const float* kt = k_cache.data() + layer_base + static_cast<size_t>(t) * HEAD_DIM;
+                const float* kt = k_cache.data() + layer_base + static_cast<size_t>(t) * kv_dim + kv_h * HD;
                 float dot = 0.0f;
-                for (int d = 0; d < HEAD_DIM; d++) dot += qh[d] * kt[d];
+                for (int d = 0; d < HD; d++) dot += qh[d] * kt[d];
                 float sc = dot * attn_scale;
                 scores[t] = sc;
                 if (sc > max_sc) max_sc = sc;
@@ -537,75 +616,94 @@ void Gemma3Engine::forward_token(int token_id, int pos,
                 sum_e += e;
             }
             float inv_e = 1.0f / sum_e;
-            float* oh = attn_out + h * HEAD_DIM;
-            std::memset(oh, 0, HEAD_DIM * sizeof(float));
+            float* oh = attn_out.data() + h * HD;
+            std::memset(oh, 0, HD * sizeof(float));
             for (int t = start_t; t <= pos; t++) {
                 float w = scores[t] * inv_e;
-                const float* vt = v_cache.data() + layer_base + static_cast<size_t>(t) * HEAD_DIM;
-                for (int d = 0; d < HEAD_DIM; d++) oh[d] += w * vt[d];
+                const float* vt = v_cache.data() + layer_base + static_cast<size_t>(t) * kv_dim + kv_h * HD;
+                for (int d = 0; d < HD; d++) oh[d] += w * vt[d];
             }
         }
 
-        matvec_q4(L.o_proj, attn_out, proj, 2);
-        rms_norm_gemma3(proj, L.post_attn_ln, proj, D);
+        matvec_q4(L.o_proj, attn_out.data(), proj.data());
+        rms_norm_gemma3(proj.data(), L.post_attn_ln, proj.data(), D);
         for (int i = 0; i < D; i++) x[i] += proj[i];
 
-        rms_norm_gemma3(x, L.pre_ff_ln, xn, D);
-        matvec_q4(L.gate_proj, xn, gate, 4);
-        matvec_q4(L.up_proj, xn, up, 4);
-        for (int i = 0; i < D_FF; i++) gate[i] = gelu_tanh(gate[i]) * up[i];
-        matvec_q4(L.down_proj, gate, proj, 2);
-        rms_norm_gemma3(proj, L.post_ff_ln, proj, D);
+        rms_norm_gemma3(x.data(), L.pre_ff_ln, xn.data(), D);
+        matvec_q4(L.gate_proj, xn.data(), gate.data());
+        matvec_q4(L.up_proj, xn.data(), up.data());
+        for (int i = 0; i < DFF; i++) gate[i] = gelu_tanh(gate[i]) * up[i];
+        matvec_q4(L.down_proj, gate.data(), proj.data());
+        rms_norm_gemma3(proj.data(), L.post_ff_ln, proj.data(), D);
         for (int i = 0; i < D; i++) x[i] += proj[i];
     }
 
     if (!compute_logits) return;
 
-    rms_norm_gemma3(x, final_norm_, xn, D);
-    logits_out.resize(VOCAB_SIZE);
-    matvec_q4(embed_tokens_, xn, logits_out.data(), 4);
+    rms_norm_gemma3(x.data(), final_norm_, xn.data(), D);
+    logits_out.resize(cfg_.vocab_size);
+    matvec_q4(embed_tokens_, xn.data(), logits_out.data());
 }
 
-std::string Gemma3Engine::chat(const std::string& system_prompt, const std::string& user_prompt, const GenParams& params) {
-    if (!is_loaded()) return "";
+std::string Gemma3Engine::chat_multi_turn(const std::string& system_prompt,
+                                          const std::vector<std::string>& roles,
+                                          const std::vector<std::string>& contents,
+                                          const GenParams& params) {
+    if (!is_loaded() || roles.empty()) return "";
 
-    // Gemma-3 Chat Template:
-    // <bos><start_of_turn>user\n{system}\n\n{user}<end_of_turn>\n<start_of_turn>model\n
     std::vector<int> prompt_ids;
     prompt_ids.push_back(BOS_ID);
-    prompt_ids.push_back(START_TURN_ID);
-    prompt_ids.push_back(2364); // "user"
-    prompt_ids.push_back(NL_ID);
-    std::string combined = system_prompt.empty() ? user_prompt : (system_prompt + "\n\n" + user_prompt);
-    auto body_ids = encode_text(combined);
-    prompt_ids.insert(prompt_ids.end(), body_ids.begin(), body_ids.end());
-    prompt_ids.push_back(END_TURN_ID);
-    prompt_ids.push_back(NL_ID);
+
+    // 保留最近最多 6 輪對話，避免超出 MAX_SEQ
+    size_t start_turn = (roles.size() > 6) ? (roles.size() - 6) : 0;
+    bool injected_sys = false;
+
+    for (size_t i = start_turn; i < roles.size(); i++) {
+        bool is_user = (roles[i] == "user");
+        prompt_ids.push_back(START_TURN_ID);
+        prompt_ids.push_back(is_user ? 2364 : 4368); // "user" / "model"
+        prompt_ids.push_back(NL_ID);
+
+        std::string body = contents[i];
+        if (is_user && !injected_sys && !system_prompt.empty()) {
+            body = system_prompt + "\n\n" + body;
+            injected_sys = true;
+        }
+        auto ids = encode_text(body);
+        prompt_ids.insert(prompt_ids.end(), ids.begin(), ids.end());
+        prompt_ids.push_back(END_TURN_ID);
+        prompt_ids.push_back(NL_ID);
+    }
+
     prompt_ids.push_back(START_TURN_ID);
     prompt_ids.push_back(4368); // "model"
     prompt_ids.push_back(NL_ID);
 
-    std::vector<float> k_cache(static_cast<size_t>(N_LAYERS) * MAX_SEQ * HEAD_DIM, 0.0f);
-    std::vector<float> v_cache(static_cast<size_t>(N_LAYERS) * MAX_SEQ * HEAD_DIM, 0.0f);
+    if (static_cast<int>(prompt_ids.size()) >= cfg_.max_seq - 16) {
+        prompt_ids.resize(cfg_.max_seq - 16);
+    }
+
+    const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
+    std::vector<float> k_cache(static_cast<size_t>(cfg_.n_layers) * cfg_.max_seq * kv_dim, 0.0f);
+    std::vector<float> v_cache(static_cast<size_t>(cfg_.n_layers) * cfg_.max_seq * kv_dim, 0.0f);
     std::vector<float> logits;
 
     int pos = 0;
-    for (size_t i = 0; i < prompt_ids.size() && pos < MAX_SEQ - 1; i++) {
+    for (size_t i = 0; i < prompt_ids.size(); i++) {
         forward_token(prompt_ids[i], pos, k_cache, v_cache, logits, i + 1 == prompt_ids.size());
         pos++;
     }
 
     std::mt19937 rng(params.seed >= 0 ? static_cast<uint32_t>(params.seed) : std::random_device{}());
     std::vector<int> gen_ids;
-    int max_new = std::max(8, std::min(params.max_tokens, MAX_SEQ - pos));
+    int max_new = std::max(8, std::min(params.max_tokens, cfg_.max_seq - pos));
 
-    for (int step = 0; step < max_new && pos < MAX_SEQ; step++) {
-        // Repeat penalty
+    for (int step = 0; step < max_new && pos < cfg_.max_seq; step++) {
         if (params.penalty_last_n > 0 && params.penalty_repeat > 1.0001f && !gen_ids.empty()) {
             int start = std::max(0, static_cast<int>(gen_ids.size()) - params.penalty_last_n);
             for (int i = start; i < static_cast<int>(gen_ids.size()); i++) {
                 int tid = gen_ids[i];
-                if (tid >= 0 && tid < VOCAB_SIZE) {
+                if (tid >= 0 && tid < cfg_.vocab_size) {
                     logits[tid] = (logits[tid] > 0.0f) ? (logits[tid] / params.penalty_repeat)
                                                        : (logits[tid] * params.penalty_repeat);
                 }
@@ -616,11 +714,10 @@ std::string Gemma3Engine::chat(const std::string& system_prompt, const std::stri
         if (params.temperature <= 0.001f) {
             next_id = static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
         } else {
-            // Top-K partial sort for speed on 262K vocab
             int k = std::max(1, std::min(params.top_k, 256));
             std::vector<int> top_idx(k);
             std::vector<float> top_val(k, -1e30f);
-            for (int i = 0; i < VOCAB_SIZE; i++) {
+            for (int i = 0; i < cfg_.vocab_size; i++) {
                 float v = logits[i];
                 if (v > top_val[k - 1]) {
                     int j = k - 1;

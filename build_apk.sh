@@ -40,6 +40,7 @@ javac --release 11 -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" \
   "$APP_DIR/src/com/whypuss/whyllm/GenerationConfig.java" \
   "$APP_DIR/src/com/whypuss/whyllm/Tokenizer2048.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MathSandbox.java" \
+  "$APP_DIR/src/com/whypuss/whyllm/PhoneTools.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MicroAddEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/WhyLLMMath5MEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/Gemma3NativeEngine.java" \

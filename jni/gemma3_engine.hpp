@@ -1,14 +1,19 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace whyllm {
 
 struct GenParams {
-    int max_tokens = 96;
+    int max_tokens = 128;
     float temperature = 0.0f;
     int top_k = 40;
     float top_p = 0.95f;
@@ -44,17 +49,40 @@ struct Gemma3Layer {
     bool is_global = false;
 };
 
+// 動態從 safetensors 標頭自動偵測 Gemma-3-270M / Gemma-3-1B 規格
+struct Gemma3Config {
+    int vocab_size = 262144;
+    int d_model = 640;
+    int n_layers = 18;
+    int n_heads = 4;
+    int n_kv_heads = 1;
+    int head_dim = 256;
+    int d_ff = 2048;
+    int max_seq = 1024;
+    int sliding_window = 512;
+};
+
+// 輕量常駐執行緒池（消除每次 matvec 重建 std::thread 的開銷）
+class SimpleThreadPool {
+public:
+    explicit SimpleThreadPool(int n_threads = 4);
+    ~SimpleThreadPool();
+    void parallel_for(int n_items, const std::function<void(int, int)>& fn);
+
+private:
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::function<void(int, int)> task_;
+    int total_items_ = 0;
+    int active_workers_ = 0;
+    uint64_t generation_ = 0;
+    bool stop_ = false;
+};
+
 class Gemma3Engine {
 public:
-    static constexpr int VOCAB_SIZE = 262144;
-    static constexpr int D = 640;
-    static constexpr int N_LAYERS = 18;
-    static constexpr int N_HEADS = 4;
-    static constexpr int N_KV_HEADS = 1;
-    static constexpr int HEAD_DIM = 256;
-    static constexpr int D_FF = 2048;
-    static constexpr int GROUP_SIZE = 64;
-    static constexpr int MAX_SEQ = 512;
     static constexpr int BOS_ID = 2;
     static constexpr int EOS_ID = 1;
     static constexpr int START_TURN_ID = 105;
@@ -67,30 +95,37 @@ public:
     bool load(const std::string& safetensors_path, const std::string& vocab_bin_path, std::string& err_out);
     void unload();
     bool is_loaded() const { return mapped_ptr_ != nullptr && !id_to_tok_.empty(); }
+    const Gemma3Config& config() const { return cfg_; }
 
     std::vector<int> encode_text(const std::string& text) const;
     std::string decode_tokens(const std::vector<int>& ids) const;
 
-    std::string chat(const std::string& system_prompt, const std::string& user_prompt, const GenParams& params);
+    // 支援多輪對話（roles 與 contents 成對傳入："user" / "model"）
+    std::string chat_multi_turn(const std::string& system_prompt,
+                                const std::vector<std::string>& roles,
+                                const std::vector<std::string>& contents,
+                                const GenParams& params);
 
 private:
     void* mapped_ptr_ = nullptr;
     size_t mapped_size_ = 0;
     int fd_ = -1;
 
+    Gemma3Config cfg_;
     Q4Tensor embed_tokens_;
     const uint16_t* final_norm_ = nullptr;
-    Gemma3Layer layers_[N_LAYERS];
+    std::vector<Gemma3Layer> layers_;
 
-    // Precomputed RoPE tables [MAX_SEQ * (HEAD_DIM/2)]
     std::vector<float> rope_cos_local_, rope_sin_local_;
     std::vector<float> rope_cos_global_, rope_sin_global_;
 
-    // Tokenizer
     std::vector<std::string> id_to_tok_;
     std::unordered_map<std::string, int> tok_to_id_;
     int max_tok_bytes_ = 24;
 
+    SimpleThreadPool pool_{4};
+
+    void matvec_q4(const Q4Tensor& t, const float* x, float* out);
     void forward_token(int token_id, int pos,
                        std::vector<float>& k_cache, std::vector<float>& v_cache,
                        std::vector<float>& logits_out, bool compute_logits);

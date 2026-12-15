@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "gemma3_engine.hpp"
 
@@ -24,8 +25,7 @@ Java_com_whypuss_whyllm_Gemma3NativeEngine_nativeLoad(
 
     std::lock_guard<std::mutex> lk(g_mutex);
     g_last_err.clear();
-    bool ok = g_engine.load(sp, vp, g_last_err);
-    return ok ? JNI_TRUE : JNI_FALSE;
+    return g_engine.load(sp, vp, g_last_err) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
@@ -41,17 +41,40 @@ Java_com_whypuss_whyllm_Gemma3NativeEngine_nativeLastError(JNIEnv* env, jclass) 
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_whypuss_whyllm_Gemma3NativeEngine_nativeChat(
-    JNIEnv* env, jclass, jstring jSys, jstring jUser,
+Java_com_whypuss_whyllm_Gemma3NativeEngine_nativeModelInfo(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (!g_engine.is_loaded()) return env->NewStringUTF("");
+    const auto& c = g_engine.config();
+    std::string info = "Gemma-3 " + std::to_string(c.n_layers) + "L·d" + std::to_string(c.d_model);
+    return env->NewStringUTF(info.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_whypuss_whyllm_Gemma3NativeEngine_nativeChatMultiTurn(
+    JNIEnv* env, jclass, jstring jSys, jobjectArray jRoles, jobjectArray jContents,
     jint maxTokens, jfloat temperature, jint topK, jfloat topP,
     jfloat minP, jint penaltyLastN, jfloat penaltyRepeat, jint seed) {
 
     const char* sysC = env->GetStringUTFChars(jSys, nullptr);
-    const char* usrC = env->GetStringUTFChars(jUser, nullptr);
     std::string sysStr(sysC ? sysC : "");
-    std::string usrStr(usrC ? usrC : "");
     if (sysC) env->ReleaseStringUTFChars(jSys, sysC);
-    if (usrC) env->ReleaseStringUTFChars(jUser, usrC);
+
+    jsize n = env->GetArrayLength(jRoles);
+    std::vector<std::string> roles, contents;
+    roles.reserve(n);
+    contents.reserve(n);
+    for (jsize i = 0; i < n; i++) {
+        jstring jr = static_cast<jstring>(env->GetObjectArrayElement(jRoles, i));
+        jstring jc = static_cast<jstring>(env->GetObjectArrayElement(jContents, i));
+        const char* rc = env->GetStringUTFChars(jr, nullptr);
+        const char* cc = env->GetStringUTFChars(jc, nullptr);
+        roles.emplace_back(rc ? rc : "user");
+        contents.emplace_back(cc ? cc : "");
+        if (rc) env->ReleaseStringUTFChars(jr, rc);
+        if (cc) env->ReleaseStringUTFChars(jc, cc);
+        env->DeleteLocalRef(jr);
+        env->DeleteLocalRef(jc);
+    }
 
     whyllm::GenParams p;
     p.max_tokens = maxTokens;
@@ -66,7 +89,7 @@ Java_com_whypuss_whyllm_Gemma3NativeEngine_nativeChat(
     std::string out;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
-        out = g_engine.chat(sysStr, usrStr, p);
+        out = g_engine.chat_multi_turn(sysStr, roles, contents, p);
     }
     return env->NewStringUTF(out.c_str());
 }
