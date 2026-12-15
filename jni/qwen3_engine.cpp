@@ -128,7 +128,6 @@ std::unordered_map<std::string, Q3TensorInfo> parse_q3_header(const char* json, 
     return map;
 }
 
-// Qwen3 標準 RMSNorm（直接乘 w，不加 1.0）
 inline void rms_norm_qwen3(const float* x, const uint16_t* w_bf16, float* out, int n) {
     float ss = 0.0f;
     for (int i = 0; i < n; i++) ss += x[i] * x[i];
@@ -138,9 +137,15 @@ inline void rms_norm_qwen3(const float* x, const uint16_t* w_bf16, float* out, i
     }
 }
 
+// 純暫存器 ARM64 NEON 4-bit 解包＋FMA 內積（零堆疊讀寫，一次處理 16 個 4-bit 權重）
 inline float q4_dot_row_q3(const uint32_t* w_row, const uint16_t* s_row, const uint16_t* b_row,
                            const float* x, const float* sum_x, int n_groups) {
     float total = 0.0f;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const uint32x4_t mask_f = vdupq_n_u32(0xFu);
+    const int32x4_t shift_lo = {0, -4, -8, -12};
+    const int32x4_t shift_hi = {-16, -20, -24, -28};
+#endif
     for (int g = 0; g < n_groups; g++) {
         float sc = bf16_to_f32_q(s_row[g]);
         float bi = bf16_to_f32_q(b_row[g]);
@@ -150,24 +155,22 @@ inline float q4_dot_row_q3(const uint32_t* w_row, const uint16_t* s_row, const u
 #if defined(__ARM_NEON) || defined(__aarch64__)
         float32x4_t acc0 = vdupq_n_f32(0.0f);
         float32x4_t acc1 = vdupq_n_f32(0.0f);
-        for (int u = 0; u < 8; u++) {
-            uint32_t packed = wp[u];
-            float q0[4] = {
-                static_cast<float>(packed & 0xFu),
-                static_cast<float>((packed >> 4) & 0xFu),
-                static_cast<float>((packed >> 8) & 0xFu),
-                static_cast<float>((packed >> 12) & 0xFu),
-            };
-            float q1[4] = {
-                static_cast<float>((packed >> 16) & 0xFu),
-                static_cast<float>((packed >> 20) & 0xFu),
-                static_cast<float>((packed >> 24) & 0xFu),
-                static_cast<float>((packed >> 28) & 0xFu),
-            };
-            acc0 = vmlaq_f32(acc0, vld1q_f32(q0), vld1q_f32(xp + u * 8));
-            acc1 = vmlaq_f32(acc1, vld1q_f32(q1), vld1q_f32(xp + u * 8 + 4));
+        float32x4_t acc2 = vdupq_n_f32(0.0f);
+        float32x4_t acc3 = vdupq_n_f32(0.0f);
+        for (int u = 0; u < 8; u += 2) {
+            uint32x4_t p0 = vdupq_n_u32(wp[u]);
+            uint32x4_t p1 = vdupq_n_u32(wp[u + 1]);
+            float32x4_t q0 = vcvtq_f32_u32(vandq_u32(vshlq_u32(p0, shift_lo), mask_f));
+            float32x4_t q1 = vcvtq_f32_u32(vandq_u32(vshlq_u32(p0, shift_hi), mask_f));
+            float32x4_t q2 = vcvtq_f32_u32(vandq_u32(vshlq_u32(p1, shift_lo), mask_f));
+            float32x4_t q3 = vcvtq_f32_u32(vandq_u32(vshlq_u32(p1, shift_hi), mask_f));
+            const float* xu = xp + u * 8;
+            acc0 = vfmaq_f32(acc0, q0, vld1q_f32(xu));
+            acc1 = vfmaq_f32(acc1, q1, vld1q_f32(xu + 4));
+            acc2 = vfmaq_f32(acc2, q2, vld1q_f32(xu + 8));
+            acc3 = vfmaq_f32(acc3, q3, vld1q_f32(xu + 12));
         }
-        float dot = vaddvq_f32(vaddq_f32(acc0, acc1));
+        float dot = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
 #else
         float dot = 0.0f;
         for (int u = 0; u < 8; u++) {
@@ -222,6 +225,12 @@ void Qwen3Engine::unload() {
     layers_.clear();
     id_to_bytes_.clear();
     bytes_to_id_.clear();
+    cached_sys_prompt_.clear();
+    cached_sys_len_ = 0;
+    sys_k_cache_.clear();
+    sys_v_cache_.clear();
+    run_k_cache_.clear();
+    run_v_cache_.clear();
 }
 
 void Qwen3Engine::matvec_q4(const Q4Tensor& t, const float* x, float* out) {
@@ -247,7 +256,6 @@ void Qwen3Engine::matvec_q4(const Q4Tensor& t, const float* x, float* out) {
 bool Qwen3Engine::load(const std::string& safetensors_path, const std::string& vocab_bin_path, std::string& err_out) {
     unload();
 
-    // 1. 載入原始 UTF-8 byte 詞表 qwen3_vocab.bin
     {
         std::ifstream vf(vocab_bin_path, std::ios::binary);
         if (!vf) {
@@ -278,7 +286,6 @@ bool Qwen3Engine::load(const std::string& safetensors_path, const std::string& v
         }
     }
 
-    // 2. mmap safetensors
     fd_ = open(safetensors_path.c_str(), O_RDONLY);
     if (fd_ < 0) {
         err_out = "無法開啟 .safetensors 檔案";
@@ -311,7 +318,6 @@ bool Qwen3Engine::load(const std::string& safetensors_path, const std::string& v
     auto spans = parse_q3_header(reinterpret_cast<const char*>(base + 8), static_cast<size_t>(header_len));
     const uint8_t* data_base = base + 8 + header_len;
 
-    // 3. 動態偵測 Qwen3-0.6B / 1.7B / 4B 結構
     auto it_emb = spans.find("model.embed_tokens.weight");
     auto it_qn = spans.find("model.layers.0.self_attn.q_norm.weight");
     auto it_qp = spans.find("model.layers.0.self_attn.q_proj.weight");
@@ -400,6 +406,23 @@ bool Qwen3Engine::load(const std::string& safetensors_path, const std::string& v
             rope_sin_[pos * half + i] = static_cast<float>(std::sin(pos * inv));
         }
     }
+
+    // 預先配置所有緩衝區（推論期間零 malloc）
+    const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
+    buf_x_.resize(cfg_.d_model);
+    buf_xn_.resize(cfg_.d_model);
+    buf_proj_.resize(cfg_.d_model);
+    buf_q_.resize(cfg_.n_heads * cfg_.head_dim);
+    buf_k_.resize(kv_dim);
+    buf_v_.resize(kv_dim);
+    buf_attn_.resize(cfg_.n_heads * cfg_.head_dim);
+    buf_gate_.resize(cfg_.d_ff);
+    buf_up_.resize(cfg_.d_ff);
+    buf_scores_.resize(cfg_.max_seq);
+
+    size_t cache_elems = static_cast<size_t>(cfg_.n_layers) * cfg_.max_seq * kv_dim;
+    run_k_cache_.assign(cache_elems, 0.0f);
+    run_v_cache_.assign(cache_elems, 0.0f);
     return true;
 }
 
@@ -449,11 +472,6 @@ void Qwen3Engine::forward_token(int token_id, int pos,
     const int kv_dim = KVH * HD;
     const int heads_per_kv = H / KVH;
 
-    std::vector<float> x(D), xn(D), proj(D);
-    std::vector<float> q(H * HD), k(kv_dim), v(kv_dim), attn_out(H * HD);
-    std::vector<float> gate(DFF), up(DFF);
-    std::vector<float> scores(pos + 1);
-
     const int n_groups = D / 64;
     const int stride_w = D / 8;
     const uint32_t* ew = embed_tokens_.weight + static_cast<size_t>(token_id) * stride_w;
@@ -466,7 +484,7 @@ void Qwen3Engine::forward_token(int token_id, int pos,
             uint32_t p = ew[g * 8 + u];
             for (int kk = 0; kk < 8; kk++) {
                 float qv = static_cast<float>((p >> (4 * kk)) & 0xFu);
-                x[g * 64 + u * 8 + kk] = qv * sc + bi;
+                buf_x_[g * 64 + u * 8 + kk] = qv * sc + bi;
             }
         }
     }
@@ -478,79 +496,80 @@ void Qwen3Engine::forward_token(int token_id, int pos,
 
     for (int l = 0; l < cfg_.n_layers; l++) {
         const Qwen3Layer& L = layers_[l];
-        rms_norm_qwen3(x.data(), L.input_ln, xn.data(), D);
+        rms_norm_qwen3(buf_x_.data(), L.input_ln, buf_xn_.data(), D);
 
-        matvec_q4(L.q_proj, xn.data(), q.data());
-        matvec_q4(L.k_proj, xn.data(), k.data());
-        matvec_q4(L.v_proj, xn.data(), v.data());
+        matvec_q4(L.q_proj, buf_xn_.data(), buf_q_.data());
+        matvec_q4(L.k_proj, buf_xn_.data(), buf_k_.data());
+        matvec_q4(L.v_proj, buf_xn_.data(), buf_v_.data());
 
         for (int h = 0; h < H; h++) {
-            rms_norm_qwen3(q.data() + h * HD, L.q_norm, q.data() + h * HD, HD);
+            rms_norm_qwen3(buf_q_.data() + h * HD, L.q_norm, buf_q_.data() + h * HD, HD);
         }
         for (int kh = 0; kh < KVH; kh++) {
-            rms_norm_qwen3(k.data() + kh * HD, L.k_norm, k.data() + kh * HD, HD);
+            rms_norm_qwen3(buf_k_.data() + kh * HD, L.k_norm, buf_k_.data() + kh * HD, HD);
         }
 
-        apply_rope_q3(q.data(), H, HD, cos_p, sin_p);
-        apply_rope_q3(k.data(), KVH, HD, cos_p, sin_p);
+        apply_rope_q3(buf_q_.data(), H, HD, cos_p, sin_p);
+        apply_rope_q3(buf_k_.data(), KVH, HD, cos_p, sin_p);
 
         size_t layer_base = static_cast<size_t>(l) * cfg_.max_seq * kv_dim;
-        std::memcpy(k_cache.data() + layer_base + static_cast<size_t>(pos) * kv_dim, k.data(), kv_dim * sizeof(float));
-        std::memcpy(v_cache.data() + layer_base + static_cast<size_t>(pos) * kv_dim, v.data(), kv_dim * sizeof(float));
+        std::memcpy(k_cache.data() + layer_base + static_cast<size_t>(pos) * kv_dim, buf_k_.data(), kv_dim * sizeof(float));
+        std::memcpy(v_cache.data() + layer_base + static_cast<size_t>(pos) * kv_dim, buf_v_.data(), kv_dim * sizeof(float));
 
         for (int h = 0; h < H; h++) {
             int kv_h = h / heads_per_kv;
-            const float* qh = q.data() + h * HD;
+            const float* qh = buf_q_.data() + h * HD;
             float max_sc = -1e30f;
             for (int t = 0; t <= pos; t++) {
                 const float* kt = k_cache.data() + layer_base + static_cast<size_t>(t) * kv_dim + kv_h * HD;
                 float dot = 0.0f;
                 for (int d = 0; d < HD; d++) dot += qh[d] * kt[d];
                 float sc = dot * attn_scale;
-                scores[t] = sc;
+                buf_scores_[t] = sc;
                 if (sc > max_sc) max_sc = sc;
             }
             float sum_e = 0.0f;
             for (int t = 0; t <= pos; t++) {
-                float e = std::exp(scores[t] - max_sc);
-                scores[t] = e;
+                float e = std::exp(buf_scores_[t] - max_sc);
+                buf_scores_[t] = e;
                 sum_e += e;
             }
             float inv_e = 1.0f / sum_e;
-            float* oh = attn_out.data() + h * HD;
+            float* oh = buf_attn_.data() + h * HD;
             std::memset(oh, 0, HD * sizeof(float));
             for (int t = 0; t <= pos; t++) {
-                float w = scores[t] * inv_e;
+                float w = buf_scores_[t] * inv_e;
                 const float* vt = v_cache.data() + layer_base + static_cast<size_t>(t) * kv_dim + kv_h * HD;
                 for (int d = 0; d < HD; d++) oh[d] += w * vt[d];
             }
         }
 
-        matvec_q4(L.o_proj, attn_out.data(), proj.data());
-        for (int i = 0; i < D; i++) x[i] += proj[i];
+        matvec_q4(L.o_proj, buf_attn_.data(), buf_proj_.data());
+        for (int i = 0; i < D; i++) buf_x_[i] += buf_proj_[i];
 
-        rms_norm_qwen3(x.data(), L.post_attn_ln, xn.data(), D);
-        matvec_q4(L.gate_proj, xn.data(), gate.data());
-        matvec_q4(L.up_proj, xn.data(), up.data());
+        rms_norm_qwen3(buf_x_.data(), L.post_attn_ln, buf_xn_.data(), D);
+        matvec_q4(L.gate_proj, buf_xn_.data(), buf_gate_.data());
+        matvec_q4(L.up_proj, buf_xn_.data(), buf_up_.data());
         for (int i = 0; i < DFF; i++) {
-            float g = gate[i];
-            gate[i] = (g / (1.0f + std::exp(-g))) * up[i];
+            float g = buf_gate_[i];
+            buf_gate_[i] = (g / (1.0f + std::exp(-g))) * buf_up_[i];
         }
-        matvec_q4(L.down_proj, gate.data(), proj.data());
-        for (int i = 0; i < D; i++) x[i] += proj[i];
+        matvec_q4(L.down_proj, buf_gate_.data(), buf_proj_.data());
+        for (int i = 0; i < D; i++) buf_x_[i] += buf_proj_[i];
     }
 
     if (!compute_logits) return;
 
-    rms_norm_qwen3(x.data(), final_norm_, xn.data(), D);
+    rms_norm_qwen3(buf_x_.data(), final_norm_, buf_xn_.data(), D);
     logits_out.resize(cfg_.vocab_size);
-    matvec_q4(has_separate_lm_head_ ? lm_head_ : embed_tokens_, xn.data(), logits_out.data());
+    matvec_q4(has_separate_lm_head_ ? lm_head_ : embed_tokens_, buf_xn_.data(), logits_out.data());
 }
 
 std::string Qwen3Engine::chat_multi_turn(const std::string& system_prompt,
                                          const std::vector<std::string>& roles,
                                          const std::vector<std::string>& contents,
-                                         const GenParams& params) {
+                                         const GenParams& params,
+                                         const std::function<void(const std::string&)>& on_progress) {
     if (!is_loaded() || roles.empty()) return "";
 
     auto append_str = [&](std::vector<int>& dst, const std::string& s) {
@@ -558,43 +577,75 @@ std::string Qwen3Engine::chat_multi_turn(const std::string& system_prompt,
         dst.insert(dst.end(), v.begin(), v.end());
     };
 
-    // Qwen3 ChatML + enable_thinking=False 快速直出模式
-    std::vector<int> prompt_ids;
-    if (!system_prompt.empty()) {
-        prompt_ids.push_back(IM_START_ID);
-        append_str(prompt_ids, "system\n" + system_prompt);
-        prompt_ids.push_back(IM_END_ID);
-        append_str(prompt_ids, "\n");
-    }
-
-    size_t start_turn = (roles.size() > 6) ? (roles.size() - 6) : 0;
-    for (size_t i = start_turn; i < roles.size(); i++) {
-        std::string rname = (roles[i] == "user") ? "user" : "assistant";
-        prompt_ids.push_back(IM_START_ID);
-        append_str(prompt_ids, rname + "\n" + contents[i]);
-        prompt_ids.push_back(IM_END_ID);
-        append_str(prompt_ids, "\n");
-    }
-
-    prompt_ids.push_back(IM_START_ID);
-    append_str(prompt_ids, "assistant\n");
-    prompt_ids.push_back(THINK_START_ID);
-    append_str(prompt_ids, "\n\n");
-    prompt_ids.push_back(THINK_END_ID);
-    append_str(prompt_ids, "\n\n");
-
-    if (static_cast<int>(prompt_ids.size()) >= cfg_.max_seq - 16) {
-        prompt_ids.resize(cfg_.max_seq - 16);
-    }
-
     const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
-    std::vector<float> k_cache(static_cast<size_t>(cfg_.n_layers) * cfg_.max_seq * kv_dim, 0.0f);
-    std::vector<float> v_cache(static_cast<size_t>(cfg_.n_layers) * cfg_.max_seq * kv_dim, 0.0f);
     std::vector<float> logits;
 
-    int pos = 0;
-    for (size_t i = 0; i < prompt_ids.size(); i++) {
-        forward_token(prompt_ids[i], pos, k_cache, v_cache, logits, i + 1 == prompt_ids.size());
+    // 1. System Prompt KV Cache 永久快取（只需算一次，之後每次對話直接零延遲複製！）
+    if (system_prompt != cached_sys_prompt_) {
+        std::vector<int> sys_ids;
+        if (!system_prompt.empty()) {
+            sys_ids.push_back(IM_START_ID);
+            append_str(sys_ids, "system\n" + system_prompt);
+            sys_ids.push_back(IM_END_ID);
+            append_str(sys_ids, "\n");
+        }
+        cached_sys_len_ = static_cast<int>(sys_ids.size());
+        sys_k_cache_.assign(static_cast<size_t>(cfg_.n_layers) * std::max(1, cached_sys_len_) * kv_dim, 0.0f);
+        sys_v_cache_.assign(static_cast<size_t>(cfg_.n_layers) * std::max(1, cached_sys_len_) * kv_dim, 0.0f);
+
+        for (int i = 0; i < cached_sys_len_; i++) {
+            if (on_progress && (i % 8 == 0 || i + 1 == cached_sys_len_)) {
+                on_progress("首次初始化提示詞 (" + std::to_string(i + 1) + "/" + std::to_string(cached_sys_len_) + ")…");
+            }
+            forward_token(sys_ids[i], i, run_k_cache_, run_v_cache_, logits, false);
+        }
+        // 備份每個層前 cached_sys_len_ 個 KV
+        for (int l = 0; l < cfg_.n_layers; l++) {
+            size_t src_off = static_cast<size_t>(l) * cfg_.max_seq * kv_dim;
+            size_t dst_off = static_cast<size_t>(l) * cached_sys_len_ * kv_dim;
+            std::memcpy(sys_k_cache_.data() + dst_off, run_k_cache_.data() + src_off,
+                        static_cast<size_t>(cached_sys_len_) * kv_dim * sizeof(float));
+            std::memcpy(sys_v_cache_.data() + dst_off, run_v_cache_.data() + src_off,
+                        static_cast<size_t>(cached_sys_len_) * kv_dim * sizeof(float));
+        }
+        cached_sys_prompt_ = system_prompt;
+    } else if (cached_sys_len_ > 0) {
+        // 從快取瞬間還原 System Prompt KV（< 1 ms！）
+        for (int l = 0; l < cfg_.n_layers; l++) {
+            size_t src_off = static_cast<size_t>(l) * cached_sys_len_ * kv_dim;
+            size_t dst_off = static_cast<size_t>(l) * cfg_.max_seq * kv_dim;
+            std::memcpy(run_k_cache_.data() + dst_off, sys_k_cache_.data() + src_off,
+                        static_cast<size_t>(cached_sys_len_) * kv_dim * sizeof(float));
+            std::memcpy(run_v_cache_.data() + dst_off, sys_v_cache_.data() + src_off,
+                        static_cast<size_t>(cached_sys_len_) * kv_dim * sizeof(float));
+        }
+    }
+
+    // 2. 僅編碼對話輪次（最多最近 4 輪）
+    std::vector<int> turn_ids;
+    size_t start_turn = (roles.size() > 4) ? (roles.size() - 4) : 0;
+    for (size_t i = start_turn; i < roles.size(); i++) {
+        std::string rname = (roles[i] == "user") ? "user" : "assistant";
+        turn_ids.push_back(IM_START_ID);
+        append_str(turn_ids, rname + "\n" + contents[i]);
+        turn_ids.push_back(IM_END_ID);
+        append_str(turn_ids, "\n");
+    }
+    turn_ids.push_back(IM_START_ID);
+    append_str(turn_ids, "assistant\n");
+    turn_ids.push_back(THINK_START_ID);
+    append_str(turn_ids, "\n\n");
+    turn_ids.push_back(THINK_END_ID);
+    append_str(turn_ids, "\n\n");
+
+    int pos = cached_sys_len_;
+    int avail = cfg_.max_seq - pos - 16;
+    if (static_cast<int>(turn_ids.size()) > avail) {
+        turn_ids.resize(std::max(1, avail));
+    }
+
+    for (size_t i = 0; i < turn_ids.size(); i++) {
+        forward_token(turn_ids[i], pos, run_k_cache_, run_v_cache_, logits, i + 1 == turn_ids.size());
         pos++;
     }
 
@@ -662,7 +713,10 @@ std::string Qwen3Engine::chat_multi_turn(const std::string& system_prompt,
 
         if (next_id == EOS_ID || next_id == IM_END_ID) break;
         gen_ids.push_back(next_id);
-        forward_token(next_id, pos, k_cache, v_cache, logits, true);
+        if (on_progress) {
+            on_progress(decode_tokens(gen_ids));
+        }
+        forward_token(next_id, pos, run_k_cache_, run_v_cache_, logits, true);
         pos++;
     }
 

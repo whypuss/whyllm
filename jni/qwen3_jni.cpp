@@ -53,7 +53,8 @@ JNIEXPORT jstring JNICALL
 Java_com_whypuss_whyllm_Qwen3NativeEngine_nativeChatMultiTurn(
     JNIEnv* env, jclass, jstring jSys, jobjectArray jRoles, jobjectArray jContents,
     jint maxTokens, jfloat temperature, jint topK, jfloat topP,
-    jfloat minP, jint penaltyLastN, jfloat penaltyRepeat, jint seed) {
+    jfloat minP, jint penaltyLastN, jfloat penaltyRepeat, jint seed,
+    jobject jCallback) {
 
     const char* sysC = env->GetStringUTFChars(jSys, nullptr);
     std::string sysStr(sysC ? sysC : "");
@@ -86,10 +87,32 @@ Java_com_whypuss_whyllm_Qwen3NativeEngine_nativeChatMultiTurn(
     p.penalty_repeat = penaltyRepeat;
     p.seed = seed;
 
+    jmethodID onTokenMid = nullptr;
+    if (jCallback != nullptr) {
+        jclass cbCls = env->GetObjectClass(jCallback);
+        if (cbCls != nullptr) {
+            onTokenMid = env->GetMethodID(cbCls, "onUpdate", "(Ljava/lang/String;)V");
+            env->DeleteLocalRef(cbCls);
+        }
+    }
+
+    auto progress_cb = [&](const std::string& partial) {
+        if (jCallback != nullptr && onTokenMid != nullptr) {
+            jstring jp = env->NewStringUTF(partial.c_str());
+            if (jp != nullptr) {
+                env->CallVoidMethod(jCallback, onTokenMid, jp);
+                env->DeleteLocalRef(jp);
+            }
+        }
+    };
+
+    std::function<void(const std::string&)> cb_fn;
+    if (onTokenMid != nullptr) cb_fn = progress_cb;
+
     std::string out;
     {
         std::lock_guard<std::mutex> lk(g_q3_mutex);
-        out = g_q3_engine.chat_multi_turn(sysStr, roles, contents, p);
+        out = g_q3_engine.chat_multi_turn(sysStr, roles, contents, p, cb_fn);
     }
     return env->NewStringUTF(out.c_str());
 }

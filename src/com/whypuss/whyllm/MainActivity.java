@@ -1536,7 +1536,13 @@ public class MainActivity extends Activity {
 
             worker.execute(() -> {
                 long t0 = System.nanoTime();
-                String rawOut = Qwen3NativeEngine.chatMultiTurn(sysPrompt, roles, contents, cfgCopy).trim();
+                Qwen3NativeEngine.StreamCallback streamCb = partial -> runOnUiThread(() -> {
+                    if (targetSession == activeSession && partial != null && !partial.isEmpty()) {
+                        placeholder[0].setText(partial);
+                        scrollToBottom();
+                    }
+                });
+                String rawOut = Qwen3NativeEngine.chatMultiTurn(sysPrompt, roles, contents, cfgCopy, streamCb).trim();
                 double ms = (System.nanoTime() - t0) / 1e6;
 
                 String toolCall = extractXmlTag(rawOut, "tool");
@@ -1583,7 +1589,7 @@ public class MainActivity extends Activity {
                         stepContents.add(stepPrompt);
 
                         String stepOut = Qwen3NativeEngine.chatMultiTurn(
-                            Qwen3NativeEngine.PHONE_AGENT_SYSTEM_PROMPT, stepRoles, stepContents, cfgCopy).trim();
+                            Qwen3NativeEngine.PHONE_AGENT_SYSTEM_PROMPT, stepRoles, stepContents, cfgCopy, null).trim();
                         String nextTool = extractXmlTag(stepOut, "tool");
                         if (nextTool == null) break;
 

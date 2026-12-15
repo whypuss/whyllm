@@ -8,10 +8,15 @@ import java.io.InputStream;
 import java.util.List;
 
 /**
- * Qwen3 (0.6B / 1.7B / 4B) MLX 4-bit .safetensors 原生 C++17 ARM64 NEON 推論引擎
+ * Qwen3 (0.6B / 1.7B / 4B) MLX 4-bit .safetensors 原生 C++17 ARM64 NEON 推論引擎（含 KV Cache 快取與串流打字機）
  */
 public class Qwen3NativeEngine {
 
+    public interface StreamCallback {
+        void onUpdate(String text);
+    }
+
+    // 與訓練時 100% 一致的系統提示（首次算完即永久 KV Cache，後續每輪 < 1 ms 直接複用！）
     public static final String PHONE_AGENT_SYSTEM_PROMPT =
         "你是 whyllm 手機智慧管家。你可以正常與使用者聊天，也能透過工具控制手機與操作螢幕。\n"
             + "可用工具：\n"
@@ -48,7 +53,8 @@ public class Qwen3NativeEngine {
     private static native String nativeModelInfo();
     private static native String nativeChatMultiTurn(
         String sys, String[] roles, String[] contents, int maxTokens, float temperature,
-        int topK, float topP, float minP, int penaltyLastN, float penaltyRepeat, int seed
+        int topK, float topP, float minP, int penaltyLastN, float penaltyRepeat, int seed,
+        StreamCallback callback
     );
 
     public static String load(Context ctx, File safetensorsFile) throws Exception {
@@ -67,7 +73,8 @@ public class Qwen3NativeEngine {
         if (libLoaded) nativeUnload();
     }
 
-    public static String chatMultiTurn(String systemPrompt, List<String> roles, List<String> contents, GenerationConfig cfg) {
+    public static String chatMultiTurn(String systemPrompt, List<String> roles, List<String> contents,
+                                       GenerationConfig cfg, StreamCallback callback) {
         if (!libLoaded) return "";
         if (cfg == null) cfg = GenerationConfig.defaults();
         int maxTok = Math.max(48, Math.min(cfg.nPredict, 256));
@@ -76,7 +83,8 @@ public class Qwen3NativeEngine {
             roles.toArray(new String[0]),
             contents.toArray(new String[0]),
             maxTok, cfg.temperature, cfg.topK, cfg.topP, cfg.minP,
-            cfg.penaltyLastN, cfg.penaltyRepeat, cfg.seed
+            cfg.penaltyLastN, cfg.penaltyRepeat, cfg.seed,
+            callback
         );
     }
 

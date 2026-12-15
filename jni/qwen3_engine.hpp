@@ -3,6 +3,7 @@
 #include "gemma3_engine.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -55,10 +56,12 @@ public:
     std::vector<int> encode_text(const std::string& text) const;
     std::string decode_tokens(const std::vector<int>& ids) const;
 
+    // 支援即時串流回呼 on_delta(目前完整文字或狀態)，並自動快取 System Prompt KV Cache
     std::string chat_multi_turn(const std::string& system_prompt,
                                 const std::vector<std::string>& roles,
                                 const std::vector<std::string>& contents,
-                                const GenParams& params);
+                                const GenParams& params,
+                                const std::function<void(const std::string&)>& on_progress = nullptr);
 
 private:
     void* mapped_ptr_ = nullptr;
@@ -74,12 +77,21 @@ private:
 
     std::vector<float> rope_cos_, rope_sin_;
 
+    // 可重複使用的工作緩衝區（零 forward 內 malloc）
+    std::vector<float> buf_x_, buf_xn_, buf_proj_, buf_q_, buf_k_, buf_v_, buf_attn_, buf_gate_, buf_up_, buf_scores_;
+
+    // System Prompt KV Cache 快取（換系統提示詞才重算，平常 0ms 直接沿用！）
+    std::string cached_sys_prompt_;
+    int cached_sys_len_ = 0;
+    std::vector<float> sys_k_cache_, sys_v_cache_;
+    std::vector<float> run_k_cache_, run_v_cache_;
+
     std::vector<std::string> id_to_bytes_;
     std::unordered_map<std::string, int> bytes_to_id_;
     int single_byte_id_[256];
     int max_tok_bytes_ = 24;
 
-    SimpleThreadPool pool_{4};
+    SimpleThreadPool pool_{6};
 
     void matvec_q4(const Q4Tensor& t, const float* x, float* out);
     void forward_token(int token_id, int pos,
