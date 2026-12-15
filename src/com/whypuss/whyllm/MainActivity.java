@@ -1273,6 +1273,18 @@ public class MainActivity extends Activity {
         activeSession.messages.add(new ChatMsg(true, text, null));
         renderUserBubble(text);
 
+        // 0. 自動分流：純數學與標準代數方程直接走確定性 CAS 引擎（0 延遲、100% 精確、零幻覺）
+        long tCas0 = System.nanoTime();
+        MathSandbox.CasResult cas = MathSandbox.trySolve(text);
+        if (cas != null) {
+            double ms = (System.nanoTime() - tCas0) / 1e6;
+            String tag = cas.isEquation ? "CAS 方程求解" : "CAS 確定性精算";
+            String meta = String.format("%s · %.2f 毫秒 · %s", tag, ms, cas.normalizedExpr);
+            activeSession.messages.add(new ChatMsg(false, cas.answer, meta));
+            renderAssistantBubble(cas.answer, meta);
+            return;
+        }
+
         if (!hasActiveEngine()) {
             String msg = "尚未載入模型，請點左上角 ≡ → 模型，載入或匯入 .safetensors。";
             activeSession.messages.add(new ChatMsg(false, msg, null));
