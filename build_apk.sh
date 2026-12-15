@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 零 Gradle、原生編譯並簽章 whyllm.apk（含 NDK C++17 ARM64 NEON Gemma-3-270M .so）
+# 零 Gradle、原生編譯並簽章 whyllm.apk（含 NDK C++17 ARM64 NEON Gemma-3 + Qwen3 .so 與無障礙 GUI 服務）
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -15,15 +15,17 @@ BUILD_DIR="$APP_DIR/build"
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$BUILD_DIR/res_compiled" "$BUILD_DIR/lib/arm64-v8a"
 
-# 0. 用 Android NDK 29 交叉編譯 C++17 ARM64 NEON Gemma-3-270M .safetensors 推論引擎
+# 0. 用 Android NDK 29 交叉編譯 C++17 ARM64 NEON 雙架構推論引擎（Gemma-3 + Qwen3）
 "$NDK_CLANG" -std=c++17 -O3 -shared -fPIC \
   -march=armv8.2-a+dotprod+fp16 \
   "$APP_DIR/jni/gemma3_engine.cpp" \
   "$APP_DIR/jni/gemma3_jni.cpp" \
+  "$APP_DIR/jni/qwen3_engine.cpp" \
+  "$APP_DIR/jni/qwen3_jni.cpp" \
   -llog -lm -pthread -static-libstdc++ \
   -o "$BUILD_DIR/lib/arm64-v8a/libwhyllm_gemma3.so"
 
-# 1. 編譯資源（App 圖示 mipmap）
+# 1. 編譯資源（App 圖示 mipmap + 無障礙設定 xml）
 aapt2 compile --dir "$APP_DIR/res" -o "$BUILD_DIR/res_compiled/resources.zip"
 
 # 2. 用 aapt2 打包 Manifest + 資源 + assets
@@ -40,10 +42,12 @@ javac --release 11 -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" \
   "$APP_DIR/src/com/whypuss/whyllm/GenerationConfig.java" \
   "$APP_DIR/src/com/whypuss/whyllm/Tokenizer2048.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MathSandbox.java" \
+  "$APP_DIR/src/com/whypuss/whyllm/WhyLLMAccessibilityService.java" \
   "$APP_DIR/src/com/whypuss/whyllm/PhoneTools.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MicroAddEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/WhyLLMMath5MEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/Gemma3NativeEngine.java" \
+  "$APP_DIR/src/com/whypuss/whyllm/Qwen3NativeEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MainActivity.java"
 
 # 4. 轉為 Dalvik DEX

@@ -183,6 +183,46 @@ public class PhoneTools {
                 return args.length > 0 ? openUrl(ctx, args[0]) : null;
             case "dial":
                 return args.length > 0 ? openDialer(ctx, args[0]) : null;
+            case "tap": {
+                WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
+                if (svc == null) return new ToolResult("請先在右上角 ⋮ → 開啟「無障礙控制」才能自動點擊螢幕", "GUI 代理");
+                if (args.length < 1) return null;
+                int id = Integer.parseInt(args[0]);
+                String lbl = svc.getLabel(id);
+                boolean ok = svc.performTap(id);
+                return new ToolResult(ok ? ("已點擊 [" + id + "] " + lbl) : ("點擊失敗：找不到元件 [" + id + "]"), "GUI · 點擊");
+            }
+            case "input_text": {
+                WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
+                if (svc == null) return new ToolResult("請先開啟「無障礙控制」才能自動輸入文字", "GUI 代理");
+                if (args.length < 2) return null;
+                int id = Integer.parseInt(args[0]);
+                boolean ok = svc.performInput(id, args[1]);
+                return new ToolResult(ok ? ("已在 [" + id + "] 輸入：「" + args[1] + "」") : ("輸入失敗：元件 [" + id + "]"), "GUI · 輸入");
+            }
+            case "scroll": {
+                WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
+                if (svc == null) return new ToolResult("請先開啟「無障礙控制」才能滑動螢幕", "GUI 代理");
+                String dir = args.length > 0 ? args[0] : "down";
+                boolean ok = svc.performScroll(dir);
+                return new ToolResult(ok ? ("已向 " + dir + " 滑動螢幕") : "滑動失敗", "GUI · 滑動");
+            }
+            case "back": {
+                WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
+                if (svc == null) return new ToolResult("請先開啟「無障礙控制」", "GUI 代理");
+                svc.performBack();
+                return new ToolResult("已按下返回鍵", "GUI · 返回");
+            }
+            case "home": {
+                WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
+                if (svc == null) return new ToolResult("請先開啟「無障礙控制」", "GUI 代理");
+                svc.performHome();
+                return new ToolResult("已回到主畫面", "GUI · 桌面");
+            }
+            case "done": {
+                String msg = args.length > 0 ? args[0] : "任務已完成";
+                return new ToolResult(msg, "GUI · 完成");
+            }
             default:
                 return null;
         }

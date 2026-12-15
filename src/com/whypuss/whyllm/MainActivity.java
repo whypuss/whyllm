@@ -117,6 +117,7 @@ public class MainActivity extends Activity {
     private MicroAddEngine microAddEngine;
     private WhyLLMMath5MEngine math5mEngine;
     private boolean gemma3Loaded = false;
+    private boolean qwen3Loaded = false;
     private String gemma3Info = "";
     private int activeModeIndex = 0;
     private String currentModelName = null;
@@ -126,7 +127,7 @@ public class MainActivity extends Activity {
     private ChatSession activeSession = new ChatSession("聊天");
 
     private boolean hasActiveEngine() {
-        return microAddEngine != null || math5mEngine != null || gemma3Loaded;
+        return microAddEngine != null || math5mEngine != null || gemma3Loaded || qwen3Loaded;
     }
 
     @Override
@@ -705,6 +706,16 @@ public class MainActivity extends Activity {
             }
         ));
         card.addView(makePopupRow(
+            new GearIconDrawable(dpF(1.7f), Color.parseColor(WhyLLMAccessibilityService.isRunning() ? "#047857" : "#DC2626")),
+            WhyLLMAccessibilityService.isRunning() ? "無障礙操作（已開啟）" : "開啟無障礙操作",
+            false,
+            () -> {
+                popup.dismiss();
+                WhyLLMAccessibilityService.openAccessibilitySettings(this);
+                Toast.makeText(this, "請在「已安裝的服務」中找到並開啟「whyllm 手機自動操作」", Toast.LENGTH_LONG).show();
+            }
+        ));
+        card.addView(makePopupRow(
             new GridIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
             "模型",
             true,
@@ -1191,12 +1202,39 @@ public class MainActivity extends Activity {
                     throw new IllegalArgumentException("無效的 .safetensors 標頭");
                 }
 
-                // 1. 優先判斷是否為 Gemma-3 (270M / 1B) MLX 4-bit .safetensors（走 C++ NEON mmap，零 Java Heap 壓力！）
-                if (header.contains("model.embed_tokens.scales") && header.contains("model.layers.0.self_attn.q_norm.weight")) {
+                // 1a. 優先判斷是否為 Qwen3 (0.6B / 1.7B / 4B) MLX 4-bit .safetensors
+                if (header.contains("model.embed_tokens.scales")
+                    && header.contains("model.layers.0.self_attn.q_norm.weight")
+                    && !header.contains("post_feedforward_layernorm")) {
+                    Gemma3NativeEngine.unload();
+                    String info = Qwen3NativeEngine.load(getApplicationContext(), file);
+                    runOnUiThread(() -> {
+                        microAddEngine = null;
+                        math5mEngine = null;
+                        gemma3Loaded = false;
+                        qwen3Loaded = true;
+                        gemma3Info = info != null ? info : "Qwen3";
+                        currentModelName = name;
+                        currentModelParams = 0;
+                        chatModelSubView.setText(currentModelName);
+                        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                            .edit().putString(KEY_LAST_MODEL, currentModelName).apply();
+                        if (notifyUser) {
+                            Toast.makeText(this, "已載入 " + gemma3Info + "（ARM64 NEON 原生引擎）", Toast.LENGTH_SHORT).show();
+                        }
+                        refreshModelsList();
+                    });
+                    return;
+                }
+
+                // 1b. 判斷是否為 Gemma-3 (270M / 1B) MLX 4-bit .safetensors
+                if (header.contains("model.embed_tokens.scales") && header.contains("post_feedforward_layernorm")) {
+                    Qwen3NativeEngine.unload();
                     String info = Gemma3NativeEngine.load(getApplicationContext(), file);
                     runOnUiThread(() -> {
                         microAddEngine = null;
                         math5mEngine = null;
+                        qwen3Loaded = false;
                         gemma3Loaded = true;
                         gemma3Info = info != null ? info : "Gemma-3";
                         currentModelName = name;
@@ -1214,6 +1252,7 @@ public class MainActivity extends Activity {
 
                 // 2. 小模型（5M / 57K）走純 Java 載入
                 Gemma3NativeEngine.unload();
+                Qwen3NativeEngine.unload();
                 byte[] bytes;
                 try (FileInputStream fis = new FileInputStream(file)) {
                     bytes = readAllBytes(fis);
@@ -1245,6 +1284,7 @@ public class MainActivity extends Activity {
 
                 runOnUiThread(() -> {
                     gemma3Loaded = false;
+                    qwen3Loaded = false;
                     microAddEngine = fMicro;
                     math5mEngine = f5M;
                     currentModelName = name;
@@ -1269,7 +1309,9 @@ public class MainActivity extends Activity {
 
     private void unloadCurrentModel() {
         Gemma3NativeEngine.unload();
+        Qwen3NativeEngine.unload();
         gemma3Loaded = false;
+        qwen3Loaded = false;
         microAddEngine = null;
         math5mEngine = null;
         currentModelName = null;
@@ -1471,6 +1513,111 @@ public class MainActivity extends Activity {
             activeSession.messages.add(new ChatMsg(false, msg, null));
             renderAssistantBubble(msg, null);
             saveChatHistoryToDisk();
+            return;
+        }
+
+        // 0.4 若載入的是 Qwen3 (1.7B / 0.6B 原生 C++ NEON 引擎)：支援 L1 手機工具 + L2 類豆包手機多步 GUI 自動化！
+        if (qwen3Loaded) {
+            final String modelLabel = currentModelName;
+            final ChatSession targetSession = activeSession;
+            final GenerationConfig cfgCopy = genConfig.copy();
+            final String sysPrompt = (activeModeIndex == 0)
+                ? Qwen3NativeEngine.PHONE_AGENT_SYSTEM_PROMPT
+                : Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex];
+
+            final List<String> roles = new ArrayList<>();
+            final List<String> contents = new ArrayList<>();
+            for (ChatMsg m : targetSession.messages) {
+                roles.add(m.isUser ? "user" : "model");
+                contents.add(m.text);
+            }
+
+            final TextView[] placeholder = renderAssistantBubble("思考中…", null);
+
+            worker.execute(() -> {
+                long t0 = System.nanoTime();
+                String rawOut = Qwen3NativeEngine.chatMultiTurn(sysPrompt, roles, contents, cfgCopy).trim();
+                double ms = (System.nanoTime() - t0) / 1e6;
+
+                String toolCall = extractXmlTag(rawOut, "tool");
+                if (toolCall == null) {
+                    String shown = rawOut.isEmpty() ? "（無輸出）" : rawOut;
+                    String meta = String.format("%.0f 毫秒 · %s", ms, modelLabel);
+                    runOnUiThread(() -> {
+                        targetSession.messages.add(new ChatMsg(false, shown, meta));
+                        saveChatHistoryToDisk();
+                        if (targetSession == activeSession) {
+                            placeholder[0].setText(shown);
+                            placeholder[1].setText(meta);
+                            placeholder[1].setVisibility(View.VISIBLE);
+                            scrollToBottom();
+                        }
+                    });
+                    return;
+                }
+
+                // 執行第一步工具呼叫（並判斷是否啟動 L2 類豆包手機多步螢幕自動操作迴圈）
+                StringBuilder log = new StringBuilder();
+                final String firstTool = toolCall;
+                final PhoneTools.ToolResult[] firstRes = new PhoneTools.ToolResult[1];
+                runOnUiThread(() -> firstRes[0] = PhoneTools.executeToolCall(MainActivity.this, firstTool));
+                try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+                if (firstRes[0] != null) log.append(firstRes[0].reply);
+
+                boolean needsGuiLoop = WhyLLMAccessibilityService.isRunning()
+                    && (firstTool.startsWith("open_app(") || firstTool.startsWith("tap(") || firstTool.startsWith("scroll("))
+                    && (text.length() > 8);
+
+                if (needsGuiLoop) {
+                    try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                    for (int step = 1; step <= 6; step++) {
+                        WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
+                        if (svc == null) break;
+                        String tree = svc.dumpScreenTree();
+                        if (tree.isEmpty()) break;
+
+                        String stepPrompt = "任務：" + text + "\n[目前螢幕元素]\n" + tree;
+                        List<String> stepRoles = new ArrayList<>();
+                        List<String> stepContents = new ArrayList<>();
+                        stepRoles.add("user");
+                        stepContents.add(stepPrompt);
+
+                        String stepOut = Qwen3NativeEngine.chatMultiTurn(
+                            Qwen3NativeEngine.PHONE_AGENT_SYSTEM_PROMPT, stepRoles, stepContents, cfgCopy).trim();
+                        String nextTool = extractXmlTag(stepOut, "tool");
+                        if (nextTool == null) break;
+
+                        final String curTool = nextTool;
+                        final int curStep = step;
+                        final PhoneTools.ToolResult[] trBox = new PhoneTools.ToolResult[1];
+                        runOnUiThread(() -> {
+                            trBox[0] = PhoneTools.executeToolCall(MainActivity.this, curTool);
+                            if (trBox[0] != null) {
+                                Toast.makeText(MainActivity.this, "步驟 " + curStep + "：" + trBox[0].reply, Toast.LENGTH_SHORT).show();
+                            }
+                        });
+                        try { Thread.sleep(1200); } catch (InterruptedException ignored) {}
+                        if (trBox[0] != null) {
+                            log.append("\n→ ").append(trBox[0].reply);
+                        }
+                        if (nextTool.startsWith("done(")) break;
+                    }
+                }
+
+                double totalMs = (System.nanoTime() - t0) / 1e6;
+                String finalAns = log.length() > 0 ? log.toString() : rawOut;
+                String finalMeta = String.format("手機工具 · %.0f 毫秒 · %s", totalMs, modelLabel);
+                runOnUiThread(() -> {
+                    targetSession.messages.add(new ChatMsg(false, finalAns, finalMeta));
+                    saveChatHistoryToDisk();
+                    if (targetSession == activeSession) {
+                        placeholder[0].setText(finalAns);
+                        placeholder[1].setText(finalMeta);
+                        placeholder[1].setVisibility(View.VISIBLE);
+                        scrollToBottom();
+                    }
+                });
+            });
             return;
         }
 
@@ -1680,6 +1827,16 @@ public class MainActivity extends Activity {
         chatContainer.addView(box);
         scrollToBottom();
         return new TextView[]{body, metaTv};
+    }
+
+    private static String extractXmlTag(String text, String tag) {
+        if (text == null) return null;
+        String s = "<" + tag + ">";
+        String e = "</" + tag + ">";
+        int i = text.indexOf(s);
+        int j = text.indexOf(e);
+        if (i >= 0 && j > i) return text.substring(i + s.length(), j).trim();
+        return null;
     }
 
     private void scrollToBottom() {
