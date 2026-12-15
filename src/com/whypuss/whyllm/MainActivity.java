@@ -41,11 +41,14 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 1:1 仿 PocketPal AI 的極簡 SafeTensors Android App：
@@ -104,12 +107,19 @@ public class MainActivity extends Activity {
     private LinearLayout drawerHistoryContainer;
 
     // State
-    private MicroAddEngine engine;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private Tokenizer2048 tokenizer2048;
+    private MicroAddEngine microAddEngine;
+    private WhyLLMMath5MEngine math5mEngine;
     private String currentModelName = null;
     private long currentModelParams = 0;
 
     private final List<ChatSession> sessions = new ArrayList<>();
     private ChatSession activeSession = new ChatSession("聊天");
+
+    private boolean hasActiveEngine() {
+        return microAddEngine != null || math5mEngine != null;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -117,6 +127,7 @@ public class MainActivity extends Activity {
         try {
             buildUI();
             setupLightSystemBars();
+            loadBundledTokenizer();
             ensureBundledModelInstalled();
             loadInitialModel();
             refreshModelsList();
@@ -127,6 +138,15 @@ public class MainActivity extends Activity {
             err.setTextColor(Color.RED);
             err.setText("啟動錯誤：\n" + android.util.Log.getStackTraceString(t));
             setContentView(err);
+        }
+    }
+
+    private void loadBundledTokenizer() {
+        try (InputStream is = getAssets().open("tokenizer_2048.json")) {
+            String json = new String(readAllBytes(is), StandardCharsets.UTF_8);
+            tokenizer2048 = new Tokenizer2048(json);
+        } catch (Exception ignored) {
+            tokenizer2048 = null;
         }
     }
 
@@ -403,7 +423,7 @@ public class MainActivity extends Activity {
 
     private View buildModelCard(File file) {
         String name = file.getName();
-        boolean isActive = name.equals(currentModelName) && engine != null;
+        boolean isActive = name.equals(currentModelName) && hasActiveEngine();
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -761,56 +781,86 @@ public class MainActivity extends Activity {
             String name = queryDisplayName(uri);
             String lower = name.toLowerCase();
             if (lower.endsWith(".mht") || lower.endsWith(".html") || lower.endsWith(".htm")) {
-                Toast.makeText(this, "這是網頁檔而非 .safetensors，請從 GitHub 點 Raw 下載", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, "這是網頁檔而非 .safetensors，請從 GitHub 點 Raw 或 Releases 下載", Toast.LENGTH_LONG).show();
                 return;
             }
-            try (InputStream is = getContentResolver().openInputStream(uri)) {
-                byte[] bytes = readAllBytes(is);
-                SafeTensorsLoader.load(bytes); // 先驗證合法性再寫入
-                File dst = new File(getModelsDir(), name);
-                try (FileOutputStream fos = new FileOutputStream(dst)) {
-                    fos.write(bytes);
+            Toast.makeText(this, "正在匯入：" + name + "…", Toast.LENGTH_SHORT).show();
+            worker.execute(() -> {
+                try (InputStream is = getContentResolver().openInputStream(uri)) {
+                    byte[] bytes = readAllBytes(is);
+                    SafeTensorsLoader.load(bytes); // 先驗證合法性再寫入
+                    File dst = new File(getModelsDir(), name);
+                    try (FileOutputStream fos = new FileOutputStream(dst)) {
+                        fos.write(bytes);
+                    }
+                    runOnUiThread(() -> loadModelFile(dst, true));
+                } catch (Exception e) {
+                    runOnUiThread(() ->
+                        Toast.makeText(this, "無法匯入：這不是有效的 .safetensors 檔案", Toast.LENGTH_LONG).show()
+                    );
                 }
-                loadModelFile(dst, true);
-                refreshModelsList();
-            } catch (Exception e) {
-                Toast.makeText(this, "無法匯入：這不是有效的 .safetensors 檔案", Toast.LENGTH_LONG).show();
-            }
+            });
         }
     }
 
     private void loadModelFile(File file, boolean notifyUser) {
-        try (FileInputStream fis = new FileInputStream(file)) {
-            byte[] bytes = readAllBytes(fis);
-            Map<String, SafeTensorsLoader.Tensor> tensors = SafeTensorsLoader.load(bytes);
-            currentModelName = file.getName();
-            chatModelSubView.setText(currentModelName);
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                .edit().putString(KEY_LAST_MODEL, currentModelName).apply();
-
-            if (MicroAddEngine.isMicroAddModel(tensors)) {
-                engine = new MicroAddEngine(tensors);
-                currentModelParams = engine.getTotalParams();
-                if (notifyUser) {
-                    Toast.makeText(this, "已載入：" + currentModelName, Toast.LENGTH_SHORT).show();
-                }
-            } else {
-                engine = null;
-                long total = 0;
-                for (SafeTensorsLoader.Tensor t : tensors.values()) total += t.numElements();
-                currentModelParams = total;
-                if (notifyUser) {
-                    Toast.makeText(this, "已匯入但非 MicroAdd 結構", Toast.LENGTH_SHORT).show();
-                }
-            }
-            refreshModelsList();
-        } catch (Exception e) {
-            Toast.makeText(this, "載入失敗：" + file.getName(), Toast.LENGTH_SHORT).show();
+        if (notifyUser) {
+            chatModelSubView.setText("正在載入 " + file.getName() + "…");
         }
+        worker.execute(() -> {
+            try (FileInputStream fis = new FileInputStream(file)) {
+                byte[] bytes = readAllBytes(fis);
+                Map<String, SafeTensorsLoader.Tensor> tensors = SafeTensorsLoader.load(bytes);
+                String name = file.getName();
+
+                MicroAddEngine nextMicro = null;
+                WhyLLMMath5MEngine next5M = null;
+                long params = 0;
+                String toastMsg = null;
+
+                if (WhyLLMMath5MEngine.isMath5MModel(tensors) && tokenizer2048 != null) {
+                    next5M = new WhyLLMMath5MEngine(tensors, tokenizer2048);
+                    params = next5M.getTotalParams();
+                    toastMsg = "已載入 5M 數學模型：" + name;
+                } else if (MicroAddEngine.isMicroAddModel(tensors)) {
+                    nextMicro = new MicroAddEngine(tensors);
+                    params = nextMicro.getTotalParams();
+                    toastMsg = "已載入 57K 加法模型：" + name;
+                } else {
+                    for (SafeTensorsLoader.Tensor t : tensors.values()) params += t.numElements();
+                    toastMsg = "已匯入但架構不支援推論（僅支援 57K / 5M 模型）";
+                }
+
+                final MicroAddEngine fMicro = nextMicro;
+                final WhyLLMMath5MEngine f5M = next5M;
+                final long fParams = params;
+                final String fToast = toastMsg;
+
+                runOnUiThread(() -> {
+                    microAddEngine = fMicro;
+                    math5mEngine = f5M;
+                    currentModelName = name;
+                    currentModelParams = fParams;
+                    chatModelSubView.setText(currentModelName);
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                        .edit().putString(KEY_LAST_MODEL, currentModelName).apply();
+                    if (notifyUser && fToast != null) {
+                        Toast.makeText(this, fToast, Toast.LENGTH_SHORT).show();
+                    }
+                    refreshModelsList();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    chatModelSubView.setText("載入失敗");
+                    Toast.makeText(this, "載入失敗：" + file.getName(), Toast.LENGTH_SHORT).show();
+                });
+            }
+        });
     }
 
     private void unloadCurrentModel() {
-        engine = null;
+        microAddEngine = null;
+        math5mEngine = null;
         currentModelName = null;
         currentModelParams = 0;
         chatModelSubView.setText("尚未載入模型（點擊選擇）");
@@ -894,17 +944,50 @@ public class MainActivity extends Activity {
         activeSession.messages.add(new ChatMsg(true, text, null));
         renderUserBubble(text);
 
-        if (engine == null) {
+        if (!hasActiveEngine()) {
             String msg = "尚未載入模型，請點左上角 ≡ → 模型，載入或匯入 .safetensors。";
             activeSession.messages.add(new ChatMsg(false, msg, null));
             renderAssistantBubble(msg, null);
             return;
         }
 
+        // 1. 若載入的是 5M 數學編程模型：背景執行緒跑 KV-Cache 推論 + 沙盒精算
+        if (math5mEngine != null) {
+            final WhyLLMMath5MEngine active5M = math5mEngine;
+            final String modelLabel = currentModelName;
+            final ChatSession targetSession = activeSession;
+            final TextView[] placeholder = renderAssistantBubble("思考中…", null);
+
+            worker.execute(() -> {
+                long t0 = System.nanoTime();
+                WhyLLMMath5MEngine.SolveResult res = active5M.solve(text);
+                double ms = (System.nanoTime() - t0) / 1e6;
+
+                String finalAns = (res.sandboxAnswer != null && !res.sandboxAnswer.isEmpty())
+                    ? res.sandboxAnswer
+                    : (res.directAnswer != null && !res.directAnswer.isEmpty() ? res.directAnswer : "無法解析算式");
+                String meta = (res.calcExpr != null && !res.calcExpr.isEmpty())
+                    ? String.format("算式：%s · %.0f 毫秒 · %s", res.calcExpr, ms, modelLabel)
+                    : String.format("%.0f 毫秒 · %s", ms, modelLabel);
+
+                runOnUiThread(() -> {
+                    targetSession.messages.add(new ChatMsg(false, finalAns, meta));
+                    if (targetSession == activeSession) {
+                        placeholder[0].setText(finalAns);
+                        placeholder[1].setText(meta);
+                        placeholder[1].setVisibility(View.VISIBLE);
+                        scrollToBottom();
+                    }
+                });
+            });
+            return;
+        }
+
+        // 2. 若載入的是 57K 極速加法模型
         String clean = text.replace(" ", "").replace("=", "");
         String[] parts = clean.split("\\+");
         if (parts.length != 2) {
-            String msg = "請輸入加法算式，例如 123+456";
+            String msg = "目前載入的是 57K 加法模型，請輸入加法算式（或切換 5M 模型解方程）";
             activeSession.messages.add(new ChatMsg(false, msg, null));
             renderAssistantBubble(msg, null);
             return;
@@ -913,13 +996,13 @@ public class MainActivity extends Activity {
             int a = Integer.parseInt(parts[0]);
             int b = Integer.parseInt(parts[1]);
             long t0 = System.nanoTime();
-            String ans = engine.predictAddition(a, b);
+            String ans = microAddEngine.predictAddition(a, b);
             double ms = (System.nanoTime() - t0) / 1e6;
             String meta = String.format("%.2f 毫秒 · %s", ms, currentModelName);
             activeSession.messages.add(new ChatMsg(false, ans, meta));
             renderAssistantBubble(ans, meta);
         } catch (NumberFormatException e) {
-            String msg = "僅支援 0~999 整數加法";
+            String msg = "57K 模型僅支援 0~999 整數加法";
             activeSession.messages.add(new ChatMsg(false, msg, null));
             renderAssistantBubble(msg, null);
         }
@@ -949,7 +1032,7 @@ public class MainActivity extends Activity {
         scrollToBottom();
     }
 
-    private void renderAssistantBubble(String text, String meta) {
+    private TextView[] renderAssistantBubble(String text, String meta) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -966,24 +1049,28 @@ public class MainActivity extends Activity {
         body.setOnLongClickListener(v -> {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText("whyllm", text));
+                cm.setPrimaryClip(ClipData.newPlainText("whyllm", body.getText()));
                 Toast.makeText(this, "已複製", Toast.LENGTH_SHORT).show();
             }
             return true;
         });
         box.addView(body);
 
+        TextView metaTv = new TextView(this);
+        metaTv.setTextColor(Color.parseColor("#9CA3AF"));
+        metaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        metaTv.setPadding(0, dp(4), 0, 0);
         if (meta != null && !meta.isEmpty()) {
-            TextView metaTv = new TextView(this);
             metaTv.setText(meta);
-            metaTv.setTextColor(Color.parseColor("#9CA3AF"));
-            metaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            metaTv.setPadding(0, dp(4), 0, 0);
-            box.addView(metaTv);
+            metaTv.setVisibility(View.VISIBLE);
+        } else {
+            metaTv.setVisibility(View.GONE);
         }
+        box.addView(metaTv);
 
         chatContainer.addView(box);
         scrollToBottom();
+        return new TextView[]{body, metaTv};
     }
 
     private void scrollToBottom() {
