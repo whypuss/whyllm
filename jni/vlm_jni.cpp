@@ -1,0 +1,230 @@
+#include <jni.h>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "llama.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
+
+namespace {
+
+std::mutex g_vlm_mu;
+llama_model* g_model = nullptr;
+llama_context* g_ctx = nullptr;
+mtmd_context* g_mtmd = nullptr;
+std::string g_err;
+
+void vlm_unload_locked() {
+    if (g_mtmd) { mtmd_free(g_mtmd); g_mtmd = nullptr; }
+    if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
+    if (g_model) { llama_model_free(g_model); g_model = nullptr; }
+}
+
+std::string token_to_piece(const llama_vocab* vocab, llama_token tok) {
+    char buf[256];
+    int n = llama_token_to_piece(vocab, tok, buf, sizeof(buf), 0, true);
+    if (n < 0) {
+        std::vector<char> big(-n + 1);
+        n = llama_token_to_piece(vocab, tok, big.data(), static_cast<int>(big.size()), 0, true);
+        return (n > 0) ? std::string(big.data(), n) : "";
+    }
+    return (n > 0) ? std::string(buf, n) : "";
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jboolean JNICALL
+Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
+    JNIEnv* env, jclass, jstring jModelPath, jstring jMmprojPath, jint nThreads) {
+    const char* mp = env->GetStringUTFChars(jModelPath, nullptr);
+    const char* mm = jMmprojPath ? env->GetStringUTFChars(jMmprojPath, nullptr) : nullptr;
+    std::string model_path(mp ? mp : "");
+    std::string mmproj_path(mm ? mm : "");
+    if (mp) env->ReleaseStringUTFChars(jModelPath, mp);
+    if (mm) env->ReleaseStringUTFChars(jMmprojPath, mm);
+
+    std::lock_guard<std::mutex> lk(g_vlm_mu);
+    vlm_unload_locked();
+    g_err.clear();
+
+    llama_backend_init();
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+
+    g_model = llama_model_load_from_file(model_path.c_str(), mparams);
+    if (!g_model) {
+        g_err = "無法載入 GGUF 模型：" + model_path;
+        return JNI_FALSE;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = 4096;
+    cparams.n_batch = 512;
+    cparams.n_threads = nThreads > 0 ? nThreads : 6;
+    cparams.n_threads_batch = cparams.n_threads;
+
+    g_ctx = llama_init_from_model(g_model, cparams);
+    if (!g_ctx) {
+        g_err = "無法建立 llama_context";
+        vlm_unload_locked();
+        return JNI_FALSE;
+    }
+
+    if (!mmproj_path.empty()) {
+        mtmd_context_params vparams = mtmd_context_params_default();
+        vparams.use_gpu = false;
+        vparams.n_threads = cparams.n_threads;
+        vparams.print_timings = false;
+        vparams.warmup = false;
+        g_mtmd = mtmd_init_from_file(mmproj_path.c_str(), g_model, vparams);
+        if (!g_mtmd) {
+            g_err = "無法載入視覺投影檔 mmproj：" + mmproj_path;
+            vlm_unload_locked();
+            return JNI_FALSE;
+        }
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_whypuss_whyllm_VlmNativeEngine_nativeUnload(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lk(g_vlm_mu);
+    vlm_unload_locked();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_whypuss_whyllm_VlmNativeEngine_nativeHasVision(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lk(g_vlm_mu);
+    return (g_mtmd != nullptr && mtmd_support_vision(g_mtmd)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_whypuss_whyllm_VlmNativeEngine_nativeLastError(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lk(g_vlm_mu);
+    return env->NewStringUTF(g_err.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
+    JNIEnv* env, jclass, jstring jSystem, jstring jUser,
+    jbyteArray jRgb, jint imgW, jint imgH,
+    jint maxTokens, jfloat temperature, jobject jCallback) {
+
+    const char* sc = env->GetStringUTFChars(jSystem, nullptr);
+    const char* uc = env->GetStringUTFChars(jUser, nullptr);
+    std::string sys(sc ? sc : "");
+    std::string usr(uc ? uc : "");
+    if (sc) env->ReleaseStringUTFChars(jSystem, sc);
+    if (uc) env->ReleaseStringUTFChars(jUser, uc);
+
+    std::vector<unsigned char> rgb;
+    if (jRgb != nullptr && imgW > 0 && imgH > 0) {
+        jsize len = env->GetArrayLength(jRgb);
+        rgb.resize(static_cast<size_t>(len));
+        env->GetByteArrayRegion(jRgb, 0, len, reinterpret_cast<jbyte*>(rgb.data()));
+    }
+
+    jmethodID onUpdateMid = nullptr;
+    if (jCallback != nullptr) {
+        jclass cls = env->GetObjectClass(jCallback);
+        if (cls) {
+            onUpdateMid = env->GetMethodID(cls, "onUpdate", "(Ljava/lang/String;)V");
+            env->DeleteLocalRef(cls);
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(g_vlm_mu);
+    if (!g_model || !g_ctx) {
+        return env->NewStringUTF("");
+    }
+
+    // 每次推理清空 KV Cache 確保乾淨單步視覺決策
+    llama_memory_clear(llama_get_memory(g_ctx), true);
+    const llama_vocab* vocab = llama_model_get_vocab(g_model);
+
+    bool use_img = (!rgb.empty() && g_mtmd != nullptr && mtmd_support_vision(g_mtmd));
+    std::string marker = use_img ? std::string(mtmd_default_marker()) : "";
+
+    // ChatML 格式（相容 Qwen2.5-VL / Qwen3-VL）
+    std::string full_prompt = "<|im_start|>system\n" + sys + "<|im_end|>\n"
+        + "<|im_start|>user\n" + (use_img ? (marker + "\n") : "") + usr + "<|im_end|>\n"
+        + "<|im_start|>assistant\n";
+
+    llama_pos n_past = 0;
+
+    if (use_img) {
+        mtmd_bitmap* bmp = mtmd_bitmap_init(static_cast<uint32_t>(imgW), static_cast<uint32_t>(imgH), rgb.data());
+        const mtmd_bitmap* bmps[1] = { bmp };
+
+        mtmd_input_text inp{};
+        inp.text = full_prompt.c_str();
+        inp.text_len = full_prompt.size();
+        inp.add_special = true;
+        inp.parse_special = true;
+
+        mtmd_input_chunks* chunks = mtmd_input_chunks_init();
+        int32_t tok_rc = mtmd_tokenize(g_mtmd, chunks, &inp, bmps, 1);
+        mtmd_bitmap_free(bmp);
+        if (tok_rc != 0) {
+            mtmd_input_chunks_free(chunks);
+            g_err = "mtmd_tokenize 失敗 (" + std::to_string(tok_rc) + ")";
+            return env->NewStringUTF("");
+        }
+
+        int32_t eval_rc = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, 512, true, &n_past);
+        mtmd_input_chunks_free(chunks);
+        if (eval_rc != 0) {
+            g_err = "mtmd_helper_eval_chunks 失敗 (" + std::to_string(eval_rc) + ")";
+            return env->NewStringUTF("");
+        }
+    } else {
+        std::vector<llama_token> toks(full_prompt.size() + 32);
+        int n_tok = llama_tokenize(vocab, full_prompt.c_str(), static_cast<int>(full_prompt.size()),
+                                   toks.data(), static_cast<int>(toks.size()), true, true);
+        if (n_tok <= 0) return env->NewStringUTF("");
+        toks.resize(n_tok);
+        llama_batch batch = llama_batch_get_one(toks.data(), n_tok);
+        if (llama_decode(g_ctx, batch) != 0) return env->NewStringUTF("");
+        n_past = n_tok;
+    }
+
+    auto sparams = llama_sampler_chain_default_params();
+    llama_sampler* smpl = llama_sampler_chain_init(sparams);
+    if (temperature <= 0.001f) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    } else {
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.95f, 1));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    }
+
+    std::string out;
+    int limit = maxTokens > 0 ? maxTokens : 128;
+    for (int step = 0; step < limit; step++) {
+        llama_token tok = llama_sampler_sample(smpl, g_ctx, -1);
+        if (llama_vocab_is_eog(vocab, tok)) break;
+        out += token_to_piece(vocab, tok);
+
+        if (jCallback != nullptr && onUpdateMid != nullptr) {
+            jstring jp = env->NewStringUTF(out.c_str());
+            if (jp) {
+                env->CallVoidMethod(jCallback, onUpdateMid, jp);
+                env->DeleteLocalRef(jp);
+            }
+        }
+
+        llama_batch next_b = llama_batch_get_one(&tok, 1);
+        if (llama_decode(g_ctx, next_b) != 0) break;
+        n_past++;
+    }
+
+    llama_sampler_free(smpl);
+    return env->NewStringUTF(out.c_str());
+}
+
+} // extern "C"

@@ -118,6 +118,7 @@ public class MainActivity extends Activity {
     private WhyLLMMath5MEngine math5mEngine;
     private boolean gemma3Loaded = false;
     private boolean qwen3Loaded = false;
+    private boolean vlmLoaded = false;
     private String gemma3Info = "";
     private int activeModeIndex = 0;
     private String currentModelName = null;
@@ -127,7 +128,7 @@ public class MainActivity extends Activity {
     private ChatSession activeSession = new ChatSession("聊天");
 
     private boolean hasActiveEngine() {
-        return microAddEngine != null || math5mEngine != null || gemma3Loaded || qwen3Loaded;
+        return microAddEngine != null || math5mEngine != null || gemma3Loaded || qwen3Loaded || vlmLoaded;
     }
 
     @Override
@@ -1155,18 +1156,55 @@ public class MainActivity extends Activity {
                     );
                     return;
                 }
-                // 僅讀取標頭驗證 .safetensors 合法性（不把 144MB 讀進 Java Heap，防 OOM）
+                // 支援 .gguf（驗證 GGUF 魔術字）與 .safetensors（僅讀標頭防 OOM）
+                if (lower.endsWith(".gguf")) {
+                    if (!isValidGgufFile(dst)) {
+                        dst.delete();
+                        runOnUiThread(() ->
+                            Toast.makeText(this, "無法匯入：這不是有效的 .gguf 檔案", Toast.LENGTH_LONG).show()
+                        );
+                        return;
+                    }
+                    if (lower.contains("mmproj")) {
+                        runOnUiThread(() -> {
+                            Toast.makeText(this, "已匯入視覺檔 " + name + "，請點選主模型 .gguf 載入", Toast.LENGTH_LONG).show();
+                            refreshModelsList();
+                        });
+                        return;
+                    }
+                    runOnUiThread(() -> loadModelFile(dst, true));
+                    return;
+                }
                 String header = peekSafeTensorsHeader(dst);
                 if (header == null) {
                     dst.delete();
                     runOnUiThread(() ->
-                        Toast.makeText(this, "無法匯入：這不是有效的 .safetensors 檔案", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this, "無法匯入：這不是有效的 .safetensors / .gguf 檔案", Toast.LENGTH_LONG).show()
                     );
                     return;
                 }
                 runOnUiThread(() -> loadModelFile(dst, true));
             });
         }
+    }
+
+    private boolean isValidGgufFile(File file) {
+        if (file == null || !file.exists() || file.length() < 16) return false;
+        try (FileInputStream fis = new FileInputStream(file)) {
+            byte[] magic = new byte[4];
+            return fis.read(magic) == 4
+                && magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F';
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private File findMmprojFile() {
+        for (File f : listModelFiles()) {
+            String n = f.getName().toLowerCase();
+            if (n.endsWith(".gguf") && n.contains("mmproj")) return f;
+        }
+        return null;
     }
 
     private String peekSafeTensorsHeader(File file) {
@@ -1197,6 +1235,40 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             try {
                 String name = file.getName();
+                String lower = name.toLowerCase();
+
+                // 0. GGUF 視覺語言模型（Qwen3-VL-4B / Qwen2.5-VL-3B，透過 llama.cpp + libmtmd 原生跑）
+                if (lower.endsWith(".gguf")) {
+                    if (lower.contains("mmproj")) {
+                        runOnUiThread(() -> Toast.makeText(this, "這是視覺投影檔，請點選主模型 .gguf 載入（會自動配對）", Toast.LENGTH_LONG).show());
+                        return;
+                    }
+                    Gemma3NativeEngine.unload();
+                    Qwen3NativeEngine.unload();
+                    File mmproj = findMmprojFile();
+                    boolean hasVis = VlmNativeEngine.load(file, mmproj);
+                    runOnUiThread(() -> {
+                        microAddEngine = null;
+                        math5mEngine = null;
+                        gemma3Loaded = false;
+                        qwen3Loaded = false;
+                        vlmLoaded = true;
+                        currentModelName = name;
+                        currentModelParams = 0;
+                        chatModelSubView.setText(currentModelName);
+                        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                            .edit().putString(KEY_LAST_MODEL, currentModelName).apply();
+                        if (notifyUser) {
+                            Toast.makeText(this, hasVis
+                                ? "已載入本地視覺模型（已配對 mmproj，可看圖刷手機）"
+                                : "已載入本地 GGUF（尚未匯入 mmproj 視覺檔）", Toast.LENGTH_LONG).show();
+                        }
+                        refreshModelsList();
+                    });
+                    return;
+                }
+
+                VlmNativeEngine.unload();
                 String header = peekSafeTensorsHeader(file);
                 if (header == null) {
                     throw new IllegalArgumentException("無效的 .safetensors 標頭");
@@ -1310,8 +1382,10 @@ public class MainActivity extends Activity {
     private void unloadCurrentModel() {
         Gemma3NativeEngine.unload();
         Qwen3NativeEngine.unload();
+        VlmNativeEngine.unload();
         gemma3Loaded = false;
         qwen3Loaded = false;
+        vlmLoaded = false;
         microAddEngine = null;
         math5mEngine = null;
         currentModelName = null;
@@ -1513,6 +1587,117 @@ public class MainActivity extends Activity {
             activeSession.messages.add(new ChatMsg(false, msg, null));
             renderAssistantBubble(msg, null);
             saveChatHistoryToDisk();
+            return;
+        }
+
+        // 0.3 若載入的是本地 GGUF 視覺語言模型（Qwen3-VL-4B / Qwen2.5-VL-3B）：100% 手機本地看圖刷 App！
+        if (vlmLoaded) {
+            final String modelLabel = currentModelName;
+            final ChatSession targetSession = activeSession;
+            final GenerationConfig cfgCopy = genConfig.copy();
+            final TextView[] placeholder = renderAssistantBubble("思考中…", null);
+
+            worker.execute(() -> {
+                long t0 = System.nanoTime();
+                boolean wantsVisualAgent = VlmNativeEngine.hasVision()
+                    && (text.contains("打開") || text.contains("刷") || text.contains("下載")
+                        || text.contains("保存") || text.contains("蒐集") || text.contains("收集") || text.contains("幫我"));
+
+                if (wantsVisualAgent && WhyLLMAccessibilityService.isRunning()) {
+                    StringBuilder log = new StringBuilder();
+                    StringBuilder collected = new StringBuilder();
+
+                    // 先自動偵測目標 App 並開啟（支援簡繁小紅書／微信／抖音等）
+                    String[] knownApps = {"小紅書", "小红书", "微信", "WeChat", "抖音", "YouTube", "設定", "设置", "地圖", "地图", "相簿", "相册", "淘寶", "淘宝", "Bilibili"};
+                    for (String app : knownApps) {
+                        if (text.contains(app)) {
+                            final String targetApp = app;
+                            runOnUiThread(() -> PhoneTools.executeToolCall(MainActivity.this, "open_app(\"" + targetApp + "\")"));
+                            log.append("已開啟 ").append(targetApp);
+                            try { Thread.sleep(2200); } catch (InterruptedException ignored) {}
+                            break;
+                        }
+                    }
+
+                    StringBuilder historySteps = new StringBuilder();
+                    for (int step = 1; step <= 8; step++) {
+                        WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
+                        if (svc == null) break;
+                        WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(448);
+                        if (frame == null) {
+                            log.append("\n無法擷取螢幕截圖（需 Android 11+ 與無障礙權限）");
+                            break;
+                        }
+
+                        final int curStep = step;
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                            "視覺代理步驟 " + curStep + "/8：正在看螢幕…", Toast.LENGTH_SHORT).show());
+
+                        String stepPrompt = "使用者任務：" + text
+                            + (historySteps.length() > 0 ? ("\n已完成步驟：" + historySteps) : "")
+                            + "\n請觀察這張最新手機截圖，輸出下一步單一 <action>...</action> 指令。";
+
+                        String out = VlmNativeEngine.infer(
+                            VlmNativeEngine.VISUAL_AGENT_SYSTEM_PROMPT, stepPrompt, frame, cfgCopy, null).trim();
+                        String act = extractXmlTag(out, "action");
+                        if (act == null) {
+                            log.append("\n步驟 ").append(step).append("：").append(out);
+                            break;
+                        }
+
+                        String stepSummary = executeVisualAction(svc, act, collected);
+                        log.append("\n步驟 ").append(step).append("：").append(stepSummary);
+                        historySteps.append(act).append("; ");
+
+                        final String toastTxt = "步驟 " + step + "：" + stepSummary;
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this, toastTxt, Toast.LENGTH_SHORT).show());
+
+                        if (act.startsWith("done(")) break;
+                        try { Thread.sleep(1800); } catch (InterruptedException ignored) {}
+                    }
+
+                    if (collected.length() > 0) {
+                        log.append("\n\n【已蒐集資料】\n").append(collected);
+                    }
+                    double ms = (System.nanoTime() - t0) / 1e6;
+                    String finalAns = log.length() > 0 ? log.toString().trim() : "視覺代理執行完成";
+                    String finalMeta = String.format("本地視覺代理 · %.1f 秒 · %s", ms / 1000.0, modelLabel);
+                    runOnUiThread(() -> {
+                        targetSession.messages.add(new ChatMsg(false, finalAns, finalMeta));
+                        saveChatHistoryToDisk();
+                        if (targetSession == activeSession) {
+                            placeholder[0].setText(finalAns);
+                            placeholder[1].setText(finalMeta);
+                            placeholder[1].setVisibility(View.VISIBLE);
+                            scrollToBottom();
+                        }
+                    });
+                    return;
+                }
+
+                // 純文字對話模式（即時串流）
+                Qwen3NativeEngine.StreamCallback cb = partial -> runOnUiThread(() -> {
+                    if (targetSession == activeSession && partial != null && !partial.isEmpty()) {
+                        placeholder[0].setText(partial);
+                        scrollToBottom();
+                    }
+                });
+                String sys = Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex];
+                String rawOut = VlmNativeEngine.infer(sys, text, null, cfgCopy, cb).trim();
+                double ms = (System.nanoTime() - t0) / 1e6;
+                String shown = rawOut.isEmpty() ? "（無輸出）" : rawOut;
+                String meta = String.format("%.0f 毫秒 · %s", ms, modelLabel);
+                runOnUiThread(() -> {
+                    targetSession.messages.add(new ChatMsg(false, shown, meta));
+                    saveChatHistoryToDisk();
+                    if (targetSession == activeSession) {
+                        placeholder[0].setText(shown);
+                        placeholder[1].setText(meta);
+                        placeholder[1].setVisibility(View.VISIBLE);
+                        scrollToBottom();
+                    }
+                });
+            });
             return;
         }
 
@@ -1833,6 +2018,60 @@ public class MainActivity extends Activity {
         chatContainer.addView(box);
         scrollToBottom();
         return new TextView[]{body, metaTv};
+    }
+
+    private String executeVisualAction(WhyLLMAccessibilityService svc, String act, StringBuilder collected) {
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("^([a-zA-Z_]+)\\s*\\((.*)\\)$",
+                java.util.regex.Pattern.DOTALL).matcher(act.trim());
+            if (!m.matches()) return act;
+            String fn = m.group(1).toLowerCase();
+            String args = m.group(2).trim();
+            java.util.regex.Matcher numM = java.util.regex.Pattern.compile("-?\\d+").matcher(args);
+            List<Integer> nums = new ArrayList<>();
+            while (numM.find()) nums.add(Integer.parseInt(numM.group()));
+
+            switch (fn) {
+                case "tap":
+                    if (nums.size() >= 2) {
+                        svc.performTapXY(nums.get(0), nums.get(1));
+                        return "點擊 (" + nums.get(0) + ", " + nums.get(1) + ")";
+                    }
+                    return "座標不足";
+                case "long_press":
+                    if (nums.size() >= 2) {
+                        svc.performLongPressXY(nums.get(0), nums.get(1));
+                        return "長按 (" + nums.get(0) + ", " + nums.get(1) + ")";
+                    }
+                    return "座標不足";
+                case "input_text": {
+                    java.util.regex.Matcher strM = java.util.regex.Pattern.compile("\"([^\"]*)\"").matcher(args);
+                    String txt = strM.find() ? strM.group(1) : "";
+                    if (nums.size() >= 2) {
+                        svc.performInputXY(nums.get(0), nums.get(1), txt);
+                        return "輸入：「" + txt + "」";
+                    }
+                    return "輸入參數不足";
+                }
+                case "scroll": {
+                    String dir = args.toLowerCase().contains("up") ? "up" : "down";
+                    svc.performScroll(dir);
+                    return "向 " + dir + " 滑動";
+                }
+                case "collect":
+                    collected.append("• ").append(args).append("\n");
+                    return "已擷取貼文重點";
+                case "back":
+                    svc.performBack();
+                    return "返回上一頁";
+                case "done":
+                    return args.replaceAll("^[\"']|[\"']$", "");
+                default:
+                    return act;
+            }
+        } catch (Exception e) {
+            return "執行失敗：" + e.getMessage();
+        }
     }
 
     private static String extractXmlTag(String text, String tag) {

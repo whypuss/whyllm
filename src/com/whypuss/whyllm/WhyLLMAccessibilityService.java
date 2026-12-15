@@ -6,15 +6,20 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Path;
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 類豆包手機 Layer-2 GUI 自動化無障礙服務：
@@ -205,5 +210,123 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
 
     public boolean performHome() {
         return performGlobalAction(GLOBAL_ACTION_HOME);
+    }
+
+    // ==================== VLM 視覺代理專用：純記憶體截圖（0 硬碟）＋ 座標點擊／長按 ====================
+
+    public static class ScreenFrame {
+        public final byte[] rgb;
+        public final int width;
+        public final int height;
+
+        public ScreenFrame(byte[] rgb, int width, int height) {
+            this.rgb = rgb;
+            this.width = width;
+            this.height = height;
+        }
+    }
+
+    /** 使用 Android 11+ takeScreenshot() 直接抓取截圖到記憶體並縮放成 RGB（不寫硬碟、用完立即 recycle）。 */
+    public ScreenFrame captureScreenRgb(int maxWidth) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null;
+        final ScreenFrame[] result = new ScreenFrame[1];
+        final CountDownLatch latch = new CountDownLatch(1);
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
+                @Override
+                public void onSuccess(ScreenshotResult sr) {
+                    Bitmap hw = null;
+                    Bitmap soft = null;
+                    Bitmap scaled = null;
+                    try {
+                        hw = Bitmap.wrapHardwareBuffer(sr.getHardwareBuffer(), sr.getColorSpace());
+                        if (hw != null) {
+                            soft = hw.copy(Bitmap.Config.ARGB_8888, false);
+                            int sw = soft.getWidth();
+                            int sh = soft.getHeight();
+                            int tw = Math.min(sw, maxWidth);
+                            int th = Math.max(1, Math.round((float) sh * tw / sw));
+                            // 對齊 28 的倍數（Qwen2.5-VL / Qwen3-VL 視覺 patch 最佳倍數）
+                            tw = Math.max(28, (tw / 28) * 28);
+                            th = Math.max(28, (th / 28) * 28);
+                            scaled = Bitmap.createScaledBitmap(soft, tw, th, true);
+                            int[] pixels = new int[tw * th];
+                            scaled.getPixels(pixels, 0, tw, 0, 0, tw, th);
+                            byte[] rgb = new byte[tw * th * 3];
+                            for (int i = 0; i < pixels.length; i++) {
+                                int c = pixels[i];
+                                rgb[i * 3] = (byte) ((c >> 16) & 0xFF);
+                                rgb[i * 3 + 1] = (byte) ((c >> 8) & 0xFF);
+                                rgb[i * 3 + 2] = (byte) (c & 0xFF);
+                            }
+                            result[0] = new ScreenFrame(rgb, tw, th);
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (scaled != null && scaled != soft) scaled.recycle();
+                        if (soft != null) soft.recycle();
+                        if (hw != null) hw.recycle();
+                        try { sr.getHardwareBuffer().close(); } catch (Throwable ignored) {}
+                        latch.countDown();
+                    }
+                }
+
+                @Override
+                public void onFailure(int errorCode) {
+                    latch.countDown();
+                }
+            });
+            latch.await(3, TimeUnit.SECONDS);
+        } catch (Throwable ignored) {
+        }
+        return result[0];
+    }
+
+    /** 座標範圍 0~1000 轉螢幕像素並點擊。 */
+    public boolean performTapXY(int normX, int normY) {
+        int w = getResources().getDisplayMetrics().widthPixels;
+        int h = getResources().getDisplayMetrics().heightPixels;
+        float cx = Math.max(1f, Math.min(w - 1f, normX * w / 1000f));
+        float cy = Math.max(1f, Math.min(h - 1f, normY * h / 1000f));
+        Path p = new Path();
+        p.moveTo(cx, cy);
+        GestureDescription gd = new GestureDescription.Builder()
+            .addStroke(new GestureDescription.StrokeDescription(p, 0, 50))
+            .build();
+        return dispatchGesture(gd, null, null);
+    }
+
+    /** 座標範圍 0~1000 轉螢幕像素並長按 900ms（小紅書長按保存圖片專用）。 */
+    public boolean performLongPressXY(int normX, int normY) {
+        int w = getResources().getDisplayMetrics().widthPixels;
+        int h = getResources().getDisplayMetrics().heightPixels;
+        float cx = Math.max(1f, Math.min(w - 1f, normX * w / 1000f));
+        float cy = Math.max(1f, Math.min(h - 1f, normY * h / 1000f));
+        Path p = new Path();
+        p.moveTo(cx, cy);
+        GestureDescription gd = new GestureDescription.Builder()
+            .addStroke(new GestureDescription.StrokeDescription(p, 0, 900))
+            .build();
+        return dispatchGesture(gd, null, null);
+    }
+
+    /** 點擊座標 (normX, normY) 聚焦輸入框並注入文字。 */
+    public boolean performInputXY(int normX, int normY, String text) {
+        if (!performTapXY(normX, normY)) return false;
+        try { Thread.sleep(280); } catch (InterruptedException ignored) {}
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return false;
+        AccessibilityNodeInfo focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        if (focused != null) {
+            Bundle args = new Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+            if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true;
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("whyllm_vlm_in", text));
+                return focused.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+            }
+        }
+        return false;
     }
 }
