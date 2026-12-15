@@ -116,6 +116,7 @@ public class MainActivity extends Activity {
     private Tokenizer2048 tokenizer2048;
     private MicroAddEngine microAddEngine;
     private WhyLLMMath5MEngine math5mEngine;
+    private boolean gemma3Loaded = false;
     private String currentModelName = null;
     private long currentModelParams = 0;
 
@@ -123,7 +124,7 @@ public class MainActivity extends Activity {
     private ChatSession activeSession = new ChatSession("聊天");
 
     private boolean hasActiveEngine() {
-        return microAddEngine != null || math5mEngine != null;
+        return microAddEngine != null || math5mEngine != null || gemma3Loaded;
     }
 
     @Override
@@ -1110,25 +1111,56 @@ public class MainActivity extends Activity {
             String name = queryDisplayName(uri);
             String lower = name.toLowerCase();
             if (lower.endsWith(".mht") || lower.endsWith(".html") || lower.endsWith(".htm")) {
-                Toast.makeText(this, "這是網頁檔而非 .safetensors，請從 GitHub 點 Raw 或 Releases 下載", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, "這是網頁檔而非 .safetensors，請從 GitHub Releases 下載原始檔", Toast.LENGTH_LONG).show();
                 return;
             }
             Toast.makeText(this, "正在匯入：" + name + "…", Toast.LENGTH_SHORT).show();
             worker.execute(() -> {
-                try (InputStream is = getContentResolver().openInputStream(uri)) {
-                    byte[] bytes = readAllBytes(is);
-                    SafeTensorsLoader.load(bytes); // 先驗證合法性再寫入
-                    File dst = new File(getModelsDir(), name);
-                    try (FileOutputStream fos = new FileOutputStream(dst)) {
-                        fos.write(bytes);
-                    }
-                    runOnUiThread(() -> loadModelFile(dst, true));
+                File dst = new File(getModelsDir(), name);
+                try (InputStream is = getContentResolver().openInputStream(uri);
+                     FileOutputStream fos = new FileOutputStream(dst)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = is.read(buf)) != -1) fos.write(buf, 0, n);
                 } catch (Exception e) {
+                    dst.delete();
+                    runOnUiThread(() ->
+                        Toast.makeText(this, "檔案複製失敗：" + e.getMessage(), Toast.LENGTH_LONG).show()
+                    );
+                    return;
+                }
+                // 僅讀取標頭驗證 .safetensors 合法性（不把 144MB 讀進 Java Heap，防 OOM）
+                String header = peekSafeTensorsHeader(dst);
+                if (header == null) {
+                    dst.delete();
                     runOnUiThread(() ->
                         Toast.makeText(this, "無法匯入：這不是有效的 .safetensors 檔案", Toast.LENGTH_LONG).show()
                     );
+                    return;
                 }
+                runOnUiThread(() -> loadModelFile(dst, true));
             });
+        }
+    }
+
+    private String peekSafeTensorsHeader(File file) {
+        if (file == null || !file.exists() || file.length() < 16) return null;
+        try (FileInputStream fis = new FileInputStream(file)) {
+            byte[] lenBuf = new byte[8];
+            if (fis.read(lenBuf) != 8) return null;
+            long hlen = java.nio.ByteBuffer.wrap(lenBuf).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong();
+            if (hlen <= 0 || hlen > 2_000_000 || 8 + hlen > file.length()) return null;
+            byte[] hdr = new byte[(int) hlen];
+            int got = 0;
+            while (got < hdr.length) {
+                int r = fis.read(hdr, got, hdr.length - got);
+                if (r < 0) return null;
+                got += r;
+            }
+            String json = new String(hdr, StandardCharsets.UTF_8);
+            return json.trim().startsWith("{") ? json : null;
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -1137,15 +1169,45 @@ public class MainActivity extends Activity {
             chatModelSubView.setText("正在載入 " + file.getName() + "…");
         }
         worker.execute(() -> {
-            try (FileInputStream fis = new FileInputStream(file)) {
-                byte[] bytes = readAllBytes(fis);
-                Map<String, SafeTensorsLoader.Tensor> tensors = SafeTensorsLoader.load(bytes);
+            try {
                 String name = file.getName();
+                String header = peekSafeTensorsHeader(file);
+                if (header == null) {
+                    throw new IllegalArgumentException("無效的 .safetensors 標頭");
+                }
+
+                // 1. 優先判斷是否為 Gemma-3-270M MLX 4-bit .safetensors（走 C++ NEON mmap，零 Java Heap 壓力！）
+                if (header.contains("model.embed_tokens.scales") && header.contains("model.layers.17.")) {
+                    Gemma3NativeEngine.load(getApplicationContext(), file);
+                    runOnUiThread(() -> {
+                        microAddEngine = null;
+                        math5mEngine = null;
+                        gemma3Loaded = true;
+                        currentModelName = name;
+                        currentModelParams = 268_098_000L;
+                        chatModelSubView.setText(currentModelName);
+                        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                            .edit().putString(KEY_LAST_MODEL, currentModelName).apply();
+                        if (notifyUser) {
+                            Toast.makeText(this, "已載入 Gemma-3-270M（ARM64 NEON 原生引擎）", Toast.LENGTH_SHORT).show();
+                        }
+                        refreshModelsList();
+                    });
+                    return;
+                }
+
+                // 2. 小模型（5M / 57K）走純 Java 載入
+                Gemma3NativeEngine.unload();
+                byte[] bytes;
+                try (FileInputStream fis = new FileInputStream(file)) {
+                    bytes = readAllBytes(fis);
+                }
+                Map<String, SafeTensorsLoader.Tensor> tensors = SafeTensorsLoader.load(bytes);
 
                 MicroAddEngine nextMicro = null;
                 WhyLLMMath5MEngine next5M = null;
                 long params = 0;
-                String toastMsg = null;
+                String toastMsg;
 
                 if (WhyLLMMath5MEngine.isMath5MModel(tensors) && tokenizer2048 != null) {
                     next5M = new WhyLLMMath5MEngine(tensors, tokenizer2048);
@@ -1157,7 +1219,7 @@ public class MainActivity extends Activity {
                     toastMsg = "已載入 57K 加法模型：" + name;
                 } else {
                     for (SafeTensorsLoader.Tensor t : tensors.values()) params += t.numElements();
-                    toastMsg = "已匯入但架構不支援推論（僅支援 57K / 5M 模型）";
+                    toastMsg = "已匯入但架構不支援推論（支援 Gemma-3-270M / 5M / 57K）";
                 }
 
                 final MicroAddEngine fMicro = nextMicro;
@@ -1166,6 +1228,7 @@ public class MainActivity extends Activity {
                 final String fToast = toastMsg;
 
                 runOnUiThread(() -> {
+                    gemma3Loaded = false;
                     microAddEngine = fMicro;
                     math5mEngine = f5M;
                     currentModelName = name;
@@ -1179,15 +1242,18 @@ public class MainActivity extends Activity {
                     refreshModelsList();
                 });
             } catch (Exception e) {
+                final String errMsg = e.getMessage();
                 runOnUiThread(() -> {
                     chatModelSubView.setText("載入失敗");
-                    Toast.makeText(this, "載入失敗：" + file.getName(), Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "載入失敗：" + (errMsg != null ? errMsg : file.getName()), Toast.LENGTH_LONG).show();
                 });
             }
         });
     }
 
     private void unloadCurrentModel() {
+        Gemma3NativeEngine.unload();
+        gemma3Loaded = false;
         microAddEngine = null;
         math5mEngine = null;
         currentModelName = null;
@@ -1289,6 +1355,49 @@ public class MainActivity extends Activity {
             String msg = "尚未載入模型，請點左上角 ≡ → 模型，載入或匯入 .safetensors。";
             activeSession.messages.add(new ChatMsg(false, msg, null));
             renderAssistantBubble(msg, null);
+            return;
+        }
+
+        // 0.5 若載入的是 Gemma-3-270M（原生 C++ NEON 引擎）：支援中英文應用題 (<calc>→CAS) + 正常日常對話
+        if (gemma3Loaded) {
+            final String modelLabel = currentModelName;
+            final ChatSession targetSession = activeSession;
+            final GenerationConfig cfgCopy = genConfig.copy();
+            final TextView[] placeholder = renderAssistantBubble("思考中…", null);
+
+            worker.execute(() -> {
+                long t0 = System.nanoTime();
+                String rawOut = Gemma3NativeEngine.chat(text, cfgCopy).trim();
+                double ms = (System.nanoTime() - t0) / 1e6;
+
+                String finalAns = rawOut;
+                String meta = String.format("%.0f 毫秒 · %s", ms, modelLabel);
+
+                // 若模型吐出 <calc>...</calc>，自動交給確定性 CAS 精算
+                int cs = rawOut.indexOf("<calc>");
+                int ce = rawOut.indexOf("</calc>");
+                if (cs >= 0 && ce > cs) {
+                    String expr = rawOut.substring(cs + 6, ce).trim();
+                    String casAns = MathSandbox.evalCalc(expr);
+                    if (casAns != null) {
+                        finalAns = casAns;
+                        meta = String.format("算式：%s · %.0f 毫秒 · %s", expr, ms, modelLabel);
+                    }
+                }
+                if (finalAns.isEmpty()) finalAns = "（無輸出）";
+
+                final String fAns = finalAns;
+                final String fMeta = meta;
+                runOnUiThread(() -> {
+                    targetSession.messages.add(new ChatMsg(false, fAns, fMeta));
+                    if (targetSession == activeSession) {
+                        placeholder[0].setText(fAns);
+                        placeholder[1].setText(fMeta);
+                        placeholder[1].setVisibility(View.VISIBLE);
+                        scrollToBottom();
+                    }
+                });
+            });
             return;
         }
 
