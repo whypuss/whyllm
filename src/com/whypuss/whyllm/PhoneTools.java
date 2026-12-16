@@ -447,16 +447,61 @@ public class PhoneTools {
         }
     }
 
+    private static final String[][] APP_ALIASES = {
+        {"小紅書", "com.xingin.xhs", "小红书"},
+        {"小红书", "com.xingin.xhs", "小紅書"},
+        {"xhs", "com.xingin.xhs", "小红书"},
+        {"微信", "com.tencent.mm", "wechat"},
+        {"wechat", "com.tencent.mm", "微信"},
+        {"抖音", "com.ss.android.ugc.aweme", "tiktok"},
+        {"tiktok", "com.zhiliaoapp.musically", "抖音"},
+        {"淘寶", "com.taobao.taobao", "淘宝"},
+        {"淘宝", "com.taobao.taobao", "淘寶"},
+        {"支付寶", "com.eg.android.AlipayGphone", "支付宝"},
+        {"支付宝", "com.eg.android.AlipayGphone", "支付寶"},
+        {"美團", "com.sankuai.meituan", "美团"},
+        {"高德", "com.autonavi.minimap", "高德地图"},
+        {"b站", "tv.danmaku.bili", "bilibili"},
+        {"bilibili", "tv.danmaku.bili", "哔哩哔哩"},
+        {"youtube", "com.google.android.youtube", "yt"},
+        {"相機", "com.android.camera", "相机"},
+        {"相冊", "com.google.android.apps.photos", "相册"},
+        {"相册", "com.google.android.apps.photos", "相簿"},
+        {"相簿", "com.google.android.apps.photos", "相册"},
+        {"設定", "com.android.settings", "设置"},
+        {"设置", "com.android.settings", "設定"}
+    };
+
     private static ToolResult openAppByName(Context ctx, String target) {
+        if (target == null) return null;
         PackageManager pm = ctx.getPackageManager();
+        String needle = target.trim().toLowerCase(Locale.US);
+        String altNeedle = needle;
+
+        // 1. 先查常見中英文別名與直接包名啟動（解決簡繁體不一致，如「小紅書」vs「小红书」）
+        for (String[] alias : APP_ALIASES) {
+            if (needle.contains(alias[0])) {
+                Intent direct = pm.getLaunchIntentForPackage(alias[1]);
+                if (direct != null) {
+                    direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(direct);
+                    return new ToolResult("已打開 " + target, "手機工具 · 啟動 App");
+                }
+                altNeedle = alias[2].toLowerCase(Locale.US);
+                break;
+            }
+        }
+
+        // 2. 掃描所有桌面圖示（同時比對原名與簡繁別名）
         Intent query = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
         List<ResolveInfo> apps = pm.queryIntentActivities(query, 0);
-        String needle = target.toLowerCase(Locale.US);
         for (ResolveInfo ri : apps) {
             String label = ri.loadLabel(pm).toString();
-            String pkg = ri.activityInfo.packageName;
-            if (label.toLowerCase(Locale.US).contains(needle) || pkg.toLowerCase(Locale.US).contains(needle)) {
-                Intent launch = pm.getLaunchIntentForPackage(pkg);
+            String labelLow = label.toLowerCase(Locale.US);
+            String pkgLow = ri.activityInfo.packageName.toLowerCase(Locale.US);
+            if (labelLow.contains(needle) || pkgLow.contains(needle)
+                || labelLow.contains(altNeedle) || pkgLow.contains(altNeedle)) {
+                Intent launch = pm.getLaunchIntentForPackage(ri.activityInfo.packageName);
                 if (launch != null) {
                     launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     ctx.startActivity(launch);
@@ -464,7 +509,7 @@ public class PhoneTools {
                 }
             }
         }
-        return null;
+        return new ToolResult("找不到已安裝的 App：「" + target + "」", "手機工具 · 啟動失敗");
     }
 
     private static ToolResult webSearch(Context ctx, String query) {

@@ -470,14 +470,28 @@ public class MainActivity extends Activity {
         nameTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         topRow.addView(nameTv);
 
+        boolean isMmproj = name.toLowerCase().endsWith(".gguf") && name.toLowerCase().contains("mmproj");
+        boolean isGguf = name.toLowerCase().endsWith(".gguf");
+
         if (isActive) {
             TextView badge = new TextView(this);
-            badge.setText("使用中");
+            badge.setText(vlmLoaded && VlmNativeEngine.hasVision() ? "使用中 · 視覺" : "使用中");
             badge.setTextColor(Color.parseColor("#047857"));
             badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             badge.setPadding(dp(8), dp(3), dp(8), dp(3));
             GradientDrawable badgeBg = new GradientDrawable();
             badgeBg.setColor(Color.parseColor("#ECFDF5"));
+            badgeBg.setCornerRadius(dp(10));
+            badge.setBackground(badgeBg);
+            topRow.addView(badge);
+        } else if (isMmproj) {
+            TextView badge = new TextView(this);
+            badge.setText("視覺模組");
+            badge.setTextColor(Color.parseColor("#1D4ED8"));
+            badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            badge.setPadding(dp(8), dp(3), dp(8), dp(3));
+            GradientDrawable badgeBg = new GradientDrawable();
+            badgeBg.setColor(Color.parseColor("#EFF6FF"));
             badgeBg.setCornerRadius(dp(10));
             badge.setBackground(badgeBg);
             topRow.addView(badge);
@@ -487,9 +501,10 @@ public class MainActivity extends Activity {
         // 第二列：檔案大小
         TextView sizeTv = new TextView(this);
         String sizeStr = formatFileSize(file.length());
+        String typeTag = isMmproj ? "GGUF 視覺編碼器（自動配對主模型）" : (isGguf ? "GGUF" : "SafeTensors");
         sizeTv.setText(isActive && currentModelParams > 0
             ? String.format("%s · %,d 參數", sizeStr, currentModelParams)
-            : sizeStr + " · SafeTensors");
+            : sizeStr + " · " + typeTag);
         sizeTv.setTextColor(Color.parseColor("#6B7280"));
         sizeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         sizeTv.setPadding(0, dp(4), 0, dp(12));
@@ -500,34 +515,36 @@ public class MainActivity extends Activity {
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
         btnRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        TextView loadBtn = new TextView(this);
-        loadBtn.setText(isActive ? "卸載" : "載入");
-        loadBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        loadBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        loadBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
-        GradientDrawable loadBg = new GradientDrawable();
-        loadBg.setCornerRadius(dp(18));
-        if (isActive) {
-            loadBtn.setTextColor(Color.parseColor("#111827"));
-            loadBg.setColor(Color.parseColor("#F3F4F6"));
-        } else {
-            loadBtn.setTextColor(Color.WHITE);
-            loadBg.setColor(Color.parseColor("#111827"));
-        }
-        loadBtn.setBackground(loadBg);
-        loadBtn.setOnClickListener(v -> {
+        if (!isMmproj) {
+            TextView loadBtn = new TextView(this);
+            loadBtn.setText(isActive ? "卸載" : "載入");
+            loadBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            loadBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            loadBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
+            GradientDrawable loadBg = new GradientDrawable();
+            loadBg.setCornerRadius(dp(18));
             if (isActive) {
-                unloadCurrentModel();
-                Toast.makeText(this, "已卸載：" + name, Toast.LENGTH_SHORT).show();
+                loadBtn.setTextColor(Color.parseColor("#111827"));
+                loadBg.setColor(Color.parseColor("#F3F4F6"));
             } else {
-                loadModelFile(file, true);
-                switchScreen(Screen.CHAT);
+                loadBtn.setTextColor(Color.WHITE);
+                loadBg.setColor(Color.parseColor("#111827"));
             }
-        });
-        btnRow.addView(loadBtn);
+            loadBtn.setBackground(loadBg);
+            loadBtn.setOnClickListener(v -> {
+                if (isActive) {
+                    unloadCurrentModel();
+                    Toast.makeText(this, "已卸載：" + name, Toast.LENGTH_SHORT).show();
+                } else {
+                    loadModelFile(file, true);
+                    switchScreen(Screen.CHAT);
+                }
+            });
+            btnRow.addView(loadBtn);
 
-        View gap = new View(this);
-        btnRow.addView(gap, new LinearLayout.LayoutParams(dp(10), 1));
+            View gap = new View(this);
+            btnRow.addView(gap, new LinearLayout.LayoutParams(dp(10), 1));
+        }
 
         TextView deleteBtn = new TextView(this);
         deleteBtn.setText("刪除");
@@ -1166,10 +1183,18 @@ public class MainActivity extends Activity {
                         return;
                     }
                     if (lower.contains("mmproj")) {
-                        runOnUiThread(() -> {
-                            Toast.makeText(this, "已匯入視覺檔 " + name + "，請點選主模型 .gguf 載入", Toast.LENGTH_LONG).show();
-                            refreshModelsList();
-                        });
+                        File mainGguf = findMainGgufFile();
+                        if (mainGguf != null) {
+                            runOnUiThread(() -> {
+                                Toast.makeText(this, "已匯入視覺檔，自動配對並重新載入 " + mainGguf.getName(), Toast.LENGTH_SHORT).show();
+                                loadModelFile(mainGguf, true);
+                            });
+                        } else {
+                            runOnUiThread(() -> {
+                                Toast.makeText(this, "已匯入視覺檔 " + name + "，請再匯入主模型 .gguf", Toast.LENGTH_LONG).show();
+                                refreshModelsList();
+                            });
+                        }
                         return;
                     }
                     runOnUiThread(() -> loadModelFile(dst, true));
@@ -1207,6 +1232,14 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    private File findMainGgufFile() {
+        for (File f : listModelFiles()) {
+            String n = f.getName().toLowerCase();
+            if (n.endsWith(".gguf") && !n.contains("mmproj")) return f;
+        }
+        return null;
+    }
+
     private String peekSafeTensorsHeader(File file) {
         if (file == null || !file.exists() || file.length() < 16) return null;
         try (FileInputStream fis = new FileInputStream(file)) {
@@ -1229,6 +1262,16 @@ public class MainActivity extends Activity {
     }
 
     private void loadModelFile(File file, boolean notifyUser) {
+        String preLower = file.getName().toLowerCase();
+        if (preLower.endsWith(".gguf") && preLower.contains("mmproj")) {
+            File mainGguf = findMainGgufFile();
+            if (mainGguf != null) {
+                loadModelFile(mainGguf, notifyUser);
+            } else {
+                Toast.makeText(this, "這是視覺模組，請先匯入主模型 .gguf（會自動配對）", Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
         if (notifyUser) {
             chatModelSubView.setText("正在載入 " + file.getName() + "…");
         }
@@ -1239,10 +1282,6 @@ public class MainActivity extends Activity {
 
                 // 0. GGUF 視覺語言模型（Qwen3-VL-4B / Qwen2.5-VL-3B，透過 llama.cpp + libmtmd 原生跑）
                 if (lower.endsWith(".gguf")) {
-                    if (lower.contains("mmproj")) {
-                        runOnUiThread(() -> Toast.makeText(this, "這是視覺投影檔，請點選主模型 .gguf 載入（會自動配對）", Toast.LENGTH_LONG).show());
-                        return;
-                    }
                     Gemma3NativeEngine.unload();
                     Qwen3NativeEngine.unload();
                     File mmproj = findMmprojFile();
@@ -1255,7 +1294,7 @@ public class MainActivity extends Activity {
                         vlmLoaded = true;
                         currentModelName = name;
                         currentModelParams = 0;
-                        chatModelSubView.setText(currentModelName);
+                        chatModelSubView.setText(hasVis ? (currentModelName + " · 視覺已就緒") : currentModelName);
                         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                             .edit().putString(KEY_LAST_MODEL, currentModelName).apply();
                         if (notifyUser) {
@@ -1599,61 +1638,66 @@ public class MainActivity extends Activity {
 
             worker.execute(() -> {
                 long t0 = System.nanoTime();
-                boolean wantsVisualAgent = VlmNativeEngine.hasVision()
-                    && (text.contains("打開") || text.contains("刷") || text.contains("下載")
-                        || text.contains("保存") || text.contains("蒐集") || text.contains("收集") || text.contains("幫我"));
+                boolean wantsVisualAgent = text.contains("打開") || text.contains("打开") || text.contains("刷")
+                    || text.contains("下載") || text.contains("下载") || text.contains("保存")
+                    || text.contains("蒐集") || text.contains("收集") || text.contains("幫我") || text.contains("帮我");
 
-                if (wantsVisualAgent && WhyLLMAccessibilityService.isRunning()) {
+                if (wantsVisualAgent && VlmNativeEngine.hasVision()) {
                     StringBuilder log = new StringBuilder();
                     StringBuilder collected = new StringBuilder();
 
                     // 先自動偵測目標 App 並開啟（支援簡繁小紅書／微信／抖音等）
-                    String[] knownApps = {"小紅書", "小红书", "微信", "WeChat", "抖音", "YouTube", "設定", "设置", "地圖", "地图", "相簿", "相册", "淘寶", "淘宝", "Bilibili"};
+                    String[] knownApps = {"小紅書", "小红书", "微信", "WeChat", "抖音", "YouTube", "設定", "设置", "地圖", "地图", "相簿", "相册", "相冊", "淘寶", "淘宝", "Bilibili"};
                     for (String app : knownApps) {
                         if (text.contains(app)) {
                             final String targetApp = app;
-                            runOnUiThread(() -> PhoneTools.executeToolCall(MainActivity.this, "open_app(\"" + targetApp + "\")"));
-                            log.append("已開啟 ").append(targetApp);
+                            final PhoneTools.ToolResult[] tr = new PhoneTools.ToolResult[1];
+                            runOnUiThread(() -> tr[0] = PhoneTools.executeToolCall(MainActivity.this, "open_app(\"" + targetApp + "\")"));
                             try { Thread.sleep(2200); } catch (InterruptedException ignored) {}
+                            log.append(tr[0] != null ? tr[0].reply : ("已嘗試開啟 " + targetApp));
                             break;
                         }
                     }
 
-                    StringBuilder historySteps = new StringBuilder();
-                    for (int step = 1; step <= 8; step++) {
-                        WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
-                        if (svc == null) break;
-                        WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(448);
-                        if (frame == null) {
-                            log.append("\n無法擷取螢幕截圖（需 Android 11+ 與無障礙權限）");
-                            break;
+                    if (!WhyLLMAccessibilityService.isRunning()) {
+                        log.append("\n尚未開啟「無障礙操作」，請點右上角 ⋮ → 開啟無障礙操作，才能自動看圖點擊下一步。");
+                    } else {
+                        StringBuilder historySteps = new StringBuilder();
+                        for (int step = 1; step <= 8; step++) {
+                            WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
+                            if (svc == null) break;
+                            WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(448);
+                            if (frame == null) {
+                                log.append("\n無法擷取螢幕截圖（需 Android 11+ 與無障礙權限）");
+                                break;
+                            }
+
+                            final int curStep = step;
+                            runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                "視覺代理步驟 " + curStep + "/8：正在看螢幕…", Toast.LENGTH_SHORT).show());
+
+                            String stepPrompt = "使用者任務：" + text
+                                + (historySteps.length() > 0 ? ("\n已完成步驟：" + historySteps) : "")
+                                + "\n請觀察這張最新手機截圖，輸出下一步單一 <action>...</action> 指令。";
+
+                            String out = VlmNativeEngine.infer(
+                                VlmNativeEngine.VISUAL_AGENT_SYSTEM_PROMPT, stepPrompt, frame, cfgCopy, null).trim();
+                            String act = extractXmlTag(out, "action");
+                            if (act == null) {
+                                log.append("\n步驟 ").append(step).append("：").append(out);
+                                break;
+                            }
+
+                            String stepSummary = executeVisualAction(svc, act, collected);
+                            log.append("\n步驟 ").append(step).append("：").append(stepSummary);
+                            historySteps.append(act).append("; ");
+
+                            final String toastTxt = "步驟 " + step + "：" + stepSummary;
+                            runOnUiThread(() -> Toast.makeText(MainActivity.this, toastTxt, Toast.LENGTH_SHORT).show());
+
+                            if (act.startsWith("done(")) break;
+                            try { Thread.sleep(1800); } catch (InterruptedException ignored) {}
                         }
-
-                        final int curStep = step;
-                        runOnUiThread(() -> Toast.makeText(MainActivity.this,
-                            "視覺代理步驟 " + curStep + "/8：正在看螢幕…", Toast.LENGTH_SHORT).show());
-
-                        String stepPrompt = "使用者任務：" + text
-                            + (historySteps.length() > 0 ? ("\n已完成步驟：" + historySteps) : "")
-                            + "\n請觀察這張最新手機截圖，輸出下一步單一 <action>...</action> 指令。";
-
-                        String out = VlmNativeEngine.infer(
-                            VlmNativeEngine.VISUAL_AGENT_SYSTEM_PROMPT, stepPrompt, frame, cfgCopy, null).trim();
-                        String act = extractXmlTag(out, "action");
-                        if (act == null) {
-                            log.append("\n步驟 ").append(step).append("：").append(out);
-                            break;
-                        }
-
-                        String stepSummary = executeVisualAction(svc, act, collected);
-                        log.append("\n步驟 ").append(step).append("：").append(stepSummary);
-                        historySteps.append(act).append("; ");
-
-                        final String toastTxt = "步驟 " + step + "：" + stepSummary;
-                        runOnUiThread(() -> Toast.makeText(MainActivity.this, toastTxt, Toast.LENGTH_SHORT).show());
-
-                        if (act.startsWith("done(")) break;
-                        try { Thread.sleep(1800); } catch (InterruptedException ignored) {}
                     }
 
                     if (collected.length() > 0) {
@@ -1675,7 +1719,7 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                // 純文字對話模式（即時串流）
+                // 純文字對話模式（即時串流 + 自動執行模型輸出的 <tool>...</tool> 指令）
                 Qwen3NativeEngine.StreamCallback cb = partial -> runOnUiThread(() -> {
                     if (targetSession == activeSession && partial != null && !partial.isEmpty()) {
                         placeholder[0].setText(partial);
@@ -1685,6 +1729,32 @@ public class MainActivity extends Activity {
                 String sys = Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex];
                 String rawOut = VlmNativeEngine.infer(sys, text, null, cfgCopy, cb).trim();
                 double ms = (System.nanoTime() - t0) / 1e6;
+
+                String toolCall = extractXmlTag(rawOut, "tool");
+                if (toolCall != null) {
+                    final String tc = toolCall;
+                    final PhoneTools.ToolResult[] tr = new PhoneTools.ToolResult[1];
+                    runOnUiThread(() -> tr[0] = PhoneTools.executeToolCall(MainActivity.this, tc));
+                    try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+                    String shown = tr[0] != null ? tr[0].reply : rawOut;
+                    if (!VlmNativeEngine.hasVision()) {
+                        shown += "\n（提示：尚未配對 mmproj 視覺檔，請在「模型」頁重新載入主模型以啟用看圖自動操作）";
+                    }
+                    String meta = String.format("手機工具 · %.0f 毫秒 · %s", ms, modelLabel);
+                    final String fShown = shown;
+                    runOnUiThread(() -> {
+                        targetSession.messages.add(new ChatMsg(false, fShown, meta));
+                        saveChatHistoryToDisk();
+                        if (targetSession == activeSession) {
+                            placeholder[0].setText(fShown);
+                            placeholder[1].setText(meta);
+                            placeholder[1].setVisibility(View.VISIBLE);
+                            scrollToBottom();
+                        }
+                    });
+                    return;
+                }
+
                 String shown = rawOut.isEmpty() ? "（無輸出）" : rawOut;
                 String meta = String.format("%.0f 毫秒 · %s", ms, modelLabel);
                 runOnUiThread(() -> {
