@@ -357,6 +357,20 @@ public class LiteRtEngine {
         GenerationConfig cfg,
         Qwen3NativeEngine.StreamCallback cb
     ) {
+        return inferWithHistory(systemPrompt, null, userPrompt, frame, cfg, cb);
+    }
+
+    /**
+     * 執行單次或帶多輪歷史上下文的推論（history 每項為 {role("user"|"model"), content}）。
+     */
+    public static String inferWithHistory(
+        String systemPrompt,
+        List<String[]> history,
+        String userPrompt,
+        WhyLLMAccessibilityService.ScreenFrame frame,
+        GenerationConfig cfg,
+        Qwen3NativeEngine.StreamCallback cb
+    ) {
         Engine eng;
         boolean hasVis;
         boolean canThink;
@@ -379,12 +393,23 @@ public class LiteRtEngine {
         Contents sysContents = (systemPrompt != null && !systemPrompt.trim().isEmpty())
             ? Contents.Companion.of(systemPrompt)
             : null;
+        List<Message> initialMsgs = new ArrayList<>();
+        if (history != null && !history.isEmpty()) {
+            for (String[] turn : history) {
+                if (turn == null || turn.length < 2 || turn[1] == null || turn[1].trim().isEmpty()) continue;
+                if ("user".equals(turn[0])) {
+                    initialMsgs.add(Message.Companion.user(turn[1]));
+                } else {
+                    initialMsgs.add(Message.Companion.model(turn[1]));
+                }
+            }
+        }
         SamplerConfig sampler = new SamplerConfig(topK, topP, temp, 0);
         ThinkingConfig thinkCfg = canThink ? new ThinkingConfig(false) : null;
 
         ConversationConfig convCfg = new ConversationConfig(
             sysContents,
-            Collections.emptyList(),
+            initialMsgs,
             Collections.emptyList(),
             sampler,
             false,

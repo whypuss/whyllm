@@ -820,6 +820,10 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo r = getRootInActiveWindow();
             if (r != null) roots.add(r);
         }
+        // 依視窗層級（高層彈窗優先）排序，避免點到背景網頁文字而非 Chrome 長按選單
+        if (roots.size() > 1) {
+            java.util.Collections.reverse(roots);
+        }
         int[] sz = getRealScreenSize();
         for (AccessibilityNodeInfo root : roots) {
             AccessibilityNodeInfo hit = findNodeByKeywords(root, keywords, 0);
@@ -827,21 +831,21 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
                 String label = hit.getText() != null && hit.getText().length() > 0
                     ? hit.getText().toString().trim()
                     : (hit.getContentDescription() != null ? hit.getContentDescription().toString().trim() : keywords[0]);
-                // 1. 優先無障礙點擊節點或其可點擊父節點
+                // 1. 優先用真實手指點擊該元件中心座標（Chrome 彈出選單用 ACTION_CLICK 常會靜默無效，真實點擊 100% 觸發！）
+                Rect rect = new Rect();
+                hit.getBoundsInScreen(rect);
+                if (rect.width() > 4 && rect.height() > 4 && rect.centerY() > 0 && rect.centerY() < sz[1]) {
+                    int nx = Math.max(0, Math.min(1000, Math.round(rect.exactCenterX() * 1000f / sz[0])));
+                    int ny = Math.max(0, Math.min(1000, Math.round(rect.exactCenterY() * 1000f / sz[1])));
+                    if (performTapXY(nx, ny)) return label;
+                }
+                // 2. 退而改用無障礙節點點擊
                 AccessibilityNodeInfo cur = hit;
                 for (int up = 0; up < 4 && cur != null; up++) {
                     if (cur.isClickable() && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                         return label;
                     }
                     cur = cur.getParent();
-                }
-                // 2. 退而改用實體座標精準點擊
-                Rect rect = new Rect();
-                hit.getBoundsInScreen(rect);
-                if (rect.width() > 0 && rect.height() > 0) {
-                    int nx = Math.max(0, Math.min(1000, Math.round(rect.exactCenterX() * 1000f / sz[0])));
-                    int ny = Math.max(0, Math.min(1000, Math.round(rect.exactCenterY() * 1000f / sz[1])));
-                    if (performTapXY(nx, ny)) return label;
                 }
             }
         }

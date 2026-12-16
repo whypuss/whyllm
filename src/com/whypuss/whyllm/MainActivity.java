@@ -173,6 +173,27 @@ public class MainActivity extends Activity {
         return VlmNativeEngine.infer(systemPrompt, userPrompt, frame, cfg, cb);
     }
 
+    private String activeAgentInferChatWithHistory(String systemPrompt,
+                                                   List<String[]> history,
+                                                   String userPrompt,
+                                                   GenerationConfig cfg,
+                                                   Qwen3NativeEngine.StreamCallback cb) {
+        if (litertLoaded) {
+            return LiteRtEngine.inferWithHistory(systemPrompt, history, userPrompt, null, cfg, cb);
+        }
+        // GGUF 引擎亦自動注入近期對話歷史，保持完整上下文連貫
+        if (history != null && !history.isEmpty()) {
+            StringBuilder sb = new StringBuilder("【近期對話上下文】\n");
+            for (String[] turn : history) {
+                if (turn == null || turn.length < 2) continue;
+                sb.append("user".equals(turn[0]) ? "使用者：" : "助手：").append(turn[1]).append("\n");
+            }
+            sb.append("\n【使用者最新訊息】\n").append(userPrompt);
+            return VlmNativeEngine.infer(systemPrompt, sb.toString(), null, cfg, cb);
+        }
+        return VlmNativeEngine.infer(systemPrompt, userPrompt, null, cfg, cb);
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -2967,16 +2988,31 @@ public class MainActivity extends Activity {
                                     // 2. 長按預覽大圖叫出 Chrome 選單
                                     fastSvc.performLongPressXY(pressPoints[pi][0], pressPoints[pi][1]);
                                     try { Thread.sleep(700); } catch (InterruptedException ignored) {}
-                                    // 3. 精準點擊真實無障礙選單「下載圖片 / Download image」
+                                    // 3. 精準真實手指點擊 Chrome 選單「下載圖片 / Download image」（移除寬鬆單字避免誤點網頁）
                                     clickedMenu = fastSvc.clickNodeContainingAny(
-                                        "下載圖片", "下载图片", "儲存圖片", "保存图片", "Download image", "下載"
+                                        "下載圖片", "下载图片", "儲存圖片", "保存图片", "Download image"
                                     );
                                 }
                                 if (clickedMenu != null) {
-                                    try { Thread.sleep(1200); } catch (InterruptedException ignored) {}
-                                    log.append("\n⚡ [極速路徑完成]：點開首張圖片 → 長按叫出選單 → 精準點擊「")
-                                       .append(clickedMenu).append("」（已開始下載至相冊！）");
-                                    wm.recordStep(1, "Chrome圖片極速下載", "tap(260,420) -> long_press(500,360) -> click(" + clickedMenu + ")", "已下載圖片", 100.0);
+                                    // 4. 處理 Chrome 可能的二次確認彈窗（「再下載一次」/「仍然下載」/「允許」/「下載」）
+                                    try { Thread.sleep(900); } catch (InterruptedException ignored) {}
+                                    String confirmBtn = fastSvc.clickNodeContainingAny(
+                                        "再下載一次", "重新下載", "重新下载", "仍然下載", "仍然下载", "Download again", "允許", "允许"
+                                    );
+                                    try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                                    String dlToast = fastSvc.consumeRecentToast(4500);
+                                    String confirmNote = confirmBtn != null ? (" → 已確認「" + confirmBtn + "」") : "";
+                                    if (dlToast != null && !dlToast.isEmpty()) {
+                                        log.append("\n⚡ [極速下載已確認]：點開首圖 → 長按 → 點擊「")
+                                           .append(clickedMenu).append("」").append(confirmNote)
+                                           .append("\n系統提示：").append(dlToast)
+                                           .append("（請在相冊「所有照片 / Download」或檔案管理 Download 查看）");
+                                    } else {
+                                        log.append("\n⚡ [已執行下載動作]：點開首圖 → 長按 → 真實點擊「")
+                                           .append(clickedMenu).append("」").append(confirmNote)
+                                           .append("\n（Chrome 下載會存入系統 Download 資料夾；請下拉通知欄或到相冊「所有照片 / 其他相簿 → Download」確認，若沒有代表 Chrome 彈出了權限或來源網站擋下載）");
+                                    }
+                                    wm.recordStep(1, "Chrome圖片極速下載", "tap(260,420) -> long_press(500,360) -> click(" + clickedMenu + ")", "已點擊下載", 100.0);
                                     taskSucceeded = true;
                                     finalDoneMsg = "已透過 Chrome Google 圖片搜尋並點擊「" + clickedMenu + "」";
                                     AgentMemoryManager.upsertSkill(
@@ -2984,8 +3020,8 @@ public class MainActivity extends Activity {
                                         wm.activePackage.isEmpty() ? "com.android.chrome" : wm.activePackage,
                                         "Chrome 搜圖下載",
                                         "網上找圖片,下載圖片,Chrome,Google搜圖",
-                                        "1. Chrome 打開 Google 圖片搜尋\n2. 點第一張縮圖進預覽\n3. 長按大圖 → 點擊「" + clickedMenu + "」",
-                                        "勿在未長按前直接點擊選單座標",
+                                        "1. Chrome 打開 Google 圖片搜尋\n2. 點第一張縮圖進預覽\n3. 長按大圖 → 真實點擊「" + clickedMenu + "」並確認彈窗",
+                                        "Chrome 檔案存在 Download 資料夾；若二次彈窗需補點「再下載一次 / 允許」",
                                         true
                                     );
                                 } else {
@@ -3415,7 +3451,20 @@ public class MainActivity extends Activity {
                     }
                     sys = sys + skList.toString();
                 }
-                String rawOut = activeAgentInfer(sys, text, null, cfgCopy, cb).trim();
+                // 擷取目前聊天室最近 8 則歷史訊息作為真實多輪上下文（排除剛剛加入的本輪使用者訊息）
+                List<String[]> chatHistory = new ArrayList<>();
+                int msgCount = targetSession.messages.size();
+                int histEnd = Math.max(0, msgCount - 1);
+                int histStart = Math.max(0, histEnd - 8);
+                for (int hi = histStart; hi < histEnd; hi++) {
+                    ChatMsg cm = targetSession.messages.get(hi);
+                    if (cm == null || cm.text == null || cm.text.trim().isEmpty()) continue;
+                    String snippet = cm.text.trim();
+                    if (snippet.length() > 360) snippet = snippet.substring(0, 360) + "…";
+                    chatHistory.add(new String[]{cm.isUser ? "user" : "model", snippet});
+                }
+
+                String rawOut = activeAgentInferChatWithHistory(sys, chatHistory, text, cfgCopy, cb).trim();
                 double ms = (System.nanoTime() - t0) / 1e6;
 
                 String toolCall = extractXmlTag(rawOut, "tool");
