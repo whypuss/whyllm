@@ -76,6 +76,10 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         if (hud != null) hud.updatePhase(status, detail, tickSeconds);
     }
 
+    public void setHudBurstFinishVisible(boolean visible) {
+        if (hud != null) hud.setBurstFinishVisible(visible);
+    }
+
     public boolean requestHudApproval(String desc) {
         return hud == null || hud.requestApproval(desc);
     }
@@ -601,9 +605,11 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         CharSequence desc = node.getContentDescription();
         String s = (txt != null && txt.length() > 0) ? txt.toString() : (desc != null ? desc.toString() : "");
         s = s.replace("\r", " ").replace("\n", " ").replaceAll("\\s+", " ").trim();
-        // 只保留有意義的正文片段（>= 8 字且非純數字／時間／按鈕計數）
-        if (s.length() >= 8 && !s.matches("^[0-9.,kKmMwW萬万小時分钟分鐘天前秒:：\\s·•]+$")) {
-            if (s.length() > 120) s = s.substring(0, 120) + "…";
+        // 只保留有意義的正文片段（>= 8 字且濾除純數字／時間／社群介面雜訊）
+        if (s.length() >= 8
+            && !s.matches("^[0-9.,kKmMwW萬万小時分钟分鐘天前秒:：\\s·•]+$")
+            && !isUiNoiseSnippet(s)) {
+            if (s.length() > 140) s = s.substring(0, 140) + "…";
             if (!out.contains(s)) {
                 out.add(s);
                 totalChars[0] += s.length();
@@ -613,6 +619,13 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         for (int i = 0; i < childCount && out.size() < maxSnippets && totalChars[0] < maxTotalChars; i++) {
             collectFeedText(node.getChild(i), out, maxSnippets, maxTotalChars, totalChars);
         }
+    }
+
+    private static boolean isUiNoiseSnippet(String s) {
+        String low = s.toLowerCase();
+        return low.startsWith("查看全部") || low.startsWith("顯示更多") || low.startsWith("翻譯年糕")
+            || low.equals("查看翻譯") || low.equals("顯示原文") || low.contains("則回覆")
+            || low.contains("個讚") || low.contains("次轉發") || low.contains("個留言");
     }
 
     /**

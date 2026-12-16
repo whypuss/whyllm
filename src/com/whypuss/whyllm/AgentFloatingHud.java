@@ -56,6 +56,7 @@ public class AgentFloatingHud {
         void onStopRequested();
         void onSteerMessage(String msg);
         void onTogglePause(boolean paused);
+        default void onFinishBurstNow() {}
     }
 
     private final Context ctx;
@@ -72,6 +73,7 @@ public class AgentFloatingHud {
     private LinearLayout controlRow;
     private TextView steerBtn;
     private TextView pauseBtn;
+    private TextView finishBurstBtn;
     private TextView stopBtn;
 
     // 高風險確認列（動態顯示）
@@ -174,6 +176,17 @@ public class AgentFloatingHud {
 
     public void updatePhase(String statusTitle, String detail, boolean tickSeconds) {
         updatePhase(statusTitle, detail, tickSeconds ? Mood.THINKING : Mood.ACTING, tickSeconds);
+    }
+
+    public void setBurstFinishVisible(boolean visible) {
+        mainHandler.post(() -> {
+            if (finishBurstBtn != null) {
+                finishBurstBtn.setVisibility(visible ? View.VISIBLE : View.GONE);
+            }
+            if (steerBtn != null) {
+                steerBtn.setVisibility(visible ? View.GONE : View.VISIBLE);
+            }
+        });
     }
 
     /** Skydive 高風險動作確認閘門：亮橘燈暫停等待使用者點 [允許] 或 [拒絕]。 */
@@ -626,6 +639,15 @@ public class AgentFloatingHud {
         steerBtn = makeMiniPill("💬 插話", "#EFF6FF", "#1D4ED8");
         steerBtn.setOnClickListener(v -> openSteerOverlayLocked());
         controlRow.addView(steerBtn);
+
+        finishBurstBtn = makeMiniPill("⚡ 立即總結", "#DBEAFE", "#1D4ED8");
+        finishBurstBtn.setVisibility(View.GONE);
+        finishBurstBtn.setOnClickListener(v -> {
+            finishBurstBtn.setVisibility(View.GONE);
+            HudListener l = listener;
+            if (l != null) l.onFinishBurstNow();
+        });
+        controlRow.addView(finishBurstBtn);
 
         pauseBtn = makeMiniPill("⏸ 接管", "#F3E8FF", "#6D28D9");
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(

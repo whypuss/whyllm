@@ -19,10 +19,17 @@ public class VlmNativeEngine {
             + "動作(0~1000)：tap(x,y) | long_press(x,y) | input_text(x,y,\"字\") | scroll(\"down\"|\"up\"|\"left\"|\"right\", 次數) | open_app(\"App\") | back() | home() | done(\"總結\")";
 
     public static final String SUMMARY_SYNTHESIS_SYSTEM_PROMPT =
-        "你是 whyllm 資訊整理專家。以下文字是剛才從使用者手機 App 畫面逐頁真實抓取到的貼文與標題片段。\n"
-            + "請嚴格依據這些真實內容（嚴禁編造畫面沒出現的資訊），用清晰、條列式繁體中文完成使用者的總結任務：\n"
-            + "1. 歸納 3～6 個最主要的熱門話題／重點（去除重複與介面雜訊字眼）；\n"
-            + "2. 每點 1～2 句簡明摘要，直接講重點。";
+        "你是 whyllm 深度資訊整理專家。以下文字是剛才從使用者手機 App 畫面逐頁真實抓取到的貼文片段。\n"
+            + "請嚴格依據這些真實內容（嚴禁編造畫面沒出現的資訊），用清晰、條列式繁體中文完成深度總結：\n"
+            + "1. 歸納出最熱門的 6～10 個核心話題／趨勢（依出現熱度排序，合併同主題並標註大致熱度或相關貼文重點）；\n"
+            + "2. 每點 1～3 句精準呈現具體事件、數據或爭議觀點，去除純介面雜訊。";
+
+    public static final String REDUCE_MERGE_SYSTEM_PROMPT =
+        "你是 whyllm 總編輯。下方是多批貼文（共數百條）的分段重點摘要。\n"
+            + "請合併去重，整合成一份完整、有層次的【全場深度熱門話題總報告】（繁體中文）：\n"
+            + "1. 挑出最具代表性的 8～12 個熱門話題（同話題合併並提高排名）；\n"
+            + "2. 每個話題附上簡潔標題與 1～2 句核心事實／輿論重點；\n"
+            + "3. 最後補一句「今日整體風向觀察」。";
 
     public static final String BATCH_COLLAGE_ANALYSIS_SYSTEM_PROMPT =
         "你是 whyllm 批次視覺分析專家。這張拼接圖把剛剛極速連刷的 2～4 頁手機畫面拼在一起，左上角依序標記 #1、#2、#3、#4。\n"
@@ -102,7 +109,7 @@ public class VlmNativeEngine {
                                Qwen3NativeEngine.StreamCallback cb) {
         if (!libLoaded) return "";
         if (cfg == null) cfg = GenerationConfig.defaults();
-        int maxTok = Math.max(48, Math.min(cfg.nPredict, 512));
+        int maxTok = Math.max(48, Math.min(cfg.nPredict, 768));
         byte[] rgb = (frame != null) ? frame.rgb : null;
         int w = (frame != null) ? frame.width : 0;
         int h = (frame != null) ? frame.height : 0;

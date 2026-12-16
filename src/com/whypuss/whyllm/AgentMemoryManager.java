@@ -69,7 +69,7 @@ public class AgentMemoryManager {
             int added = 0;
             for (String s : snippets) {
                 if (s == null || s.length() < 8) continue;
-                if (capturedFeedTexts.size() >= 36) break;
+                if (capturedFeedTexts.size() >= 320) break;
                 if (!capturedFeedTexts.contains(s)) {
                     capturedFeedTexts.add(s);
                     added++;
@@ -79,8 +79,13 @@ public class AgentMemoryManager {
         }
 
         public String renderCapturedFeedForSummary(int maxChars) {
+            return renderCapturedFeedSlice(0, capturedFeedTexts.size(), maxChars);
+        }
+
+        public String renderCapturedFeedSlice(int startIdx, int endIdx, int maxChars) {
             StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < capturedFeedTexts.size(); i++) {
+            int end = Math.min(endIdx, capturedFeedTexts.size());
+            for (int i = Math.max(0, startIdx); i < end; i++) {
                 String line = (i + 1) + ". " + capturedFeedTexts.get(i) + "\n";
                 if (sb.length() + line.length() > maxChars) break;
                 sb.append(line);

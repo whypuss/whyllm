@@ -1977,6 +1977,7 @@ public class MainActivity extends Activity {
                     } else {
                         final boolean[] userStopped = {false};
                         final boolean[] userPaused = {false};
+                        final boolean[] finishBurstEarly = {false};
                         final String[] pendingSteer = {null};
                         final List<String> allHumanDemos = new ArrayList<>();
 
@@ -1992,6 +1993,11 @@ public class MainActivity extends Activity {
                                 @Override
                                 public void onSteerMessage(String msg) {
                                     pendingSteer[0] = msg;
+                                }
+
+                                @Override
+                                public void onFinishBurstNow() {
+                                    finishBurstEarly[0] = true;
                                 }
 
                                 @Override
@@ -2029,23 +2035,34 @@ public class MainActivity extends Activity {
 
                         try {
                         if (useTurboBatchMode) {
-                            // ==================== 極速連刷採集 → 一次／分批分析模式（比逐頁思考快 5~12 倍！） ====================
-                            int targetPages = parseRequestedPageCount(text, 5);
+                            // ==================== 穩速 1.5秒/頁連刷 200 條 → 8K 上下文 Map-Reduce 深度總結 ====================
                             boolean wantsVisualBatch = text.contains("圖") || text.contains("图") || text.contains("照片")
                                 || text.contains("穿搭") || text.contains("風格") || text.contains("风格")
                                 || text.contains("畫面") || text.contains("画面") || text.contains("海報");
+                            int targetPosts = wantsVisualBatch
+                                ? parseRequestedPostCount(text, 80)
+                                : parseRequestedPostCount(text, 200);
+                            int maxPages = parseRequestedPageLimit(text, wantsVisualBatch ? 8 : 55);
 
                             List<WhyLLMAccessibilityService.ScreenFrame> burstFrames = new ArrayList<>();
                             long tBurst0 = System.nanoTime();
                             byte[] lastThumb = null;
                             int pagesScanned = 0;
+                            int emptyStreak = 0;
 
-                            for (int p = 1; p <= targetPages; p++) {
+                            WhyLLMAccessibilityService bInitSvc = WhyLLMAccessibilityService.getInstance();
+                            if (bInitSvc != null) bInitSvc.setHudBurstFinishVisible(true);
+
+                            for (int p = 1; p <= maxPages; p++) {
                                 while (userPaused[0] && !userStopped[0]) {
                                     try { Thread.sleep(120); } catch (InterruptedException ignored) {}
                                 }
                                 if (userStopped[0]) {
                                     log.append("\n[使用者已從小藍貓浮窗停止任務]");
+                                    break;
+                                }
+                                if (finishBurstEarly[0]) {
+                                    log.append("\n[使用者點擊立即總結，提前結束刷屏]");
                                     break;
                                 }
                                 WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
@@ -2060,12 +2077,14 @@ public class MainActivity extends Activity {
                                     wm.activePackage = curPkg;
                                 }
 
-                                List<String> pageSnippets = svc.dumpVisibleFeedSnippets(12, 850);
+                                List<String> pageSnippets = svc.dumpVisibleFeedSnippets(18, 1600);
                                 int added = wm.addScreenSnippets(pageSnippets);
                                 pagesScanned++;
+                                if (added == 0) emptyStreak++;
+                                else emptyStreak = 0;
 
-                                // 僅在「需要視覺分析」或「純文字稀少」時才抓低負擔 196px 記憶體縮圖用於 2x2 分批拼圖
-                                if (wantsVisualBatch || wm.capturedFeedTexts.size() < 5) {
+                                // 僅在「需要視覺分析」或「前 4 頁純文字稀少」時才抓低負擔 196px 記憶體縮圖（上限 8 張用於 2×2 分批拼圖）
+                                if ((wantsVisualBatch || (p <= 4 && wm.capturedFeedTexts.size() < 6)) && burstFrames.size() < 8) {
                                     WhyLLMAccessibilityService.ScreenFrame fr = svc.captureScreenRgb(196);
                                     if (fr != null) {
                                         double d = WhyLLMAccessibilityService.ScreenFrame.diffPercent(lastThumb, fr.thumb);
@@ -2076,26 +2095,37 @@ public class MainActivity extends Activity {
                                     }
                                 }
 
-                                svc.updateHud("⚡ 極速刷屏 " + p + "/" + targetPages + " 頁",
-                                    "已瞬抓 " + wm.capturedFeedTexts.size() + " 條真實文字（本頁+" + added + "）"
-                                    + (burstFrames.isEmpty() ? "" : (" · " + burstFrames.size() + " 頁畫面待批析")),
+                                svc.updateHud("⚡ 刷屏 " + wm.capturedFeedTexts.size() + "/" + targetPosts + " 條",
+                                    "第 " + p + " 頁（1.5s/頁 · 本頁+" + added + "）"
+                                    + (burstFrames.isEmpty() ? "\n想提前看結果可點「⚡ 立即總結」" : (" · " + burstFrames.size() + " 頁拼圖")),
                                     AgentFloatingHud.Mood.ACTING, false);
 
-                                if (p < targetPages) {
+                                if (wm.capturedFeedTexts.size() >= targetPosts) {
+                                    break;
+                                }
+                                if (emptyStreak >= 4) {
+                                    log.append("\n連續 4 頁無新內容（可能已滑到底或載入完畢），進入總結。");
+                                    break;
+                                }
+                                if (p < maxPages) {
                                     svc.performScroll("down", true);
                                     wm.scrollCount++;
-                                    for (int w = 0; w < 6 && !userStopped[0] && !userPaused[0]; w++) {
-                                        try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                    // 1.5 秒節奏：240ms 滑屏 + 1260ms 載入緩衝（讓網頁／動態牆穩定渲染）
+                                    int waitTicks = (emptyStreak >= 2) ? 18 : 12;
+                                    for (int w = 0; w < waitTicks && !userStopped[0] && !userPaused[0] && !finishBurstEarly[0]; w++) {
+                                        try { Thread.sleep(105); } catch (InterruptedException ignored) {}
                                     }
                                 }
                             }
 
+                            if (bInitSvc != null) bInitSvc.setHudBurstFinishVisible(false);
+
                             double burstSec = (System.nanoTime() - tBurst0) / 1e9;
-                            log.append(String.format("\n⚡ 極速連刷完成：%d 頁僅耗時 %.1f 秒（抓取 %d 條真實內容%s）",
+                            log.append(String.format("\n⚡ 連刷完成：%d 頁耗時 %.1f 秒（共捕獲 %d 條真實內容%s）",
                                 pagesScanned, burstSec, wm.capturedFeedTexts.size(),
                                 burstFrames.isEmpty() ? "" : ("、" + burstFrames.size() + " 張記憶體拼接畫面")));
-                            wm.recordStep(1, "極速連刷採集", "turbo_scroll(" + pagesScanned + ")",
-                                "連刷 " + pagesScanned + " 頁抓取 " + wm.capturedFeedTexts.size() + " 條", 100.0);
+                            wm.recordStep(1, "穩速連刷採集", "turbo_scroll(" + pagesScanned + ")",
+                                "連刷 " + pagesScanned + " 頁捕獲 " + wm.capturedFeedTexts.size() + " 條", 100.0);
 
                             if (!userStopped[0]) {
                                 WhyLLMAccessibilityService sumSvc = WhyLLMAccessibilityService.getInstance();
@@ -2117,11 +2147,11 @@ public class MainActivity extends Activity {
                                                 "2×2 拼圖一次分析第 " + (from + 1) + "~" + to + " 頁…",
                                                 AgentFloatingHud.Mood.LEARNING, true);
                                         }
-                                        String textHint = wm.renderCapturedFeedForSummary(900);
+                                        String textHint = wm.renderCapturedFeedForSummary(1400);
                                         String vp = "使用者任務：" + text + "\n這張 2×2 拼接圖包含第 " + (from + 1) + "～" + to + " 頁畫面（#1~#" + sub.size() + "）。"
                                             + (textHint.isEmpty() ? "" : ("\n附帶抓取文字：\n" + textHint));
                                         GenerationConfig vCfg = cfgCopy.copy();
-                                        vCfg.nPredict = 300;
+                                        vCfg.nPredict = 380;
                                         vCfg.temperature = 0.2f;
                                         long ta0 = System.nanoTime();
                                         String bOut = VlmNativeEngine.infer(
@@ -2139,29 +2169,81 @@ public class MainActivity extends Activity {
                                     if (batchResults.length() > 0) {
                                         log.insert(0, "【極速批次視覺總結】\n" + batchResults.toString().trim() + "\n\n--- 執行紀錄 ---\n");
                                         taskSucceeded = true;
-                                        finalDoneMsg = "極速連刷 " + pagesScanned + " 頁並以 2×2 拼圖批次分析完成";
+                                        finalDoneMsg = "連刷 " + pagesScanned + " 頁並以 2×2 拼圖批次分析完成";
                                     }
                                 } else if (!wm.capturedFeedTexts.isEmpty()) {
-                                    // 文字充足（Threads / X / 新聞 / 貼文流）：直接 1 次純文字高速總結（~5~8 秒！）
-                                    if (sumSvc != null) {
-                                        sumSvc.updateHud("🧠 一次總結 " + wm.capturedFeedTexts.size() + " 條貼文",
-                                            "小藍貓高速整理重點中…", AgentFloatingHud.Mood.LEARNING, true);
+                                    // 8K 上下文吃滿分批 Map-Reduce 深度總結（每批吃滿 ~85 條 / ~4,600 字 ≈ 6K tokens，200+ 條全部無遺漏！）
+                                    int totalItems = wm.capturedFeedTexts.size();
+                                    List<String> slices = new ArrayList<>();
+                                    int idx = 0;
+                                    while (idx < totalItems) {
+                                        int end = Math.min(totalItems, idx + 85);
+                                        String slice = wm.renderCapturedFeedSlice(idx, end, 4600);
+                                        if (!slice.isEmpty()) slices.add(slice);
+                                        // 計算實際塞進去的條數避免重複或跳漏
+                                        int consumed = slice.isEmpty() ? (end - idx) : slice.split("\n").length;
+                                        idx += Math.max(1, consumed);
                                     }
-                                    String feedDump = wm.renderCapturedFeedForSummary(2600);
-                                    String sumPrompt = "使用者要求：" + text + "\n目標 App：" + wm.activePackage
-                                        + "\n\n【剛才極速連刷 " + pagesScanned + " 頁真實讀取到的貼文（共 " + wm.capturedFeedTexts.size() + " 條）】\n" + feedDump;
-                                    GenerationConfig sumCfg = cfgCopy.copy();
-                                    sumCfg.nPredict = 380;
-                                    sumCfg.temperature = 0.2f;
+
                                     long ts1 = System.nanoTime();
-                                    String summary = VlmNativeEngine.infer(
-                                        VlmNativeEngine.SUMMARY_SYNTHESIS_SYSTEM_PROMPT, sumPrompt, null, sumCfg, null).trim();
+                                    String finalSummary = "";
+                                    if (slices.size() <= 1) {
+                                        if (sumSvc != null) {
+                                            sumSvc.updateHud("🧠 深度總結 " + totalItems + " 條",
+                                                "小藍貓正在 8K 上下文一口氣消化全部貼文…", AgentFloatingHud.Mood.LEARNING, true);
+                                        }
+                                        String sumPrompt = "使用者要求：" + text + "\n目標 App：" + wm.activePackage
+                                            + "\n\n【剛才連刷 " + pagesScanned + " 頁真實抓取的 " + totalItems + " 條貼文】\n"
+                                            + (slices.isEmpty() ? "" : slices.get(0));
+                                        GenerationConfig sumCfg = cfgCopy.copy();
+                                        sumCfg.nPredict = 600;
+                                        sumCfg.temperature = 0.2f;
+                                        finalSummary = VlmNativeEngine.infer(
+                                            VlmNativeEngine.SUMMARY_SYNTHESIS_SYSTEM_PROMPT, sumPrompt, null, sumCfg, null).trim();
+                                    } else {
+                                        // Map：逐批以 ~6K tokens 吃滿上下文抽取各批熱門話題
+                                        StringBuilder mapDigests = new StringBuilder();
+                                        for (int bi = 0; bi < slices.size() && !userStopped[0]; bi++) {
+                                            if (sumSvc != null) {
+                                                sumSvc.updateHud("🧠 深度分析 " + (bi + 1) + "/" + slices.size() + " 批",
+                                                    "正在閱讀第 " + (bi + 1) + " 批（共 " + totalItems + " 條貼文）…",
+                                                    AgentFloatingHud.Mood.LEARNING, true);
+                                            }
+                                            String mp = "使用者要求：" + text + "\n這是第 " + (bi + 1) + "/" + slices.size() + " 批貼文：\n" + slices.get(bi);
+                                            GenerationConfig mCfg = cfgCopy.copy();
+                                            mCfg.nPredict = 380;
+                                            mCfg.temperature = 0.2f;
+                                            String mOut = VlmNativeEngine.infer(
+                                                VlmNativeEngine.SUMMARY_SYNTHESIS_SYSTEM_PROMPT, mp, null, mCfg, null).trim();
+                                            if (!mOut.isEmpty()) {
+                                                mapDigests.append("=== 第 ").append(bi + 1).append(" 批重點 ===\n").append(mOut).append("\n\n");
+                                            }
+                                        }
+                                        // Reduce：合併全部批次重點，產出統一去重的全場深度報告
+                                        if (!userStopped[0] && mapDigests.length() > 0) {
+                                            if (sumSvc != null) {
+                                                sumSvc.updateHud("🧠 彙整全場 " + totalItems + " 條報告",
+                                                    "小藍貓正在合併去重、排出最終熱門榜…", AgentFloatingHud.Mood.LEARNING, true);
+                                            }
+                                            String rp2 = "使用者要求：" + text + "\n共掃描 " + pagesScanned + " 頁、" + totalItems + " 條真實貼文。\n\n"
+                                                + mapDigests.toString();
+                                            GenerationConfig rCfg = cfgCopy.copy();
+                                            rCfg.nPredict = 680;
+                                            rCfg.temperature = 0.2f;
+                                            finalSummary = VlmNativeEngine.infer(
+                                                VlmNativeEngine.REDUCE_MERGE_SYSTEM_PROMPT, rp2, null, rCfg, null).trim();
+                                            if (finalSummary.isEmpty()) finalSummary = mapDigests.toString().trim();
+                                        }
+                                    }
+
                                     double sumSec = (System.nanoTime() - ts1) / 1e9;
-                                    log.append(String.format("\n一次批次總結耗時：%.1f 秒", sumSec));
-                                    if (!summary.isEmpty()) {
-                                        log.insert(0, "【極速連刷話題總結】\n" + summary + "\n\n--- 執行紀錄 ---\n");
+                                    log.append(String.format("\n8K 分批深度總結（%d 批 / %d 條）：%.1f 秒",
+                                        slices.size(), totalItems, sumSec));
+                                    if (!finalSummary.isEmpty()) {
+                                        log.insert(0, "【全場深度話題總結（共 " + totalItems + " 條真實貼文）】\n"
+                                            + finalSummary + "\n\n--- 執行紀錄 ---\n");
                                         taskSucceeded = true;
-                                        finalDoneMsg = "極速連刷 " + pagesScanned + " 頁並一次總結 " + wm.capturedFeedTexts.size() + " 條真實貼文";
+                                        finalDoneMsg = "連刷 " + pagesScanned + " 頁並深度總結 " + totalItems + " 條真實貼文";
                                     }
                                 }
                             }
@@ -2992,13 +3074,26 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static int parseRequestedPageCount(String text, int defPages) {
-        if (text == null) return defPages;
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)\\s*(?:頁|页|屏|篇|條|条)").matcher(text);
+    private static int parseRequestedPostCount(String text, int defPosts) {
+        if (text == null) return defPosts;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)\\s*(?:條|条|篇|則|则)").matcher(text);
         if (m.find()) {
             try {
                 int v = Integer.parseInt(m.group(1));
-                return Math.max(2, Math.min(8, v));
+                return Math.max(20, Math.min(300, v));
+            } catch (Exception ignored) {
+            }
+        }
+        return defPosts;
+    }
+
+    private static int parseRequestedPageLimit(String text, int defPages) {
+        if (text == null) return defPages;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)\\s*(?:頁|页|屏)").matcher(text);
+        if (m.find()) {
+            try {
+                int v = Integer.parseInt(m.group(1));
+                return Math.max(2, Math.min(60, v));
             } catch (Exception ignored) {
             }
         }

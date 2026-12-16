@@ -62,7 +62,7 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
     }
 
     llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = 2048;
+    cparams.n_ctx = 8192;
     cparams.n_batch = 512;
     cparams.n_ubatch = 512;
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -193,8 +193,8 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
             g_err = "llama_tokenize 失敗";
             return env->NewStringUTF("");
         }
-        // 防超長純文字（如復盤／總結）超出 n_ctx，保留尾部有效上下文
-        const int max_prompt_toks = 1600;
+        // 防超長純文字（如 200 條貼文分批總結／復盤）超出 8192 n_ctx，保留輸出空間
+        const int max_prompt_toks = 7300;
         if (n_tok > max_prompt_toks) {
             n_tok = max_prompt_toks;
         }
