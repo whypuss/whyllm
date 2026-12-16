@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.Display;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
@@ -187,9 +188,27 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         return null;
     }
 
+    /** 取得與 takeScreenshot() 1:1 完全對齊的實體全螢幕寬高（含狀態列與導覽列）。 */
+    private int[] getRealScreenSize() {
+        try {
+            WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Rect b = wm.getMaximumWindowMetrics().getBounds();
+                if (b.width() > 0 && b.height() > 0) {
+                    return new int[]{b.width(), b.height()};
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return new int[]{
+            Math.max(1, getResources().getDisplayMetrics().widthPixels),
+            Math.max(1, getResources().getDisplayMetrics().heightPixels)
+        };
+    }
+
     public boolean performScroll(String dir) {
-        int w = getResources().getDisplayMetrics().widthPixels;
-        int h = getResources().getDisplayMetrics().heightPixels;
+        int[] sz = getRealScreenSize();
+        int w = sz[0], h = sz[1];
         float x1 = w * 0.5f, y1 = h * 0.72f, x2 = w * 0.5f, y2 = h * 0.28f;
         if ("up".equalsIgnoreCase(dir)) { y1 = h * 0.28f; y2 = h * 0.72f; }
         else if ("left".equalsIgnoreCase(dir)) { x1 = w * 0.80f; x2 = w * 0.20f; y1 = y2 = h * 0.5f; }
@@ -201,7 +220,28 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         GestureDescription gd = new GestureDescription.Builder()
             .addStroke(new GestureDescription.StrokeDescription(p, 0, 280))
             .build();
-        return dispatchGesture(gd, null, null);
+        return dispatchGestureSync(gd, 1200);
+    }
+
+    private boolean dispatchGestureSync(GestureDescription gd, long waitMs) {
+        final boolean[] ok = {false};
+        final CountDownLatch latch = new CountDownLatch(1);
+        boolean dispatched = dispatchGesture(gd, new GestureResultCallback() {
+            @Override
+            public void onCompleted(GestureDescription gestureDescription) {
+                ok[0] = true;
+                latch.countDown();
+            }
+
+            @Override
+            public void onCancelled(GestureDescription gestureDescription) {
+                ok[0] = false;
+                latch.countDown();
+            }
+        }, null);
+        if (!dispatched) return false;
+        try { latch.await(waitMs, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+        return ok[0];
     }
 
     public boolean performBack() {
@@ -280,8 +320,8 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
     public synchronized String dumpCompactUiHints(int maxItems) {
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) return "";
-        int sw = Math.max(1, getResources().getDisplayMetrics().widthPixels);
-        int sh = Math.max(1, getResources().getDisplayMetrics().heightPixels);
+        int[] sz = getRealScreenSize();
+        int sw = sz[0], sh = sz[1];
         List<String> items = new ArrayList<>();
         collectCompactHints(root, sw, sh, items, maxItems);
         StringBuilder sb = new StringBuilder();
@@ -392,32 +432,34 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         return null;
     }
 
-    /** 座標範圍 0~1000 轉螢幕像素並點擊。 */
+    /** 座標範圍 0~1000 轉實體全螢幕像素並同步等待點擊完成。 */
     public boolean performTapXY(int normX, int normY) {
-        int w = getResources().getDisplayMetrics().widthPixels;
-        int h = getResources().getDisplayMetrics().heightPixels;
+        int[] sz = getRealScreenSize();
+        int w = sz[0], h = sz[1];
         float cx = Math.max(1f, Math.min(w - 1f, normX * w / 1000f));
         float cy = Math.max(1f, Math.min(h - 1f, normY * h / 1000f));
         Path p = new Path();
         p.moveTo(cx, cy);
+        p.lineTo(cx, Math.min(h - 1f, cy + 0.5f));
         GestureDescription gd = new GestureDescription.Builder()
-            .addStroke(new GestureDescription.StrokeDescription(p, 0, 50))
+            .addStroke(new GestureDescription.StrokeDescription(p, 0, 60))
             .build();
-        return dispatchGesture(gd, null, null);
+        return dispatchGestureSync(gd, 800);
     }
 
-    /** 座標範圍 0~1000 轉螢幕像素並長按 900ms（小紅書長按保存圖片專用）。 */
+    /** 座標範圍 0~1000 轉實體全螢幕像素並同步等待長按 1100ms 完成（相容圖片長按保存與各類自訂手勢元件）。 */
     public boolean performLongPressXY(int normX, int normY) {
-        int w = getResources().getDisplayMetrics().widthPixels;
-        int h = getResources().getDisplayMetrics().heightPixels;
+        int[] sz = getRealScreenSize();
+        int w = sz[0], h = sz[1];
         float cx = Math.max(1f, Math.min(w - 1f, normX * w / 1000f));
         float cy = Math.max(1f, Math.min(h - 1f, normY * h / 1000f));
         Path p = new Path();
         p.moveTo(cx, cy);
+        p.lineTo(cx, Math.min(h - 1f, cy + 0.5f));
         GestureDescription gd = new GestureDescription.Builder()
-            .addStroke(new GestureDescription.StrokeDescription(p, 0, 900))
+            .addStroke(new GestureDescription.StrokeDescription(p, 0, 1100))
             .build();
-        return dispatchGesture(gd, null, null);
+        return dispatchGestureSync(gd, 2200);
     }
 
     /** 點擊座標 (normX, normY) 聚焦輸入框並注入文字。 */

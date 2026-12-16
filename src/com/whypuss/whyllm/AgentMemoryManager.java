@@ -127,13 +127,14 @@ public class AgentMemoryManager {
 
         public String toCompactPrompt() {
             StringBuilder sb = new StringBuilder();
-            sb.append("技能[").append(name).append("] (成功").append(successCount)
-              .append("/失敗").append(failCount).append(")\n");
-            if (steps != null && !steps.trim().isEmpty()) {
-                sb.append("步驟：").append(truncate(steps.trim().replace("\n", " ; "), 180)).append("\n");
+            sb.append("技能[").append(name).append("] (✓").append(successCount)
+              .append("/✗").append(failCount).append(")\n");
+            // 僅注入已驗證成功的步驟；若從未成功過（successCount==0），只注入避坑教訓以免誤導
+            if (successCount > 0 && steps != null && !steps.trim().isEmpty()) {
+                sb.append("步驟：").append(truncate(steps.trim().replace("\n", " ; "), 150)).append("\n");
             }
             if (pitfalls != null && !pitfalls.trim().isEmpty() && !pitfalls.contains("暫無")) {
-                sb.append("避坑：").append(truncate(pitfalls.trim().replace("\n", " ; "), 140)).append("\n");
+                sb.append("避坑：").append(truncate(pitfalls.trim().replace("\n", " ; "), 130)).append("\n");
             }
             return sb.toString().trim();
         }
@@ -429,11 +430,18 @@ public class AgentMemoryManager {
      *   - 若任務成功：更新／精煉操作步驟、累加 successCount、合併避坑教訓
      *   - 若任務失敗：絕不覆蓋原本成功的步驟！只累加 failCount 並把新的失敗教訓追加進「避坑教訓」
      */
+    public static boolean isSystemPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty() || "unknown".equals(pkg)) return true;
+        String low = pkg.toLowerCase(Locale.US);
+        return low.contains("systemui") || low.contains("launcher") || low.contains("keyguard")
+            || low.contains("permissioncontroller") || low.equals("android");
+    }
+
     public static synchronized SkillDoc upsertSkill(
         Context ctx, String appPkg, String skillName, String triggers,
         String newSteps, String newPitfall, boolean succeeded) {
 
-        if (appPkg == null || appPkg.isEmpty() || "unknown".equals(appPkg) || appPkg.equals(ctx.getPackageName())) {
+        if (isSystemPackage(appPkg) || appPkg.equals(ctx.getPackageName())) {
             appPkg = "any";
         }
         String cleanName = safeLine(skillName);
@@ -560,6 +568,13 @@ public class AgentMemoryManager {
     // ==================== 遷移舊版 agent_skills.json（若有） ====================
 
     public static synchronized void migrateLegacyIfNeeded(Context ctx) {
+        // 順便清理先前因鎖屏誤記的 systemui_*.md 技能檔
+        File[] existing = getSkillsDir(ctx).listFiles();
+        if (existing != null) {
+            for (File f : existing) {
+                if (f.getName().toLowerCase(Locale.US).startsWith("systemui_")) f.delete();
+            }
+        }
         File old = new File(ctx.getFilesDir(), "agent_skills.json");
         if (!old.exists()) return;
         try {

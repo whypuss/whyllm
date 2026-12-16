@@ -8,17 +8,12 @@ import java.io.File;
 public class VlmNativeEngine {
 
     public static final String VISUAL_AGENT_SYSTEM_PROMPT =
-        "你是 whyllm 全通用本地視覺手機代理，可自主分析並操作任意 Android App。\n"
-            + "【通用操作原則】\n"
-            + "1. 先參考【已載入的自寫技能】與【畫面偵測到的可互動按鈕(x,y)】，避開【避坑教訓】。\n"
-            + "2. 先判斷目前在「列表/首頁」還是「內容詳情頁」：在列表卡片頁看到目標應先 tap 點進內容頁；進入內容頁後若看不到下載/保存/分享按鈕，再試 long_press 長按大圖或點右上角/底部「更多 / 分享」圖示。\n"
-            + "3. 遇彈窗、底部選單或廣告遮罩時，先處理彈窗選項或關閉。\n"
-            + "4. 若上一步畫面幾乎無變化（<3.5%）或同動作重複 2 次，嚴禁重複！立即換其他座標/手勢或 back()。\n\n"
-            + "【極簡輸出格式（思考必須 <= 20 字以加快速度）】\n"
-            + "<thought>20字內判斷畫面與策略</thought>\n"
-            + "<action>單一動作</action>\n\n"
-            + "可用動作（座標 0~1000）：\n"
-            + "tap(x, y) | long_press(x, y) | input_text(x, y, \"字\") | scroll(\"down\"|\"up\"|\"left\"|\"right\") | open_app(\"App\") | collect(\"重點\") | back() | home() | done(\"總結\")";
+        "你是 whyllm 通用本地視覺手機代理，可操作任意 Android App。\n"
+            + "原則：1)列表頁先 tap 進詳情頁；2)詳情頁找目標按鈕，看不到時試 long_press 大圖或點右上角/底部「更多/分享」圖示；3)遇彈窗先選目標或關閉；4)畫面無變化(<3.5%)或重複2次禁重複，立刻換座標/按鈕/手勢或 back()。\n"
+            + "格式（思考限15字內以提速）：\n"
+            + "<thought>15字內判斷</thought>\n"
+            + "<action>單一動作</action>\n"
+            + "動作(0~1000)：tap(x,y) | long_press(x,y) | input_text(x,y,\"字\") | scroll(\"down\"|\"up\"|\"left\"|\"right\") | open_app(\"App\") | collect(\"重點\") | back() | home() | done(\"總結\")";
 
     public static final String SKILL_REFLECTION_SYSTEM_PROMPT =
         "你是 whyllm 的自我反思與技能撰寫模組。請根據剛剛在手機執行的完整軌跡（無論成功或失敗），為該 App 撰寫或修訂一份可複用的操作技能（SKILL.md）。\n"
@@ -66,7 +61,8 @@ public class VlmNativeEngine {
             throw new IllegalStateException("未載入視覺引擎 libwhyllm_vlm.so");
         }
         String mmPath = (mmprojFile != null && mmprojFile.exists()) ? mmprojFile.getAbsolutePath() : "";
-        boolean ok = nativeLoad(ggufModel.getAbsolutePath(), mmPath, 6);
+        int threads = Math.min(8, Math.max(4, Runtime.getRuntime().availableProcessors()));
+        boolean ok = nativeLoad(ggufModel.getAbsolutePath(), mmPath, threads);
         if (!ok) {
             throw new IllegalStateException(nativeLastError());
         }

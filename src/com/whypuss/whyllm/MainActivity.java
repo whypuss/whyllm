@@ -20,6 +20,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -1957,8 +1958,22 @@ public class MainActivity extends Activity {
                     if (!WhyLLMAccessibilityService.isRunning()) {
                         log.append("\n尚未開啟「無障礙操作」，請點右上角 ⋮ → 開啟無障礙操作，才能自動看圖點擊下一步。");
                     } else {
+                        // 任務期間保持螢幕常亮，徹底防止長任務跑到一半自動息屏鎖屏（com.android.systemui）
+                        PowerManager.WakeLock wakeLock = null;
+                        try {
+                            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                            if (pm != null) {
+                                @SuppressWarnings("deprecation")
+                                int flags = PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ON_AFTER_RELEASE;
+                                wakeLock = pm.newWakeLock(flags, "whyllm:VisualAgentWake");
+                                wakeLock.acquire(10 * 60 * 1000L);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+
+                        try {
                         GenerationConfig stepCfg = cfgCopy.copy();
-                        stepCfg.nPredict = 84;
+                        stepCfg.nPredict = 64;
                         stepCfg.temperature = 0f;
 
                         final int MAX_STEPS = 10;
@@ -1973,19 +1988,23 @@ public class MainActivity extends Activity {
                                 if (targetSession == activeSession) placeholder[0].setText(capStatus.trim());
                             });
 
-                            WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(308);
+                            WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(252);
                             if (frame == null) {
                                 log.append("\n無法擷取螢幕截圖（錯誤碼 ").append(svc.lastScreenshotError)
                                    .append("，請重新關閉再開啟無障礙服務「whyllm 手機自動操作」）");
                                 break;
                             }
 
-                            // 混合感知：前景包名 + 可點按鈕座標 + 像素變化率
+                            // 混合感知：前景包名（忽略 systemui / launcher）+ 可點按鈕座標 + 像素變化率
                             String curPkg = svc.getCurrentPackageName();
-                            if (!"unknown".equals(curPkg) && !curPkg.equals(getPackageName())) {
+                            if (curPkg != null && curPkg.toLowerCase().contains("systemui")) {
+                                log.append("\n步驟 ").append(step).append("：偵測到系統鎖屏／通知遮罩，任務暫停。");
+                                break;
+                            }
+                            if (!AgentMemoryManager.isSystemPackage(curPkg) && !curPkg.equals(getPackageName())) {
                                 wm.activePackage = curPkg;
                             }
-                            String uiHints = svc.dumpCompactUiHints(16);
+                            String uiHints = svc.dumpCompactUiHints(12);
                             double diffPct = WhyLLMAccessibilityService.ScreenFrame.diffPercent(wm.prevThumb, frame.thumb);
                             if (wm.prevThumb != null) {
                                 if (diffPct < 3.5) wm.stagnantCount++;
@@ -1995,7 +2014,7 @@ public class MainActivity extends Activity {
 
                             // 檢索 Layer 4 自寫技能庫 + Layer 2 同 App 情節記憶
                             List<AgentMemoryManager.SkillDoc> matchedSkills =
-                                AgentMemoryManager.retrieveSkills(MainActivity.this, wm.activePackage, text, 2);
+                                AgentMemoryManager.retrieveSkills(MainActivity.this, wm.activePackage, text, 1);
                             if (!matchedSkills.isEmpty() && wm.matchedSkillId == null) {
                                 wm.matchedSkillId = matchedSkills.get(0).id;
                                 log.append("\n[已載入自寫技能]：").append(matchedSkills.get(0).name)
@@ -2041,7 +2060,7 @@ public class MainActivity extends Activity {
                             if (wm.repeatCount >= 2 || wm.stagnantCount >= 2) {
                                 sp.append("【系統警告】已重複動作或畫面停滯！禁止重複上一步，請立即換手勢/按鈕座標或 back()。\n");
                             }
-                            sp.append("請輸出 <thought>20字內判斷</thought> 與單一 <action>...</action>。");
+                            sp.append("請輸出 <thought>15字內判斷</thought> 與單一 <action>...</action>。");
 
                             long ts0 = System.nanoTime();
                             String out = VlmNativeEngine.infer(
@@ -2071,7 +2090,7 @@ public class MainActivity extends Activity {
                             if (thought != null && !thought.isEmpty()) {
                                 log.append(String.format("\n步驟 %d [思考]：%s", step, thought));
                             }
-                            log.append(String.format("\n步驟 %d [執行]：%s（%.1f秒）", step, stepSummary, stepSec));
+                            log.append(String.format("\n步驟 %d [執行]：%s（%.1f秒 · 變化%.0f%%）", step, stepSummary, stepSec, diffPct));
 
                             final String toastTxt = "步驟 " + step + "：" + stepSummary;
                             final String liveLog = log.toString().trim();
@@ -2085,7 +2104,7 @@ public class MainActivity extends Activity {
                                 finalDoneMsg = stepSummary;
                                 break;
                             }
-                            try { Thread.sleep(1600); } catch (InterruptedException ignored) {}
+                            try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
                         }
 
                         // ==================== 任務後自動復盤 & 自己寫 SKILL.md（成功與失敗都學！） ====================
@@ -2111,7 +2130,7 @@ public class MainActivity extends Activity {
                             rp.append("請復盤並撰寫更新此 App 的 SKILL.md。");
 
                             GenerationConfig refCfg = cfgCopy.copy();
-                            refCfg.nPredict = 220;
+                            refCfg.nPredict = 200;
                             refCfg.temperature = 0f;
                             String refOut = VlmNativeEngine.infer(
                                 VlmNativeEngine.SKILL_REFLECTION_SYSTEM_PROMPT, rp.toString(), null, refCfg, null).trim();
@@ -2155,6 +2174,11 @@ public class MainActivity extends Activity {
                             if (skPitfall != null && !skPitfall.isEmpty() && !"無".equals(skPitfall)) {
                                 log.append("\n[避坑紀錄]：").append(skPitfall);
                             }
+                        }
+                        } finally {
+                            try {
+                                if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                            } catch (Throwable ignored) {}
                         }
                     }
 
