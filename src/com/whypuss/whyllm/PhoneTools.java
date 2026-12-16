@@ -31,10 +31,16 @@ public class PhoneTools {
     public static class ToolResult {
         public final String reply;
         public final String tag;
+        public final String launchedPackage;
 
         public ToolResult(String reply, String tag) {
+            this(reply, tag, null);
+        }
+
+        public ToolResult(String reply, String tag, String launchedPackage) {
             this.reply = reply;
             this.tag = tag;
+            this.launchedPackage = launchedPackage;
         }
     }
 
@@ -457,6 +463,8 @@ public class PhoneTools {
         {"小紅書", "com.xingin.xhs", "小红书"},
         {"小红书", "com.xingin.xhs", "小紅書"},
         {"xhs", "com.xingin.xhs", "小红书"},
+        {"threads", "com.instagram.barcelona", "threads"},
+        {"instagram", "com.instagram.android", "ig"},
         {"微信", "com.tencent.mm", "wechat"},
         {"wechat", "com.tencent.mm", "微信"},
         {"抖音", "com.ss.android.ugc.aweme", "tiktok"},
@@ -493,7 +501,7 @@ public class PhoneTools {
                 if (direct != null) {
                     direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     ctx.startActivity(direct);
-                    return new ToolResult("已打開 " + alias[0], "啟動 App");
+                    return new ToolResult("已打開 " + alias[0], "啟動 App", alias[1]);
                 }
             }
         }
@@ -519,7 +527,7 @@ public class PhoneTools {
             if (launch != null) {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 ctx.startActivity(launch);
-                return new ToolResult("已打開 " + best.loadLabel(pm), "啟動 App");
+                return new ToolResult("已打開 " + best.loadLabel(pm), "啟動 App", best.activityInfo.packageName);
             }
         }
         return null;

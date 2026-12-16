@@ -399,20 +399,26 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
     }
 
     public boolean performScroll(String dir) {
+        return performScroll(dir, false);
+    }
+
+    /** fast=true 用於極速連刷模式（240ms 俐落滑屏），fast=false 用於精細單步滑動（360ms）。 */
+    public boolean performScroll(String dir, boolean fast) {
         int[] sz = getRealScreenSize();
         int w = sz[0], h = sz[1];
-        float x1 = w * 0.5f, y1 = h * 0.78f, x2 = w * 0.5f, y2 = h * 0.24f;
-        if ("up".equalsIgnoreCase(dir)) { y1 = h * 0.26f; y2 = h * 0.78f; }
+        float x1 = w * 0.5f, y1 = h * 0.80f, x2 = w * 0.5f, y2 = h * 0.22f;
+        if ("up".equalsIgnoreCase(dir)) { y1 = h * 0.24f; y2 = h * 0.80f; }
         else if ("left".equalsIgnoreCase(dir)) { x1 = w * 0.82f; x2 = w * 0.18f; y1 = y2 = h * 0.5f; }
         else if ("right".equalsIgnoreCase(dir)) { x1 = w * 0.18f; x2 = w * 0.82f; y1 = y2 = h * 0.5f; }
 
         Path p = new Path();
         p.moveTo(x1, y1);
         p.lineTo(x2, y2);
+        long dur = fast ? 240L : 360L;
         GestureDescription gd = new GestureDescription.Builder()
-            .addStroke(new GestureDescription.StrokeDescription(p, 0, 380))
+            .addStroke(new GestureDescription.StrokeDescription(p, 0, dur))
             .build();
-        return dispatchGestureSync(gd, 1500);
+        return dispatchGestureSync(gd, fast ? 900L : 1500L);
     }
 
     private boolean dispatchGestureSync(GestureDescription gd, long waitMs) {
@@ -490,6 +496,73 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
                 if (d > 14) changed++;
             }
             return changed * 100.0 / prevThumb.length;
+        }
+
+        /**
+         * 純記憶體 2×2 分批拼接圖（0 硬碟寫入！）：
+         * 把 2~4 張連刷截圖拼成一張對齊 28 倍數的拼接圖（例如 392×448，僅 ~224 視覺 tokens < 512），
+         * 並在每格左上角畫上醒目編號 #1~#4，讓 Qwen3-VL 一次推論就同時分析 4 頁畫面（提速 4×）！
+         */
+        public static ScreenFrame stitchContactSheet(List<ScreenFrame> frames) {
+            if (frames == null || frames.isEmpty()) return null;
+            if (frames.size() == 1) return frames.get(0);
+            int n = Math.min(4, frames.size());
+            int cols = 2;
+            int rows = (n <= 2) ? 1 : 2;
+            // 每格寬 196、高 224（都是 28 的倍數）；2x2 總尺寸 392x448 -> 14*16 = 224 visual tokens（遠低於 n_ubatch=512）
+            int cellW = 196;
+            int cellH = (rows == 1) ? 392 : 224;
+            int totalW = cellW * cols;
+            int totalH = cellH * rows;
+
+            Bitmap sheet = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas canvas = new android.graphics.Canvas(sheet);
+            canvas.drawColor(android.graphics.Color.WHITE);
+
+            android.graphics.Paint badgeBg = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            badgeBg.setColor(android.graphics.Color.parseColor("#DC2626"));
+            android.graphics.Paint badgeTxt = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            badgeTxt.setColor(android.graphics.Color.WHITE);
+            badgeTxt.setTextSize(22f);
+            badgeTxt.setFakeBoldText(true);
+            android.graphics.Paint borderP = new android.graphics.Paint();
+            borderP.setStyle(android.graphics.Paint.Style.STROKE);
+            borderP.setStrokeWidth(3f);
+            borderP.setColor(android.graphics.Color.parseColor("#9CA3AF"));
+
+            for (int i = 0; i < n; i++) {
+                ScreenFrame f = frames.get(i);
+                if (f == null || f.rgb == null || f.width <= 0 || f.height <= 0) continue;
+                int[] px = new int[f.width * f.height];
+                for (int k = 0; k < px.length && (k * 3 + 2) < f.rgb.length; k++) {
+                    int r = f.rgb[k * 3] & 0xFF;
+                    int g = f.rgb[k * 3 + 1] & 0xFF;
+                    int b = f.rgb[k * 3 + 2] & 0xFF;
+                    px[k] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                }
+                Bitmap sub = Bitmap.createBitmap(px, f.width, f.height, Bitmap.Config.ARGB_8888);
+                int c = i % cols;
+                int r = i / cols;
+                android.graphics.Rect dst = new android.graphics.Rect(
+                    c * cellW, r * cellH, (c + 1) * cellW, (r + 1) * cellH);
+                canvas.drawBitmap(sub, null, dst, null);
+                sub.recycle();
+                canvas.drawRect(dst, borderP);
+                canvas.drawRect(dst.left + 2, dst.top + 2, dst.left + 40, dst.top + 30, badgeBg);
+                canvas.drawText("#" + (i + 1), dst.left + 8, dst.top + 24, badgeTxt);
+            }
+
+            int[] outPx = new int[totalW * totalH];
+            sheet.getPixels(outPx, 0, totalW, 0, 0, totalW, totalH);
+            sheet.recycle();
+            byte[] outRgb = new byte[totalW * totalH * 3];
+            for (int i = 0; i < outPx.length; i++) {
+                int c = outPx[i];
+                outRgb[i * 3] = (byte) ((c >> 16) & 0xFF);
+                outRgb[i * 3 + 1] = (byte) ((c >> 8) & 0xFF);
+                outRgb[i * 3 + 2] = (byte) (c & 0xFF);
+            }
+            return new ScreenFrame(outRgb, totalW, totalH);
         }
     }
 

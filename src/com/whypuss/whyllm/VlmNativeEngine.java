@@ -16,13 +16,19 @@ public class VlmNativeEngine {
             + "【格式（思考限15字內）】\n"
             + "<thought>15字內判斷</thought>\n"
             + "<action>單一動作</action>\n"
-            + "動作(0~1000)：tap(x,y) | long_press(x,y) | input_text(x,y,\"字\") | scroll(\"down\"|\"up\"|\"left\"|\"right\") | open_app(\"App\") | back() | home() | done(\"總結\")";
+            + "動作(0~1000)：tap(x,y) | long_press(x,y) | input_text(x,y,\"字\") | scroll(\"down\"|\"up\"|\"left\"|\"right\", 次數) | open_app(\"App\") | back() | home() | done(\"總結\")";
 
     public static final String SUMMARY_SYNTHESIS_SYSTEM_PROMPT =
         "你是 whyllm 資訊整理專家。以下文字是剛才從使用者手機 App 畫面逐頁真實抓取到的貼文與標題片段。\n"
             + "請嚴格依據這些真實內容（嚴禁編造畫面沒出現的資訊），用清晰、條列式繁體中文完成使用者的總結任務：\n"
             + "1. 歸納 3～6 個最主要的熱門話題／重點（去除重複與介面雜訊字眼）；\n"
             + "2. 每點 1～2 句簡明摘要，直接講重點。";
+
+    public static final String BATCH_COLLAGE_ANALYSIS_SYSTEM_PROMPT =
+        "你是 whyllm 批次視覺分析專家。這張拼接圖把剛剛極速連刷的 2～4 頁手機畫面拼在一起，左上角依序標記 #1、#2、#3、#4。\n"
+            + "請同時結合圖片內容與附帶的畫面文字片段，用精煉繁體中文回答使用者要求（嚴禁憑空編造）：\n"
+            + "- 歸納每一頁看到的重點／圖片風格／熱門話題；\n"
+            + "- 整理成清晰的條列式總結。";
 
     public static final String SKILL_REFLECTION_SYSTEM_PROMPT =
         "你是 whyllm 的自我反思與技能撰寫模組。請根據剛剛在手機執行的完整軌跡（無論成功或失敗），為該 App 撰寫或修訂一份可複用的操作技能（SKILL.md）。\n"

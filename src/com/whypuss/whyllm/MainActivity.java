@@ -1942,9 +1942,18 @@ public class MainActivity extends Activity {
                     || text.contains("搜尋") || text.contains("搜索") || text.contains("找") || text.contains("點") || text.contains("点")
                     || text.contains("總結") || text.contains("总结") || text.contains("整理") || text.contains("摘要");
 
+                boolean isActionTask = text.contains("下載") || text.contains("下载") || text.contains("保存")
+                    || text.contains("點") || text.contains("点") || text.contains("發送") || text.contains("发送")
+                    || text.contains("搜尋") || text.contains("搜索") || text.contains("留言") || text.contains("按讚")
+                    || text.contains("點讚") || text.contains("点赞") || text.contains("收藏") || text.contains("關注")
+                    || text.contains("关注") || text.contains("找");
+
                 boolean isSummarizeTask = text.contains("總結") || text.contains("总结")
                     || text.contains("整理") || text.contains("摘要") || text.contains("話題") || text.contains("话题")
-                    || text.contains("蒐集") || text.contains("收集") || text.contains("新聞") || text.contains("新闻");
+                    || text.contains("蒐集") || text.contains("收集") || text.contains("新聞") || text.contains("新闻")
+                    || text.contains("看看") || text.contains("刷");
+
+                boolean useTurboBatchMode = isSummarizeTask && !isActionTask;
 
                 if (wantsVisualAgent && VlmNativeEngine.hasVision()) {
                     StringBuilder log = new StringBuilder();
@@ -1952,12 +1961,15 @@ public class MainActivity extends Activity {
                     boolean taskSucceeded = false;
                     String finalDoneMsg = "";
 
-                    // 1. 動態掃描手機全部已安裝 App（零寫死），若任務提到某 App 就先全螢幕啟動
+                    // 1. 動態掃描手機全部已安裝 App（零寫死），若任務提到某 App 就先全螢幕啟動並鎖定正確包名
                     final PhoneTools.ToolResult[] launchRes = new PhoneTools.ToolResult[1];
                     runOnUiThread(() -> launchRes[0] = PhoneTools.tryLaunchMentionedApp(MainActivity.this, text));
-                    try { Thread.sleep(2200); } catch (InterruptedException ignored) {}
+                    try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
                     if (launchRes[0] != null) {
                         log.append(launchRes[0].reply);
+                        if (launchRes[0].launchedPackage != null && !launchRes[0].launchedPackage.isEmpty()) {
+                            wm.activePackage = launchRes[0].launchedPackage;
+                        }
                     }
 
                     if (!WhyLLMAccessibilityService.isRunning()) {
@@ -2016,6 +2028,144 @@ public class MainActivity extends Activity {
                         }
 
                         try {
+                        if (useTurboBatchMode) {
+                            // ==================== 極速連刷採集 → 一次／分批分析模式（比逐頁思考快 5~12 倍！） ====================
+                            int targetPages = parseRequestedPageCount(text, 5);
+                            boolean wantsVisualBatch = text.contains("圖") || text.contains("图") || text.contains("照片")
+                                || text.contains("穿搭") || text.contains("風格") || text.contains("风格")
+                                || text.contains("畫面") || text.contains("画面") || text.contains("海報");
+
+                            List<WhyLLMAccessibilityService.ScreenFrame> burstFrames = new ArrayList<>();
+                            long tBurst0 = System.nanoTime();
+                            byte[] lastThumb = null;
+                            int pagesScanned = 0;
+
+                            for (int p = 1; p <= targetPages; p++) {
+                                while (userPaused[0] && !userStopped[0]) {
+                                    try { Thread.sleep(120); } catch (InterruptedException ignored) {}
+                                }
+                                if (userStopped[0]) {
+                                    log.append("\n[使用者已從小藍貓浮窗停止任務]");
+                                    break;
+                                }
+                                WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
+                                if (svc == null) break;
+
+                                String curPkg = svc.getCurrentPackageName();
+                                if (curPkg != null && curPkg.toLowerCase().contains("systemui")) {
+                                    log.append("\n偵測到系統鎖屏／遮罩，停止連刷。");
+                                    break;
+                                }
+                                if (!AgentMemoryManager.isSystemPackage(curPkg) && !curPkg.equals(getPackageName())) {
+                                    wm.activePackage = curPkg;
+                                }
+
+                                List<String> pageSnippets = svc.dumpVisibleFeedSnippets(12, 850);
+                                int added = wm.addScreenSnippets(pageSnippets);
+                                pagesScanned++;
+
+                                // 僅在「需要視覺分析」或「純文字稀少」時才抓低負擔 196px 記憶體縮圖用於 2x2 分批拼圖
+                                if (wantsVisualBatch || wm.capturedFeedTexts.size() < 5) {
+                                    WhyLLMAccessibilityService.ScreenFrame fr = svc.captureScreenRgb(196);
+                                    if (fr != null) {
+                                        double d = WhyLLMAccessibilityService.ScreenFrame.diffPercent(lastThumb, fr.thumb);
+                                        lastThumb = fr.thumb;
+                                        if (p == 1 || d >= 4.0) {
+                                            burstFrames.add(fr);
+                                        }
+                                    }
+                                }
+
+                                svc.updateHud("⚡ 極速刷屏 " + p + "/" + targetPages + " 頁",
+                                    "已瞬抓 " + wm.capturedFeedTexts.size() + " 條真實文字（本頁+" + added + "）"
+                                    + (burstFrames.isEmpty() ? "" : (" · " + burstFrames.size() + " 頁畫面待批析")),
+                                    AgentFloatingHud.Mood.ACTING, false);
+
+                                if (p < targetPages) {
+                                    svc.performScroll("down", true);
+                                    wm.scrollCount++;
+                                    for (int w = 0; w < 6 && !userStopped[0] && !userPaused[0]; w++) {
+                                        try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                    }
+                                }
+                            }
+
+                            double burstSec = (System.nanoTime() - tBurst0) / 1e9;
+                            log.append(String.format("\n⚡ 極速連刷完成：%d 頁僅耗時 %.1f 秒（抓取 %d 條真實內容%s）",
+                                pagesScanned, burstSec, wm.capturedFeedTexts.size(),
+                                burstFrames.isEmpty() ? "" : ("、" + burstFrames.size() + " 張記憶體拼接畫面")));
+                            wm.recordStep(1, "極速連刷採集", "turbo_scroll(" + pagesScanned + ")",
+                                "連刷 " + pagesScanned + " 頁抓取 " + wm.capturedFeedTexts.size() + " 條", 100.0);
+
+                            if (!userStopped[0]) {
+                                WhyLLMAccessibilityService sumSvc = WhyLLMAccessibilityService.getInstance();
+                                boolean runVisualCollage = !burstFrames.isEmpty()
+                                    && (wantsVisualBatch || wm.capturedFeedTexts.size() < 5);
+
+                                if (runVisualCollage) {
+                                    // 分批 2x2 拼接圖一次分析 4 頁（提速 4×，0 硬碟寫入）
+                                    StringBuilder batchResults = new StringBuilder();
+                                    int totalBatches = (burstFrames.size() + 3) / 4;
+                                    for (int bi = 0; bi < totalBatches && !userStopped[0]; bi++) {
+                                        int from = bi * 4;
+                                        int to = Math.min(burstFrames.size(), from + 4);
+                                        List<WhyLLMAccessibilityService.ScreenFrame> sub = burstFrames.subList(from, to);
+                                        WhyLLMAccessibilityService.ScreenFrame collage =
+                                            WhyLLMAccessibilityService.ScreenFrame.stitchContactSheet(sub);
+                                        if (sumSvc != null) {
+                                            sumSvc.updateHud("🧠 批次看圖 " + (bi + 1) + "/" + totalBatches,
+                                                "2×2 拼圖一次分析第 " + (from + 1) + "~" + to + " 頁…",
+                                                AgentFloatingHud.Mood.LEARNING, true);
+                                        }
+                                        String textHint = wm.renderCapturedFeedForSummary(900);
+                                        String vp = "使用者任務：" + text + "\n這張 2×2 拼接圖包含第 " + (from + 1) + "～" + to + " 頁畫面（#1~#" + sub.size() + "）。"
+                                            + (textHint.isEmpty() ? "" : ("\n附帶抓取文字：\n" + textHint));
+                                        GenerationConfig vCfg = cfgCopy.copy();
+                                        vCfg.nPredict = 300;
+                                        vCfg.temperature = 0.2f;
+                                        long ta0 = System.nanoTime();
+                                        String bOut = VlmNativeEngine.infer(
+                                            VlmNativeEngine.BATCH_COLLAGE_ANALYSIS_SYSTEM_PROMPT, vp, collage, vCfg, null).trim();
+                                        double aSec = (System.nanoTime() - ta0) / 1e9;
+                                        if (!bOut.isEmpty()) {
+                                            if (totalBatches > 1) {
+                                                batchResults.append("【第 ").append(from + 1).append("～").append(to).append(" 頁】\n");
+                                            }
+                                            batchResults.append(bOut).append("\n\n");
+                                            log.append(String.format("\n批次 %d/%d（%d頁拼圖分析）：%.1f 秒", bi + 1, totalBatches, sub.size(), aSec));
+                                        }
+                                    }
+                                    burstFrames.clear();
+                                    if (batchResults.length() > 0) {
+                                        log.insert(0, "【極速批次視覺總結】\n" + batchResults.toString().trim() + "\n\n--- 執行紀錄 ---\n");
+                                        taskSucceeded = true;
+                                        finalDoneMsg = "極速連刷 " + pagesScanned + " 頁並以 2×2 拼圖批次分析完成";
+                                    }
+                                } else if (!wm.capturedFeedTexts.isEmpty()) {
+                                    // 文字充足（Threads / X / 新聞 / 貼文流）：直接 1 次純文字高速總結（~5~8 秒！）
+                                    if (sumSvc != null) {
+                                        sumSvc.updateHud("🧠 一次總結 " + wm.capturedFeedTexts.size() + " 條貼文",
+                                            "小藍貓高速整理重點中…", AgentFloatingHud.Mood.LEARNING, true);
+                                    }
+                                    String feedDump = wm.renderCapturedFeedForSummary(2600);
+                                    String sumPrompt = "使用者要求：" + text + "\n目標 App：" + wm.activePackage
+                                        + "\n\n【剛才極速連刷 " + pagesScanned + " 頁真實讀取到的貼文（共 " + wm.capturedFeedTexts.size() + " 條）】\n" + feedDump;
+                                    GenerationConfig sumCfg = cfgCopy.copy();
+                                    sumCfg.nPredict = 380;
+                                    sumCfg.temperature = 0.2f;
+                                    long ts1 = System.nanoTime();
+                                    String summary = VlmNativeEngine.infer(
+                                        VlmNativeEngine.SUMMARY_SYNTHESIS_SYSTEM_PROMPT, sumPrompt, null, sumCfg, null).trim();
+                                    double sumSec = (System.nanoTime() - ts1) / 1e9;
+                                    log.append(String.format("\n一次批次總結耗時：%.1f 秒", sumSec));
+                                    if (!summary.isEmpty()) {
+                                        log.insert(0, "【極速連刷話題總結】\n" + summary + "\n\n--- 執行紀錄 ---\n");
+                                        taskSucceeded = true;
+                                        finalDoneMsg = "極速連刷 " + pagesScanned + " 頁並一次總結 " + wm.capturedFeedTexts.size() + " 條真實貼文";
+                                    }
+                                }
+                            }
+                        } else {
                         GenerationConfig stepCfg = cfgCopy.copy();
                         stepCfg.nPredict = 64;
                         stepCfg.temperature = 0f;
@@ -2247,6 +2397,17 @@ public class MainActivity extends Activity {
                             for (int w = 0; w < 15 && !userStopped[0] && !userPaused[0]; w++) {
                                 try { Thread.sleep(100); } catch (InterruptedException ignored) {}
                             }
+                            // 零等待快路徑：下載／保存任務若動作後立刻捕捉到「已保存／保存成功」Toast，直接收工（省下整整 20 秒多餘推論！）
+                            boolean wantsSaveFast = text.contains("下載") || text.contains("下载") || text.contains("保存");
+                            if (wantsSaveFast && !userStopped[0]) {
+                                String quickToast = svc.consumeRecentToast(3500);
+                                if (isSaveSuccessToast(quickToast)) {
+                                    log.append("\n⚡ [捕捉成功提示立即收工]：").append(quickToast);
+                                    taskSucceeded = true;
+                                    finalDoneMsg = "已確認成功：" + quickToast;
+                                    break;
+                                }
+                            }
                         }
 
                         // ==================== 若為瀏覽／總結任務：依據真實抓取的貼文文字產出高品質總結！ ====================
@@ -2271,6 +2432,7 @@ public class MainActivity extends Activity {
                                 finalDoneMsg = "已根據 " + wm.capturedFeedTexts.size() + " 條真實貼文產出總結";
                             }
                         }
+                        } // end else (interactive visual agent mode)
 
                         // ==================== 任務後自動復盤 & 自己寫 SKILL.md（含主人接管示範！） ====================
                         if ((!wm.executedActions.isEmpty() || !allHumanDemos.isEmpty()) && !userStopped[0]) {
@@ -2795,8 +2957,14 @@ public class MainActivity extends Activity {
                     String low = args.toLowerCase();
                     String dir = low.contains("up") ? "up"
                         : (low.contains("left") ? "left" : (low.contains("right") ? "right" : "down"));
-                    svc.performScroll(dir);
-                    return "向 " + dir + " 滑動";
+                    int times = (!nums.isEmpty() && nums.get(0) >= 1) ? Math.min(5, nums.get(0)) : 1;
+                    for (int k = 0; k < times; k++) {
+                        svc.performScroll(dir, times > 1);
+                        if (k + 1 < times) {
+                            try { Thread.sleep(450); } catch (InterruptedException ignored) {}
+                        }
+                    }
+                    return times > 1 ? ("極速向 " + dir + " 連滑 " + times + " 頁") : ("向 " + dir + " 滑動");
                 }
                 case "open_app": {
                     String app = args.replaceAll("^[\"']|[\"']$", "").trim();
@@ -2822,6 +2990,27 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             return "執行失敗：" + e.getMessage();
         }
+    }
+
+    private static int parseRequestedPageCount(String text, int defPages) {
+        if (text == null) return defPages;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)\\s*(?:頁|页|屏|篇|條|条)").matcher(text);
+        if (m.find()) {
+            try {
+                int v = Integer.parseInt(m.group(1));
+                return Math.max(2, Math.min(8, v));
+            } catch (Exception ignored) {
+            }
+        }
+        return defPages;
+    }
+
+    private static boolean isSaveSuccessToast(String toast) {
+        if (toast == null || toast.isEmpty()) return false;
+        String low = toast.toLowerCase();
+        return low.contains("已保存") || low.contains("保存成功") || low.contains("已下載")
+            || low.contains("已下载") || low.contains("下載成功") || low.contains("下载成功")
+            || low.contains("已存入") || low.contains("saved");
     }
 
     private static String checkActionRisk(WhyLLMAccessibilityService svc, String act, String thought) {
