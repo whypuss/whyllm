@@ -2941,7 +2941,7 @@ public class MainActivity extends Activity {
                         stepCfg.nPredict = 64;
                         stepCfg.temperature = 0f;
 
-                        final int MAX_STEPS = 10;
+                        final int MAX_STEPS = 6;
                         String userMemCompact = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
 
                         for (int step = 1; step <= MAX_STEPS; step++) {
@@ -3031,10 +3031,10 @@ public class MainActivity extends Activity {
                                     : (!matchedSkills.isEmpty()
                                         ? ("套用筆記：" + matchedSkills.get(0).name + "\n正在想下一步…")
                                         : ("嗯…讓我看看這頁要點哪裡…")));
-                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 思考中",
+                            svc.updateHud("第 " + curStep + " 步（上限" + MAX_STEPS + "）· 思考中",
                                 hudHint, AgentFloatingHud.Mood.THINKING, true);
 
-                            final String thinkStatus = log + "\n步驟 " + curStep + "/" + MAX_STEPS + "：Qwen3-VL 思考中…";
+                            final String thinkStatus = log + "\n步驟 " + curStep + "（上限" + MAX_STEPS + "）：" + activeAgentBackendName() + " 思考中…";
                             runOnUiThread(() -> {
                                 if (targetSession == activeSession) placeholder[0].setText(thinkStatus.trim());
                             });
@@ -3055,7 +3055,7 @@ public class MainActivity extends Activity {
                                 log.append("\n[捕捉系統提示]：").append(recentToast);
                             }
                             if (curPkg.equals(getPackageName())) {
-                                sp.append("（注意：目標 App 未在前景，請用 open_app 開啟目標 App）\n");
+                                sp.append("（注意：目前還在 whyllm 自己畫面，禁止 open_app(\"whyllm\")！請改開目標 App 或瀏覽器）\n");
                             }
                             if (isSummarizeTask) {
                                 sp.append("【瀏覽進度】已滑動 ").append(wm.scrollCount)
@@ -3139,7 +3139,7 @@ public class MainActivity extends Activity {
                             if (actionKey.equals(wm.prevActionKey)) wm.repeatCount++;
                             else { wm.repeatCount = 1; wm.prevActionKey = actionKey; }
 
-                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 動手啦！",
+                            svc.updateHud("第 " + curStep + " 步 · 動手啦！",
                                 (thought != null && !thought.isEmpty() ? ("「" + thought + "」\n") : "") + "執行：" + act,
                                 AgentFloatingHud.Mood.ACTING, false);
 
@@ -3148,9 +3148,11 @@ public class MainActivity extends Activity {
                             if (thought != null && !thought.isEmpty()) {
                                 log.append(String.format("\n步驟 %d [思考]：%s", step, thought));
                             }
-                            log.append(String.format("\n步驟 %d [執行]：%s（%.1f秒 · 變化%.0f%%）", step, stepSummary, stepSec, diffPct));
+                            String stepBench = (litertLoaded && !LiteRtEngine.getLastBenchmarkSummary().isEmpty())
+                                ? (" · " + LiteRtEngine.getLastBenchmarkSummary()) : "";
+                            log.append(String.format("\n步驟 %d [執行]：%s（%.1f秒 · 變化%.0f%%%s）", step, stepSummary, stepSec, diffPct, stepBench));
 
-                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 完成",
+                            svc.updateHud("第 " + curStep + " 步 · 完成",
                                 (thought != null && !thought.isEmpty() ? ("「" + thought + "」\n") : "")
                                 + "已執行：" + stepSummary + String.format(" (%.1fs)", stepSec),
                                 AgentFloatingHud.Mood.ACTING, false);

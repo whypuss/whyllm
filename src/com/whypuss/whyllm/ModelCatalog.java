@@ -83,9 +83,9 @@ public class ModelCatalog {
         ),
         new Entry(
             "gemma4_e2b_npu",
-            "Gemma 4 E2B 天璣 NPU 版",
-            "專為 MediaTek NPU 890 設計，首次載入機上編譯快取（驅動不合會自動退回 GPU）",
-            new String[]{"LiteRT-LM", "NPU 890"},
+            "Gemma 4 E2B 天璣 NPU 實驗版",
+            "實驗性機上編譯 NPU（看圖視覺會退回 CPU 較慢；日常看圖建議改載上方「官方全能版 GPU」）",
+            new String[]{"LiteRT-LM", "NPU實驗"},
             "litert-community/gemma-4-E2B-it-litert-lm",
             "gemma-4-E2B-it_NPU_Uncompiled.litertlm",
             2614099968L,

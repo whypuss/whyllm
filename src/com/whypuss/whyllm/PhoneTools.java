@@ -530,6 +530,41 @@ public class PhoneTools {
                 return new ToolResult("已打開 " + best.loadLabel(pm), "啟動 App", best.activityInfo.packageName);
             }
         }
+
+        // 3. 若未指名具體 App，但要求「網上搵 / 上網找 / 搜尋」，直接用瀏覽器打開圖片或網頁搜尋（省下 2~3 步！）
+        boolean wantsWeb = lowerText.contains("網上") || lowerText.contains("网上")
+            || lowerText.contains("上網") || lowerText.contains("上网")
+            || lowerText.contains("網頁") || lowerText.contains("网页")
+            || lowerText.contains("瀏覽器") || lowerText.contains("浏览器")
+            || lowerText.contains("搵") || lowerText.contains("找一張") || lowerText.contains("找一张")
+            || lowerText.contains("搜圖") || lowerText.contains("搜图")
+            || lowerText.contains("搜尋") || lowerText.contains("搜索");
+        if (wantsWeb) {
+            boolean wantsImage = lowerText.contains("圖") || lowerText.contains("图")
+                || lowerText.contains("照片") || lowerText.contains("相片") || lowerText.contains("壁紙") || lowerText.contains("壁纸");
+            String kw = userText
+                .replaceAll("(幫我|帮我|請|请|去|在|從|从|網上|网上|上網|上网|打開|打开|瀏覽器|浏览器|搵|找|搜尋|搜索|一下|一張|一张|個|个|下載|下载|保存|存|到|去相冊|去相册|相冊|相册|圖片|图片)", " ")
+                .replaceAll("\\s+", " ").trim();
+            if (kw.isEmpty()) kw = wantsImage ? "高清圖片" : userText.trim();
+            try {
+                String encoded = Uri.encode(kw);
+                String url = wantsImage
+                    ? ("https://www.bing.com/images/search?q=" + encoded)
+                    : ("https://www.bing.com/search?q=" + encoded);
+                Intent web = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                web.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ResolveInfo resolved = pm.resolveActivity(web, PackageManager.MATCH_DEFAULT_ONLY);
+                String browserPkg = (resolved != null && resolved.activityInfo != null)
+                    ? resolved.activityInfo.packageName : "";
+                ctx.startActivity(web);
+                return new ToolResult(
+                    "已直接打開瀏覽器搜尋「" + kw + "」" + (wantsImage ? "（圖片）" : ""),
+                    "開啟網頁搜尋",
+                    browserPkg
+                );
+            } catch (Exception ignored) {
+            }
+        }
         return null;
     }
 

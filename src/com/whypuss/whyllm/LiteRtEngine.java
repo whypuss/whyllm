@@ -131,6 +131,8 @@ public class LiteRtEngine {
             } catch (Throwable ignored) {}
             try {
                 ExperimentalFlags.INSTANCE.setEnableBenchmark(true);
+                ExperimentalFlags.INSTANCE.setEnableNeonForNpuGreedySampling(Boolean.TRUE);
+                ExperimentalFlags.INSTANCE.setFilterChannelContentFromKvCache(Boolean.TRUE);
             } catch (Throwable ignored) {}
 
             String modelPath = modelFile.getAbsolutePath();
@@ -143,6 +145,7 @@ public class LiteRtEngine {
             boolean modelSupportsSpec = false;
             boolean modelSupportsThink = false;
             int modelMaxCtx = 4096;
+            int chosenVisualBudget = 140;
             List<BackendType> textBackends = new ArrayList<>();
             List<BackendType> visionBackends = new ArrayList<>();
             NpuBrand npuBrand = NpuBrand.UNKNOWN;
@@ -152,6 +155,18 @@ public class LiteRtEngine {
                 if (mods != null) {
                     modelHasVision = mods.getVision();
                 }
+                try {
+                    int[] visSigs = info.visionSignatureSelection();
+                    if (visSigs != null && visSigs.length > 0) {
+                        // 挑 140 或最接近 140 的低預算簽章（如 70/140），看圖速度比預設 560+ 快 3~4 倍
+                        int bestSig = visSigs[0];
+                        for (int s : visSigs) {
+                            if (s >= 70 && s <= 140) { bestSig = s; break; }
+                            if (s > 0 && s < bestSig) bestSig = s;
+                        }
+                        if (bestSig > 0) chosenVisualBudget = bestSig;
+                    }
+                } catch (Throwable ignored) {}
                 int mc = info.maxContextTokens();
                 if (mc > 0) {
                     modelMaxCtx = Math.min(8192, mc);
@@ -173,6 +188,12 @@ public class LiteRtEngine {
                 }
             } catch (Throwable ignored) {
                 // 舊版 .task 或無法讀 ModelInfo 時仍繼續嘗試常規後端清單
+            }
+
+            if (modelHasVision) {
+                try {
+                    ExperimentalFlags.INSTANCE.setVisualTokenBudget(Integer.valueOf(chosenVisualBudget));
+                } catch (Throwable ignored) {}
             }
 
             // 2. 組合後端嘗試順序
