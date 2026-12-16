@@ -113,6 +113,16 @@ public class MainActivity extends Activity {
 
     // State
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor();
+    private volatile String activeDownloadId = null;
+    private volatile java.util.concurrent.atomic.AtomicBoolean activeDownloadCancel = null;
+    private volatile long activeDownloadDone = 0;
+    private volatile long activeDownloadTotal = 0;
+    private volatile double activeDownloadSpeed = 0;
+    private volatile String activeDownloadStage = "";
+    private boolean useHfMirror = false;
+    private final Map<String, android.widget.ProgressBar> catalogProgressBars = new java.util.HashMap<>();
+    private final Map<String, TextView> catalogStatusViews = new java.util.HashMap<>();
     private GenerationConfig genConfig = GenerationConfig.defaults();
     private Tokenizer2048 tokenizer2048;
     private MicroAddEngine microAddEngine;
@@ -171,6 +181,7 @@ public class MainActivity extends Activity {
             genConfig = GenerationConfig.load(prefs);
             useVulkanGpu = prefs.getBoolean("use_vulkan_gpu", true);
             litertBackendPref = prefs.getInt("litert_backend_pref", LiteRtEngine.BACKEND_AUTO);
+            useHfMirror = prefs.getBoolean("use_hf_mirror", false);
             activeModeIndex = prefs.getInt("active_mode_index", 0);
             if (activeModeIndex < 0 || activeModeIndex >= Gemma3NativeEngine.MODE_NAMES.length) activeModeIndex = 0;
             buildUI();
@@ -396,7 +407,7 @@ public class MainActivity extends Activity {
         topBar.addView(title);
 
         TextView addTopBtn = new TextView(this);
-        addTopBtn.setText("+ 增加模型");
+        addTopBtn.setText("+ 本機匯入");
         addTopBtn.setTextColor(Color.WHITE);
         addTopBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         addTopBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -453,22 +464,546 @@ public class MainActivity extends Activity {
 
     private void refreshModelsList() {
         modelsListContainer.removeAllViews();
+        catalogProgressBars.clear();
+        catalogStatusViews.clear();
+
+        // ===== 區塊 1：已下載的本機模型 =====
+        TextView secLocal = new TextView(this);
+        secLocal.setText("已下載模型");
+        secLocal.setTextColor(Color.parseColor("#374151"));
+        secLocal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        secLocal.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        secLocal.setPadding(dp(2), dp(2), 0, dp(8));
+        modelsListContainer.addView(secLocal);
+
         File[] files = listModelFiles();
         if (files.length == 0) {
             TextView empty = new TextView(this);
-            empty.setText("尚未匯入任何模型\n點擊右上角「+ 增加模型」選擇 .litertlm / .gguf / .safetensors 檔案");
+            empty.setText("尚未下載模型，可直接點下方「內建模型商店」一鍵下載，或點右上角「+ 本機匯入」");
             empty.setTextColor(Color.parseColor("#6B7280"));
-            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-            empty.setGravity(Gravity.CENTER);
-            empty.setLineSpacing(dpF(4), 1f);
-            empty.setPadding(dp(20), dp(64), dp(20), dp(20));
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            empty.setLineSpacing(dpF(3), 1f);
+            empty.setPadding(dp(8), dp(12), dp(8), dp(16));
             modelsListContainer.addView(empty);
-            return;
+        } else {
+            for (File f : files) {
+                modelsListContainer.addView(buildModelCard(f));
+            }
         }
 
-        for (File f : files) {
-            modelsListContainer.addView(buildModelCard(f));
+        // ===== 區塊 2：內建模型商店（一鍵直載 ＋ 支援斷點續傳與破甲版） =====
+        LinearLayout storeHeader = new LinearLayout(this);
+        storeHeader.setOrientation(LinearLayout.HORIZONTAL);
+        storeHeader.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        shLp.topMargin = dp(12);
+        shLp.bottomMargin = dp(10);
+        storeHeader.setLayoutParams(shLp);
+
+        TextView secStore = new TextView(this);
+        secStore.setText("內建模型商店（一鍵下載）");
+        secStore.setTextColor(Color.parseColor("#111827"));
+        secStore.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        secStore.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        secStore.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        storeHeader.addView(secStore);
+
+        TextView mirrorPill = new TextView(this);
+        mirrorPill.setText(useHfMirror ? "國內鏡像" : "HF 直連");
+        mirrorPill.setTextColor(Color.parseColor(useHfMirror ? "#047857" : "#1D4ED8"));
+        mirrorPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        mirrorPill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        mirrorPill.setPadding(dp(10), dp(5), dp(10), dp(5));
+        GradientDrawable mirrorBg = new GradientDrawable();
+        mirrorBg.setColor(Color.parseColor(useHfMirror ? "#ECFDF5" : "#EFF6FF"));
+        mirrorBg.setCornerRadius(dp(12));
+        mirrorPill.setBackground(mirrorBg);
+        mirrorPill.setOnClickListener(v -> {
+            useHfMirror = !useHfMirror;
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit().putBoolean("use_hf_mirror", useHfMirror).apply();
+            Toast.makeText(this,
+                useHfMirror ? "已切換為 hf-mirror 國內加速鏡像" : "已切換為 Hugging Face 官方直連",
+                Toast.LENGTH_SHORT).show();
+            refreshModelsList();
+        });
+        storeHeader.addView(mirrorPill);
+
+        View hGap = new View(this);
+        storeHeader.addView(hGap, new LinearLayout.LayoutParams(dp(6), 1));
+
+        TextView urlBtn = new TextView(this);
+        urlBtn.setText("+ 貼連結");
+        urlBtn.setTextColor(Color.parseColor("#374151"));
+        urlBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        urlBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        urlBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        GradientDrawable urlBg = new GradientDrawable();
+        urlBg.setColor(Color.parseColor("#F3F4F6"));
+        urlBg.setCornerRadius(dp(12));
+        urlBtn.setBackground(urlBg);
+        urlBtn.setOnClickListener(v -> showCustomUrlDownloadDialog());
+        storeHeader.addView(urlBtn);
+
+        modelsListContainer.addView(storeHeader);
+
+        // 若有自訂連結正在下載，顯示即時下載卡片
+        if (activeDownloadId != null && activeDownloadId.startsWith("custom:")) {
+            modelsListContainer.addView(buildCustomDownloadProgressCard());
         }
+
+        for (ModelCatalog.Entry entry : ModelCatalog.BUILTIN_MODELS) {
+            modelsListContainer.addView(buildCatalogCard(entry));
+        }
+    }
+
+    private View buildCatalogCard(ModelCatalog.Entry entry) {
+        File modelsDir = getModelsDir();
+        boolean downloaded = ModelCatalog.isDownloaded(modelsDir, entry);
+        boolean isActive = entry.fileName.equals(currentModelName) && hasActiveEngine();
+        boolean isDownloading = entry.id.equals(activeDownloadId);
+        long partialBytes = downloaded ? entry.totalBytes() : ModelCatalog.getPartialBytes(modelsDir, entry);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        lp.bottomMargin = dp(12);
+        card.setLayoutParams(lp);
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.WHITE);
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(
+            dp(isActive || isDownloading ? 1 : 1),
+            Color.parseColor(isActive ? "#111827" : (isDownloading ? "#2563EB" : (entry.isUncensored ? "#FECACA" : "#E5E7EB")))
+        );
+        card.setBackground(bg);
+
+        // 標題列
+        TextView titleTv = new TextView(this);
+        titleTv.setText(entry.title);
+        titleTv.setTextColor(Color.parseColor("#111827"));
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        titleTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        card.addView(titleTv);
+
+        // 標籤列（LiteRT-LM / 破甲版 / 視覺 / NPU 890）
+        LinearLayout tagRow = new LinearLayout(this);
+        tagRow.setOrientation(LinearLayout.HORIZONTAL);
+        tagRow.setPadding(0, dp(6), 0, dp(6));
+        for (String tag : entry.badges) {
+            TextView pill = new TextView(this);
+            pill.setText(tag);
+            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            pill.setPadding(dp(8), dp(2), dp(8), dp(2));
+            GradientDrawable pBg = new GradientDrawable();
+            pBg.setCornerRadius(dp(8));
+            if ("破甲版".equals(tag)) {
+                pill.setTextColor(Color.parseColor("#B91C1C"));
+                pBg.setColor(Color.parseColor("#FEE2E2"));
+            } else if ("NPU 890".equals(tag)) {
+                pill.setTextColor(Color.parseColor("#047857"));
+                pBg.setColor(Color.parseColor("#ECFDF5"));
+            } else if ("LiteRT-LM".equals(tag)) {
+                pill.setTextColor(Color.parseColor("#6D28D9"));
+                pBg.setColor(Color.parseColor("#F5F3FF"));
+            } else if ("視覺".equals(tag)) {
+                pill.setTextColor(Color.parseColor("#1D4ED8"));
+                pBg.setColor(Color.parseColor("#EFF6FF"));
+            } else {
+                pill.setTextColor(Color.parseColor("#374151"));
+                pBg.setColor(Color.parseColor("#F3F4F6"));
+            }
+            pill.setBackground(pBg);
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            pLp.rightMargin = dp(6);
+            pill.setLayoutParams(pLp);
+            tagRow.addView(pill);
+        }
+        card.addView(tagRow);
+
+        // 說明與檔案大小
+        TextView descTv = new TextView(this);
+        String sizeHint = entry.companionFileName != null
+            ? (formatFileSize(entry.sizeBytes) + " ＋ " + formatFileSize(entry.companionSizeBytes) + " 視覺檔")
+            : formatFileSize(entry.sizeBytes);
+        descTv.setText(entry.subtitle + "\n大小：" + sizeHint);
+        descTv.setTextColor(Color.parseColor("#6B7280"));
+        descTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        descTv.setLineSpacing(dpF(2), 1f);
+        descTv.setPadding(0, 0, 0, dp(10));
+        card.addView(descTv);
+
+        // 下載進度條與即時速率（下載中或斷點續傳時顯示）
+        android.widget.ProgressBar pb = new android.widget.ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal
+        );
+        pb.setMax(1000);
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(6)
+        );
+        pbLp.bottomMargin = dp(6);
+        pb.setLayoutParams(pbLp);
+
+        TextView statusTv = new TextView(this);
+        statusTv.setTextColor(Color.parseColor("#2563EB"));
+        statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        statusTv.setPadding(0, 0, 0, dp(10));
+
+        if (isDownloading) {
+            long tot = activeDownloadTotal > 0 ? activeDownloadTotal : entry.totalBytes();
+            int permille = tot > 0 ? (int) Math.min(1000, activeDownloadDone * 1000L / tot) : 0;
+            pb.setProgress(permille);
+            statusTv.setText(formatDownloadProgress(activeDownloadStage, activeDownloadDone, tot, activeDownloadSpeed));
+            pb.setVisibility(View.VISIBLE);
+            statusTv.setVisibility(View.VISIBLE);
+            catalogProgressBars.put(entry.id, pb);
+            catalogStatusViews.put(entry.id, statusTv);
+        } else if (!downloaded && partialBytes > 0) {
+            int permille = entry.totalBytes() > 0 ? (int) Math.min(1000, partialBytes * 1000L / entry.totalBytes()) : 0;
+            pb.setProgress(permille);
+            statusTv.setTextColor(Color.parseColor("#B45309"));
+            statusTv.setText(String.format("已暫停（斷點續傳 %d%% · %s / %s）",
+                permille / 10, formatFileSize(partialBytes), formatFileSize(entry.totalBytes())));
+            pb.setVisibility(View.VISIBLE);
+            statusTv.setVisibility(View.VISIBLE);
+        } else {
+            pb.setVisibility(View.GONE);
+            statusTv.setVisibility(View.GONE);
+        }
+        card.addView(pb);
+        card.addView(statusTv);
+
+        // 操作按鈕列
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        if (isDownloading) {
+            TextView cancelBtn = new TextView(this);
+            cancelBtn.setText("暫停 / 取消");
+            cancelBtn.setTextColor(Color.parseColor("#DC2626"));
+            cancelBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            cancelBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            cancelBtn.setPadding(dp(16), dp(8), dp(16), dp(8));
+            GradientDrawable cBg = new GradientDrawable();
+            cBg.setColor(Color.parseColor("#FEF2F2"));
+            cBg.setCornerRadius(dp(18));
+            cancelBtn.setBackground(cBg);
+            cancelBtn.setOnClickListener(v -> {
+                if (activeDownloadCancel != null) activeDownloadCancel.set(true);
+                Toast.makeText(this, "正在暫停下載（已保留斷點）…", Toast.LENGTH_SHORT).show();
+            });
+            btnRow.addView(cancelBtn);
+        } else if (downloaded) {
+            TextView loadBtn = new TextView(this);
+            loadBtn.setText(isActive ? "使用中" : "立即載入");
+            loadBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            loadBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            loadBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
+            GradientDrawable lBg = new GradientDrawable();
+            lBg.setCornerRadius(dp(18));
+            if (isActive) {
+                loadBtn.setTextColor(Color.parseColor("#047857"));
+                lBg.setColor(Color.parseColor("#ECFDF5"));
+            } else {
+                loadBtn.setTextColor(Color.WHITE);
+                lBg.setColor(Color.parseColor("#111827"));
+                loadBtn.setOnClickListener(v -> {
+                    loadModelFile(new File(modelsDir, entry.fileName), true);
+                    switchScreen(Screen.CHAT);
+                });
+            }
+            loadBtn.setBackground(lBg);
+            btnRow.addView(loadBtn);
+        } else {
+            TextView dlBtn = new TextView(this);
+            dlBtn.setText(partialBytes > 0 ? "繼續下載" : "一鍵下載");
+            dlBtn.setTextColor(Color.WHITE);
+            dlBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            dlBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            dlBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
+            GradientDrawable dBg = new GradientDrawable();
+            dBg.setColor(Color.parseColor(entry.isUncensored ? "#B91C1C" : "#2563EB"));
+            dBg.setCornerRadius(dp(18));
+            dlBtn.setBackground(dBg);
+            dlBtn.setOnClickListener(v -> startCatalogDownload(entry));
+            btnRow.addView(dlBtn);
+
+            if (partialBytes > 0) {
+                View gap = new View(this);
+                btnRow.addView(gap, new LinearLayout.LayoutParams(dp(10), 1));
+                TextView clearBtn = new TextView(this);
+                clearBtn.setText("清除斷點");
+                clearBtn.setTextColor(Color.parseColor("#6B7280"));
+                clearBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                clearBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+                GradientDrawable clBg = new GradientDrawable();
+                clBg.setColor(Color.parseColor("#F3F4F6"));
+                clBg.setCornerRadius(dp(18));
+                clearBtn.setBackground(clBg);
+                clearBtn.setOnClickListener(v -> {
+                    new File(modelsDir, entry.fileName + ".part").delete();
+                    if (entry.companionFileName != null) {
+                        new File(modelsDir, entry.companionFileName + ".part").delete();
+                    }
+                    refreshModelsList();
+                });
+                btnRow.addView(clearBtn);
+            }
+        }
+
+        card.addView(btnRow);
+        return card;
+    }
+
+    private View buildCustomDownloadProgressCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        lp.bottomMargin = dp(12);
+        card.setLayoutParams(lp);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#EFF6FF"));
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(1), Color.parseColor("#2563EB"));
+        card.setBackground(bg);
+
+        String fname = activeDownloadId.substring("custom:".length());
+        TextView title = new TextView(this);
+        title.setText("正在下載：" + fname);
+        title.setTextColor(Color.parseColor("#111827"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        card.addView(title);
+
+        android.widget.ProgressBar pb = new android.widget.ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal
+        );
+        pb.setMax(1000);
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(6)
+        );
+        pbLp.topMargin = dp(8);
+        pbLp.bottomMargin = dp(6);
+        pb.setLayoutParams(pbLp);
+        card.addView(pb);
+
+        TextView st = new TextView(this);
+        st.setTextColor(Color.parseColor("#1D4ED8"));
+        st.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        st.setText(formatDownloadProgress(activeDownloadStage, activeDownloadDone, activeDownloadTotal, activeDownloadSpeed));
+        card.addView(st);
+
+        catalogProgressBars.put(activeDownloadId, pb);
+        catalogStatusViews.put(activeDownloadId, st);
+
+        TextView cancelBtn = new TextView(this);
+        cancelBtn.setText("取消下載");
+        cancelBtn.setTextColor(Color.parseColor("#DC2626"));
+        cancelBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        cancelBtn.setPadding(0, dp(8), 0, 0);
+        cancelBtn.setOnClickListener(v -> {
+            if (activeDownloadCancel != null) activeDownloadCancel.set(true);
+        });
+        card.addView(cancelBtn);
+        return card;
+    }
+
+    private String formatDownloadProgress(String stage, long done, long total, double speedBps) {
+        String spd = speedBps > 1024 * 1024
+            ? String.format("%.1f MB/s", speedBps / (1024.0 * 1024.0))
+            : (speedBps > 1024 ? String.format("%.0f KB/s", speedBps / 1024.0) : "連線中…");
+        if (total > 0) {
+            int pct = (int) Math.min(100, done * 100L / total);
+            return String.format("%s · %d%% · %s / %s · %s",
+                stage, pct, formatFileSize(done), formatFileSize(total), spd);
+        }
+        return String.format("%s · 已下載 %s · %s", stage, formatFileSize(done), spd);
+    }
+
+    private void startCatalogDownload(ModelCatalog.Entry entry) {
+        if (activeDownloadId != null) {
+            Toast.makeText(this, "目前已有模型正在下載中，請先等待完成或暫停", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        java.util.concurrent.atomic.AtomicBoolean cancelFlag = new java.util.concurrent.atomic.AtomicBoolean(false);
+        activeDownloadId = entry.id;
+        activeDownloadCancel = cancelFlag;
+        activeDownloadDone = ModelCatalog.getPartialBytes(getModelsDir(), entry);
+        activeDownloadTotal = entry.totalBytes();
+        activeDownloadSpeed = 0;
+        activeDownloadStage = "連線中";
+
+        AgentKeepAliveService.start(this, "正在下載模型：" + entry.title);
+        refreshModelsList();
+
+        downloadExecutor.execute(() -> ModelCatalog.downloadEntry(
+            getModelsDir(),
+            entry,
+            useHfMirror,
+            cancelFlag,
+            new ModelCatalog.DownloadListener() {
+                @Override
+                public void onProgress(long done, long total, double speed, String stage) {
+                    activeDownloadDone = done;
+                    activeDownloadTotal = total;
+                    activeDownloadSpeed = speed;
+                    activeDownloadStage = stage;
+                    runOnUiThread(() -> {
+                        android.widget.ProgressBar pb = catalogProgressBars.get(entry.id);
+                        TextView tv = catalogStatusViews.get(entry.id);
+                        if (pb != null && total > 0) {
+                            pb.setProgress((int) Math.min(1000, done * 1000L / total));
+                        }
+                        if (tv != null) {
+                            tv.setText(formatDownloadProgress(stage, done, total, speed));
+                        }
+                    });
+                }
+
+                @Override
+                public void onSuccess(File primaryFile) {
+                    activeDownloadId = null;
+                    activeDownloadCancel = null;
+                    runOnUiThread(() -> {
+                        Toast.makeText(MainActivity.this, "下載完成！正在自動載入 " + entry.title + "…", Toast.LENGTH_LONG).show();
+                        refreshModelsList();
+                        loadModelFile(primaryFile, true);
+                        switchScreen(Screen.CHAT);
+                    });
+                }
+
+                @Override
+                public void onCancelled() {
+                    activeDownloadId = null;
+                    activeDownloadCancel = null;
+                    runOnUiThread(() -> {
+                        if (!hasActiveEngine()) AgentKeepAliveService.stop(MainActivity.this);
+                        refreshModelsList();
+                    });
+                }
+
+                @Override
+                public void onError(String message) {
+                    activeDownloadId = null;
+                    activeDownloadCancel = null;
+                    runOnUiThread(() -> {
+                        if (!hasActiveEngine()) AgentKeepAliveService.stop(MainActivity.this);
+                        Toast.makeText(MainActivity.this, "下載失敗：" + message, Toast.LENGTH_LONG).show();
+                        refreshModelsList();
+                    });
+                }
+            }
+        ));
+    }
+
+    private void showCustomUrlDownloadDialog() {
+        if (activeDownloadId != null) {
+            Toast.makeText(this, "目前已有下載進行中，請先等待完成或取消", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        EditText input = new EditText(this);
+        input.setHint("貼上 Hugging Face 直載連結（.litertlm / .gguf / .safetensors）");
+        input.setSingleLine(false);
+        input.setMaxLines(3);
+        input.setPadding(dp(16), dp(12), dp(16), dp(12));
+
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("貼上連結直接下載模型")
+            .setMessage("支援斷點續傳，下載完成後自動載入。")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("開始下載", (d, w) -> {
+                String raw = input.getText().toString().trim();
+                if (!raw.startsWith("http://") && !raw.startsWith("https://")) {
+                    Toast.makeText(this, "請輸入有效的 http/https 連結", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (useHfMirror && raw.startsWith(ModelCatalog.HOST_HF_OFFICIAL)) {
+                    raw = ModelCatalog.HOST_HF_MIRROR + raw.substring(ModelCatalog.HOST_HF_OFFICIAL.length());
+                }
+                String pathPart = raw.split("\\?")[0];
+                String fileName = pathPart.substring(pathPart.lastIndexOf('/') + 1);
+                if (fileName.isEmpty() || !fileName.contains(".")) {
+                    fileName = "custom_model.litertlm";
+                }
+                final String finalUrl = raw;
+                final String finalName = fileName;
+                final String dlKey = "custom:" + finalName;
+                java.util.concurrent.atomic.AtomicBoolean cancelFlag = new java.util.concurrent.atomic.AtomicBoolean(false);
+                activeDownloadId = dlKey;
+                activeDownloadCancel = cancelFlag;
+                activeDownloadDone = 0;
+                activeDownloadTotal = 0;
+                activeDownloadSpeed = 0;
+                activeDownloadStage = "連線中";
+                AgentKeepAliveService.start(this, "正在下載：" + finalName);
+                refreshModelsList();
+
+                downloadExecutor.execute(() -> ModelCatalog.downloadDirectUrl(
+                    getModelsDir(), finalUrl, finalName, cancelFlag,
+                    new ModelCatalog.DownloadListener() {
+                        @Override
+                        public void onProgress(long done, long total, double speed, String stage) {
+                            activeDownloadDone = done;
+                            activeDownloadTotal = total;
+                            activeDownloadSpeed = speed;
+                            activeDownloadStage = stage;
+                            runOnUiThread(() -> {
+                                android.widget.ProgressBar pb = catalogProgressBars.get(dlKey);
+                                TextView tv = catalogStatusViews.get(dlKey);
+                                if (pb != null && total > 0) pb.setProgress((int) Math.min(1000, done * 1000L / total));
+                                if (tv != null) tv.setText(formatDownloadProgress(stage, done, total, speed));
+                            });
+                        }
+
+                        @Override
+                        public void onSuccess(File primaryFile) {
+                            activeDownloadId = null;
+                            activeDownloadCancel = null;
+                            runOnUiThread(() -> {
+                                Toast.makeText(MainActivity.this, "下載完成：" + finalName, Toast.LENGTH_LONG).show();
+                                refreshModelsList();
+                                loadModelFile(primaryFile, true);
+                                switchScreen(Screen.CHAT);
+                            });
+                        }
+
+                        @Override
+                        public void onCancelled() {
+                            activeDownloadId = null;
+                            activeDownloadCancel = null;
+                            runOnUiThread(() -> {
+                                if (!hasActiveEngine()) AgentKeepAliveService.stop(MainActivity.this);
+                                refreshModelsList();
+                            });
+                        }
+
+                        @Override
+                        public void onError(String message) {
+                            activeDownloadId = null;
+                            activeDownloadCancel = null;
+                            runOnUiThread(() -> {
+                                if (!hasActiveEngine()) AgentKeepAliveService.stop(MainActivity.this);
+                                Toast.makeText(MainActivity.this, "下載失敗：" + message, Toast.LENGTH_LONG).show();
+                                refreshModelsList();
+                            });
+                        }
+                    }
+                ));
+            })
+            .show();
     }
 
     private View buildModelCard(File file) {
@@ -1211,7 +1746,7 @@ public class MainActivity extends Activity {
     }
 
     private File[] listModelFiles() {
-        File[] files = getModelsDir().listFiles(f -> f.isFile() && f.length() > 0);
+        File[] files = getModelsDir().listFiles(f -> f.isFile() && f.length() > 0 && !f.getName().endsWith(".part"));
         if (files == null) return new File[0];
         Arrays.sort(files, Comparator.comparing(File::getName));
         return files;
@@ -1362,12 +1897,25 @@ public class MainActivity extends Activity {
         }
     }
 
-    private File findMmprojFile() {
+    private File findMmprojFileFor(File mainGguf) {
+        List<File> mmprojs = new ArrayList<>();
         for (File f : listModelFiles()) {
             String n = f.getName().toLowerCase();
-            if (n.endsWith(".gguf") && n.contains("mmproj")) return f;
+            if (n.endsWith(".gguf") && n.contains("mmproj")) mmprojs.add(f);
         }
-        return null;
+        if (mmprojs.isEmpty()) return null;
+        if (mmprojs.size() == 1 || mainGguf == null) return mmprojs.get(0);
+        String mainLower = mainGguf.getName().toLowerCase();
+        // 優先配對同家族（如 qwen3.5 對 qwen3.5、qwen3vl 對 qwen3vl）
+        String[] familyKeys = new String[]{"qwen3.5", "qwen3vl", "qwen3-vl", "qwen2.5", "gemma-4", "gemma4"};
+        for (String key : familyKeys) {
+            if (mainLower.contains(key)) {
+                for (File m : mmprojs) {
+                    if (m.getName().toLowerCase().contains(key)) return m;
+                }
+            }
+        }
+        return mmprojs.get(0);
     }
 
     private File findMainGgufFile() {
@@ -1459,7 +2007,7 @@ public class MainActivity extends Activity {
                     LiteRtEngine.unload();
                     Gemma3NativeEngine.unload();
                     Qwen3NativeEngine.unload();
-                    File mmproj = findMmprojFile();
+                    File mmproj = findMmprojFileFor(file);
                     boolean hasVis = VlmNativeEngine.load(file, mmproj, useVulkanGpu);
                     String backendTag = VlmNativeEngine.getBackendName();
                     runOnUiThread(() -> {
