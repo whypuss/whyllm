@@ -226,60 +226,74 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         }
     }
 
+    public volatile int lastScreenshotError = 0;
+
     /** 使用 Android 11+ takeScreenshot() 直接抓取截圖到記憶體並縮放成 RGB（不寫硬碟、用完立即 recycle）。 */
     public ScreenFrame captureScreenRgb(int maxWidth) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null;
-        final ScreenFrame[] result = new ScreenFrame[1];
-        final CountDownLatch latch = new CountDownLatch(1);
-        try {
-            takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
-                @Override
-                public void onSuccess(ScreenshotResult sr) {
-                    Bitmap hw = null;
-                    Bitmap soft = null;
-                    Bitmap scaled = null;
-                    try {
-                        hw = Bitmap.wrapHardwareBuffer(sr.getHardwareBuffer(), sr.getColorSpace());
-                        if (hw != null) {
-                            soft = hw.copy(Bitmap.Config.ARGB_8888, false);
-                            int sw = soft.getWidth();
-                            int sh = soft.getHeight();
-                            int tw = Math.min(sw, maxWidth);
-                            int th = Math.max(1, Math.round((float) sh * tw / sw));
-                            // 對齊 28 的倍數（Qwen2.5-VL / Qwen3-VL 視覺 patch 最佳倍數）
-                            tw = Math.max(28, (tw / 28) * 28);
-                            th = Math.max(28, (th / 28) * 28);
-                            scaled = Bitmap.createScaledBitmap(soft, tw, th, true);
-                            int[] pixels = new int[tw * th];
-                            scaled.getPixels(pixels, 0, tw, 0, 0, tw, th);
-                            byte[] rgb = new byte[tw * th * 3];
-                            for (int i = 0; i < pixels.length; i++) {
-                                int c = pixels[i];
-                                rgb[i * 3] = (byte) ((c >> 16) & 0xFF);
-                                rgb[i * 3 + 1] = (byte) ((c >> 8) & 0xFF);
-                                rgb[i * 3 + 2] = (byte) (c & 0xFF);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            final ScreenFrame[] result = new ScreenFrame[1];
+            final int[] errBox = new int[]{0};
+            final CountDownLatch latch = new CountDownLatch(1);
+            try {
+                takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
+                    @Override
+                    public void onSuccess(ScreenshotResult sr) {
+                        Bitmap hw = null;
+                        Bitmap soft = null;
+                        Bitmap scaled = null;
+                        try {
+                            hw = Bitmap.wrapHardwareBuffer(sr.getHardwareBuffer(), sr.getColorSpace());
+                            if (hw != null) {
+                                soft = hw.copy(Bitmap.Config.ARGB_8888, false);
+                                int sw = soft.getWidth();
+                                int sh = soft.getHeight();
+                                int tw = Math.min(sw, maxWidth);
+                                int th = Math.max(1, Math.round((float) sh * tw / sw));
+                                // 對齊 28 的倍數（Qwen2.5-VL / Qwen3-VL 視覺 patch 最佳倍數）
+                                tw = Math.max(28, (tw / 28) * 28);
+                                th = Math.max(28, (th / 28) * 28);
+                                scaled = Bitmap.createScaledBitmap(soft, tw, th, true);
+                                int[] pixels = new int[tw * th];
+                                scaled.getPixels(pixels, 0, tw, 0, 0, tw, th);
+                                byte[] rgb = new byte[tw * th * 3];
+                                for (int i = 0; i < pixels.length; i++) {
+                                    int c = pixels[i];
+                                    rgb[i * 3] = (byte) ((c >> 16) & 0xFF);
+                                    rgb[i * 3 + 1] = (byte) ((c >> 8) & 0xFF);
+                                    rgb[i * 3 + 2] = (byte) (c & 0xFF);
+                                }
+                                result[0] = new ScreenFrame(rgb, tw, th);
                             }
-                            result[0] = new ScreenFrame(rgb, tw, th);
+                        } catch (Throwable ignored) {
+                        } finally {
+                            if (scaled != null && scaled != soft) scaled.recycle();
+                            if (soft != null) soft.recycle();
+                            if (hw != null) hw.recycle();
+                            try { sr.getHardwareBuffer().close(); } catch (Throwable ignored) {}
+                            latch.countDown();
                         }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        if (scaled != null && scaled != soft) scaled.recycle();
-                        if (soft != null) soft.recycle();
-                        if (hw != null) hw.recycle();
-                        try { sr.getHardwareBuffer().close(); } catch (Throwable ignored) {}
+                    }
+
+                    @Override
+                    public void onFailure(int errorCode) {
+                        errBox[0] = errorCode;
                         latch.countDown();
                     }
-                }
-
-                @Override
-                public void onFailure(int errorCode) {
-                    latch.countDown();
-                }
-            });
-            latch.await(3, TimeUnit.SECONDS);
-        } catch (Throwable ignored) {
+                });
+                latch.await(4, TimeUnit.SECONDS);
+            } catch (Throwable ignored) {
+            }
+            lastScreenshotError = errBox[0];
+            if (result[0] != null) return result[0];
+            // Android 11+ 連續截圖冷卻（errorCode=3）自動等 1.1 秒重試
+            if (errBox[0] == 3 && attempt == 0) {
+                try { Thread.sleep(1100); } catch (InterruptedException ignored) {}
+                continue;
+            }
+            break;
         }
-        return result[0];
+        return null;
     }
 
     /** 座標範圍 0~1000 轉螢幕像素並點擊。 */

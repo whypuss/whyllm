@@ -1668,7 +1668,8 @@ public class MainActivity extends Activity {
                             if (svc == null) break;
                             WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(448);
                             if (frame == null) {
-                                log.append("\n無法擷取螢幕截圖（需 Android 11+ 與無障礙權限）");
+                                log.append("\n無法擷取螢幕截圖（錯誤碼 ").append(svc.lastScreenshotError)
+                                   .append("，請重新關閉再開啟無障礙服務「whyllm 手機自動操作」）");
                                 break;
                             }
 
