@@ -120,7 +120,9 @@ public class MainActivity extends Activity {
     private boolean gemma3Loaded = false;
     private boolean qwen3Loaded = false;
     private boolean vlmLoaded = false;
+    private boolean litertLoaded = false;
     private boolean useVulkanGpu = true;
+    private int litertBackendPref = LiteRtEngine.BACKEND_AUTO;
     private String gemma3Info = "";
     private int activeModeIndex = 0;
     private String currentModelName = null;
@@ -130,7 +132,35 @@ public class MainActivity extends Activity {
     private ChatSession activeSession = new ChatSession("聊天");
 
     private boolean hasActiveEngine() {
-        return microAddEngine != null || math5mEngine != null || gemma3Loaded || qwen3Loaded || vlmLoaded;
+        return microAddEngine != null || math5mEngine != null || gemma3Loaded || qwen3Loaded || vlmLoaded || litertLoaded;
+    }
+
+    private boolean isLitertFileName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase();
+        return lower.endsWith(".litertlm") || lower.endsWith(".task");
+    }
+
+    private boolean activeAgentHasVision() {
+        return litertLoaded ? LiteRtEngine.hasVision() : VlmNativeEngine.hasVision();
+    }
+
+    private String activeAgentBackendName() {
+        return litertLoaded ? LiteRtEngine.getBackendName() : VlmNativeEngine.getBackendName();
+    }
+
+    private String activeAgentLastError() {
+        return litertLoaded ? LiteRtEngine.getLastError() : VlmNativeEngine.getLastError();
+    }
+
+    private String activeAgentInfer(String systemPrompt, String userPrompt,
+                                    WhyLLMAccessibilityService.ScreenFrame frame,
+                                    GenerationConfig cfg,
+                                    Qwen3NativeEngine.StreamCallback cb) {
+        if (litertLoaded) {
+            return LiteRtEngine.infer(systemPrompt, userPrompt, frame, cfg, cb);
+        }
+        return VlmNativeEngine.infer(systemPrompt, userPrompt, frame, cfg, cb);
     }
 
     @Override
@@ -140,6 +170,7 @@ public class MainActivity extends Activity {
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
             genConfig = GenerationConfig.load(prefs);
             useVulkanGpu = prefs.getBoolean("use_vulkan_gpu", true);
+            litertBackendPref = prefs.getInt("litert_backend_pref", LiteRtEngine.BACKEND_AUTO);
             activeModeIndex = prefs.getInt("active_mode_index", 0);
             if (activeModeIndex < 0 || activeModeIndex >= Gemma3NativeEngine.MODE_NAMES.length) activeModeIndex = 0;
             buildUI();
@@ -425,7 +456,7 @@ public class MainActivity extends Activity {
         File[] files = listModelFiles();
         if (files.length == 0) {
             TextView empty = new TextView(this);
-            empty.setText("尚未匯入任何模型\n點擊右上角「+ 增加模型」選擇 .safetensors 檔案");
+            empty.setText("尚未匯入任何模型\n點擊右上角「+ 增加模型」選擇 .litertlm / .gguf / .safetensors 檔案");
             empty.setTextColor(Color.parseColor("#6B7280"));
             empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
             empty.setGravity(Gravity.CENTER);
@@ -476,15 +507,33 @@ public class MainActivity extends Activity {
 
         boolean isMmproj = name.toLowerCase().endsWith(".gguf") && name.toLowerCase().contains("mmproj");
         boolean isGguf = name.toLowerCase().endsWith(".gguf");
+        boolean isLitert = isLitertFileName(name);
 
         if (isActive) {
             TextView badge = new TextView(this);
-            badge.setText(vlmLoaded && VlmNativeEngine.hasVision() ? "使用中 · 視覺" : "使用中");
+            if (litertLoaded) {
+                badge.setText("使用中 · " + LiteRtEngine.getBackendName() + (LiteRtEngine.hasVision() ? " 視覺" : ""));
+            } else if (vlmLoaded) {
+                badge.setText(VlmNativeEngine.hasVision() ? "使用中 · 視覺" : "使用中");
+            } else {
+                badge.setText("使用中");
+            }
             badge.setTextColor(Color.parseColor("#047857"));
             badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             badge.setPadding(dp(8), dp(3), dp(8), dp(3));
             GradientDrawable badgeBg = new GradientDrawable();
             badgeBg.setColor(Color.parseColor("#ECFDF5"));
+            badgeBg.setCornerRadius(dp(10));
+            badge.setBackground(badgeBg);
+            topRow.addView(badge);
+        } else if (isLitert) {
+            TextView badge = new TextView(this);
+            badge.setText("LiteRT-LM");
+            badge.setTextColor(Color.parseColor("#7C3AED"));
+            badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            badge.setPadding(dp(8), dp(3), dp(8), dp(3));
+            GradientDrawable badgeBg = new GradientDrawable();
+            badgeBg.setColor(Color.parseColor("#F5F3FF"));
             badgeBg.setCornerRadius(dp(10));
             badge.setBackground(badgeBg);
             topRow.addView(badge);
@@ -505,7 +554,9 @@ public class MainActivity extends Activity {
         // 第二列：檔案大小
         TextView sizeTv = new TextView(this);
         String sizeStr = formatFileSize(file.length());
-        String typeTag = isMmproj ? "GGUF 視覺編碼器（自動配對主模型）" : (isGguf ? "GGUF" : "SafeTensors");
+        String typeTag = isLitert
+            ? "Google LiteRT-LM（NPU / GPU / CPU）"
+            : (isMmproj ? "GGUF 視覺編碼器（自動配對主模型）" : (isGguf ? "GGUF" : "SafeTensors"));
         sizeTv.setText(isActive && currentModelParams > 0
             ? String.format("%s · %,d 參數", sizeStr, currentModelParams)
             : sizeStr + " · " + typeTag);
@@ -745,24 +796,45 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "請在「已安裝的服務」中找到並開啟「whyllm 手機自動操作」", Toast.LENGTH_LONG).show();
             }
         ));
-        card.addView(makePopupRow(
-            new GearIconDrawable(dpF(1.7f), Color.parseColor(useVulkanGpu ? "#2563EB" : "#6B7280")),
-            useVulkanGpu ? "GPU 加速（Vulkan 開啟）" : "GPU 加速（純 CPU 模式）",
-            false,
-            () -> {
-                popup.dismiss();
-                useVulkanGpu = !useVulkanGpu;
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    .edit().putBoolean("use_vulkan_gpu", useVulkanGpu).apply();
-                Toast.makeText(this,
-                    useVulkanGpu ? "已切換為 Vulkan GPU 加速，正在重新載入模型…" : "已切換為純 CPU KleidiAI 模式，正在重新載入…",
-                    Toast.LENGTH_SHORT).show();
-                File mainGguf = findMainGgufFile();
-                if (vlmLoaded && mainGguf != null) {
-                    loadModelFile(mainGguf, true);
+        if (litertLoaded) {
+            card.addView(makePopupRow(
+                new GearIconDrawable(dpF(1.7f), Color.parseColor("#7C3AED")),
+                "LiteRT：" + LiteRtEngine.getPreferredBackendLabel(litertBackendPref),
+                false,
+                () -> {
+                    popup.dismiss();
+                    litertBackendPref = (litertBackendPref + 1) % 3;
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                        .edit().putInt("litert_backend_pref", litertBackendPref).apply();
+                    Toast.makeText(this,
+                        "已切換 LiteRT 後端：" + LiteRtEngine.getPreferredBackendLabel(litertBackendPref) + "，正在重新載入…",
+                        Toast.LENGTH_SHORT).show();
+                    if (currentModelName != null) {
+                        File cur = new File(getModelsDir(), currentModelName);
+                        if (cur.exists()) loadModelFile(cur, true);
+                    }
                 }
-            }
-        ));
+            ));
+        } else {
+            card.addView(makePopupRow(
+                new GearIconDrawable(dpF(1.7f), Color.parseColor(useVulkanGpu ? "#2563EB" : "#6B7280")),
+                useVulkanGpu ? "GPU 加速（Vulkan 開啟）" : "GPU 加速（純 CPU 模式）",
+                false,
+                () -> {
+                    popup.dismiss();
+                    useVulkanGpu = !useVulkanGpu;
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                        .edit().putBoolean("use_vulkan_gpu", useVulkanGpu).apply();
+                    Toast.makeText(this,
+                        useVulkanGpu ? "已切換為 Vulkan GPU 加速，正在重新載入模型…" : "已切換為純 CPU KleidiAI 模式，正在重新載入…",
+                        Toast.LENGTH_SHORT).show();
+                    File mainGguf = findMainGgufFile();
+                    if (vlmLoaded && mainGguf != null) {
+                        loadModelFile(mainGguf, true);
+                    }
+                }
+            ));
+        }
         card.addView(makePopupRow(
             new ChatNavIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
             "記憶與技能",
@@ -783,7 +855,7 @@ public class MainActivity extends Activity {
         ));
         card.addView(makePopupRow(
             new PlusIconDrawable(dpF(1.8f), Color.parseColor("#1F2937")),
-            "匯入 .safetensors",
+            "匯入模型檔",
             false,
             () -> {
                 popup.dismiss();
@@ -1212,7 +1284,18 @@ public class MainActivity extends Activity {
                     );
                     return;
                 }
-                // 支援 .gguf（驗證 GGUF 魔術字）與 .safetensors（僅讀標頭防 OOM）
+                // 支援 .litertlm / .task（Google LiteRT-LM）、.gguf 與 .safetensors
+                if (isLitertFileName(name)) {
+                    if (!isValidLitertFile(dst)) {
+                        dst.delete();
+                        runOnUiThread(() ->
+                            Toast.makeText(this, "無法匯入：這不是有效的 .litertlm / .task 檔案（可能是下載失敗的網頁）", Toast.LENGTH_LONG).show()
+                        );
+                        return;
+                    }
+                    runOnUiThread(() -> loadModelFile(dst, true));
+                    return;
+                }
                 if (lower.endsWith(".gguf")) {
                     if (!isValidGgufFile(dst)) {
                         dst.delete();
@@ -1243,12 +1326,28 @@ public class MainActivity extends Activity {
                 if (header == null) {
                     dst.delete();
                     runOnUiThread(() ->
-                        Toast.makeText(this, "無法匯入：這不是有效的 .safetensors / .gguf 檔案", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this, "無法匯入：這不是有效的 .litertlm / .gguf / .safetensors 檔案", Toast.LENGTH_LONG).show()
                     );
                     return;
                 }
                 runOnUiThread(() -> loadModelFile(dst, true));
             });
+        }
+    }
+
+    private boolean isValidLitertFile(File file) {
+        if (file == null || !file.exists() || file.length() < 4096) return false;
+        try (FileInputStream fis = new FileInputStream(file)) {
+            byte[] head = new byte[64];
+            int n = fis.read(head);
+            if (n < 8) return false;
+            String s = new String(head, 0, n, StandardCharsets.US_ASCII).trim().toLowerCase();
+            if (s.startsWith("<!doctype") || s.startsWith("<html") || s.startsWith("{\"error")) {
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -1319,8 +1418,45 @@ public class MainActivity extends Activity {
                 String name = file.getName();
                 String lower = name.toLowerCase();
 
-                // 0. GGUF 視覺語言模型（Qwen3-VL-4B / Qwen2.5-VL-3B，透過 llama.cpp + libmtmd 原生跑）
+                // 0a. Google LiteRT-LM（.litertlm / .task）：優先 MediaTek NPU 890 → GPU → CPU，嚴格先卸載其他引擎防 OOM
+                if (isLitertFileName(name)) {
+                    Gemma3NativeEngine.unload();
+                    Qwen3NativeEngine.unload();
+                    VlmNativeEngine.unload();
+                    boolean hasVis = LiteRtEngine.load(getApplicationContext(), file, litertBackendPref);
+                    String backendTag = LiteRtEngine.getBackendName();
+                    String fallbackNote = LiteRtEngine.getLastFallbackNote();
+                    runOnUiThread(() -> {
+                        microAddEngine = null;
+                        math5mEngine = null;
+                        gemma3Loaded = false;
+                        qwen3Loaded = false;
+                        vlmLoaded = false;
+                        litertLoaded = true;
+                        currentModelName = name;
+                        currentModelParams = 0;
+                        chatModelSubView.setText(hasVis
+                            ? (currentModelName + " · " + backendTag + " 視覺")
+                            : (currentModelName + " · " + backendTag));
+                        AgentKeepAliveService.start(MainActivity.this,
+                            "LiteRT 待命中 (" + backendTag + ")：" + currentModelName);
+                        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                            .edit().putString(KEY_LAST_MODEL, currentModelName).apply();
+                        if (notifyUser) {
+                            String msg = "已載入 LiteRT-LM（" + backendTag + (hasVis ? " · 視覺" : " · 純文字") + "）";
+                            if (fallbackNote != null && !fallbackNote.isEmpty()) {
+                                msg += "\n自動降級紀錄：" + fallbackNote;
+                            }
+                            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                        }
+                        refreshModelsList();
+                    });
+                    return;
+                }
+
+                // 0b. GGUF 視覺語言模型（Qwen3-VL-4B / Qwen2.5-VL-3B，透過 llama.cpp + libmtmd 原生跑）
                 if (lower.endsWith(".gguf")) {
+                    LiteRtEngine.unload();
                     Gemma3NativeEngine.unload();
                     Qwen3NativeEngine.unload();
                     File mmproj = findMmprojFile();
@@ -1331,6 +1467,7 @@ public class MainActivity extends Activity {
                         math5mEngine = null;
                         gemma3Loaded = false;
                         qwen3Loaded = false;
+                        litertLoaded = false;
                         vlmLoaded = true;
                         currentModelName = name;
                         currentModelParams = 0;
@@ -1351,6 +1488,7 @@ public class MainActivity extends Activity {
                     return;
                 }
 
+                LiteRtEngine.unload();
                 VlmNativeEngine.unload();
                 String header = peekSafeTensorsHeader(file);
                 if (header == null) {
@@ -1367,6 +1505,8 @@ public class MainActivity extends Activity {
                         microAddEngine = null;
                         math5mEngine = null;
                         gemma3Loaded = false;
+                        vlmLoaded = false;
+                        litertLoaded = false;
                         qwen3Loaded = true;
                         gemma3Info = info != null ? info : "Qwen3";
                         currentModelName = name;
@@ -1390,6 +1530,8 @@ public class MainActivity extends Activity {
                         microAddEngine = null;
                         math5mEngine = null;
                         qwen3Loaded = false;
+                        vlmLoaded = false;
+                        litertLoaded = false;
                         gemma3Loaded = true;
                         gemma3Info = info != null ? info : "Gemma-3";
                         currentModelName = name;
@@ -1440,6 +1582,8 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     gemma3Loaded = false;
                     qwen3Loaded = false;
+                    vlmLoaded = false;
+                    litertLoaded = false;
                     microAddEngine = fMicro;
                     math5mEngine = f5M;
                     currentModelName = name;
@@ -1463,6 +1607,7 @@ public class MainActivity extends Activity {
     }
 
     private void unloadCurrentModel() {
+        LiteRtEngine.unload();
         Gemma3NativeEngine.unload();
         Qwen3NativeEngine.unload();
         VlmNativeEngine.unload();
@@ -1470,6 +1615,7 @@ public class MainActivity extends Activity {
         gemma3Loaded = false;
         qwen3Loaded = false;
         vlmLoaded = false;
+        litertLoaded = false;
         microAddEngine = null;
         math5mEngine = null;
         currentModelName = null;
@@ -1922,15 +2068,15 @@ public class MainActivity extends Activity {
         }
 
         if (!hasActiveEngine()) {
-            String msg = "尚未載入模型，請點左上角 ≡ → 模型，載入或匯入 .safetensors。";
+            String msg = "尚未載入模型，請點左上角 ≡ → 模型，載入或匯入 .litertlm / .gguf / .safetensors。";
             activeSession.messages.add(new ChatMsg(false, msg, null));
             renderAssistantBubble(msg, null);
             saveChatHistoryToDisk();
             return;
         }
 
-        // 0.3 若載入的是本地 GGUF 視覺語言模型（Qwen3-VL-4B / Qwen2.5-VL-3B）：100% 手機本地看圖刷 App！
-        if (vlmLoaded) {
+        // 0.3 若載入的是本地 GGUF（llama.cpp）或 Google LiteRT-LM（.litertlm / .task）：100% 手機本地看圖／刷 App！
+        if (vlmLoaded || litertLoaded) {
             final String modelLabel = currentModelName;
             final ChatSession targetSession = activeSession;
             final GenerationConfig cfgCopy = genConfig.copy();
@@ -1978,7 +2124,7 @@ public class MainActivity extends Activity {
 
                 boolean useTurboBatchMode = isSummarizeTask && !isActionTask;
 
-                if (wantsVisualAgent && VlmNativeEngine.hasVision()) {
+                if (wantsVisualAgent && (activeAgentHasVision() || useTurboBatchMode)) {
                     StringBuilder log = new StringBuilder();
                     AgentMemoryManager.WorkingMemory wm = new AgentMemoryManager.WorkingMemory(text);
                     boolean taskSucceeded = false;
@@ -2152,7 +2298,7 @@ public class MainActivity extends Activity {
 
                             if (!userStopped[0]) {
                                 WhyLLMAccessibilityService sumSvc = WhyLLMAccessibilityService.getInstance();
-                                boolean runVisualCollage = !burstFrames.isEmpty()
+                                boolean runVisualCollage = activeAgentHasVision() && !burstFrames.isEmpty()
                                     && (wantsVisualBatch || wm.capturedFeedTexts.size() < 5);
 
                                 if (runVisualCollage) {
@@ -2177,7 +2323,7 @@ public class MainActivity extends Activity {
                                         vCfg.nPredict = 380;
                                         vCfg.temperature = 0.2f;
                                         long ta0 = System.nanoTime();
-                                        String bOut = VlmNativeEngine.infer(
+                                        String bOut = activeAgentInfer(
                                             VlmNativeEngine.BATCH_COLLAGE_ANALYSIS_SYSTEM_PROMPT, vp, collage, vCfg, null).trim();
                                         double aSec = (System.nanoTime() - ta0) / 1e9;
                                         if (!bOut.isEmpty()) {
@@ -2224,12 +2370,16 @@ public class MainActivity extends Activity {
                                     });
 
                                     long ts1 = System.nanoTime();
-                                    String finalSummary = VlmNativeEngine.infer(
+                                    String finalSummary = activeAgentInfer(
                                         VlmNativeEngine.SUMMARY_SYNTHESIS_SYSTEM_PROMPT, sumPrompt, null, sumCfg, sumCb).trim();
                                     double sumSec = (System.nanoTime() - ts1) / 1e9;
+                                    String benchInfo = litertLoaded ? LiteRtEngine.getLastBenchmarkSummary() : "";
                                     log.append(String.format("\n聚類壓縮（%.1fms：%d→%d條/%d群）＋單輪總結（%s）：%.1f 秒",
                                         compMs, comp.rawCount, comp.dedupCount, comp.clusterCount,
-                                        VlmNativeEngine.getBackendName(), sumSec));
+                                        activeAgentBackendName(), sumSec));
+                                    if (!benchInfo.isEmpty()) {
+                                        log.append("\n⚡ LiteRT 效能：").append(benchInfo);
+                                    }
                                     if (!finalSummary.isEmpty()) {
                                         log.insert(0, "【全場深度話題總結（共 " + totalItems + " 條真實貼文）】\n"
                                             + finalSummary + "\n\n--- 執行紀錄 ---\n");
@@ -2399,7 +2549,7 @@ public class MainActivity extends Activity {
                             sp.append("請輸出 <thought>15字內判斷</thought> 與單一 <action>...</action>。");
 
                             long ts0 = System.nanoTime();
-                            String out = VlmNativeEngine.infer(
+                            String out = activeAgentInfer(
                                 VlmNativeEngine.VISUAL_AGENT_SYSTEM_PROMPT, sp.toString(), frame, stepCfg, null).trim();
                             double stepSec = (System.nanoTime() - ts0) / 1e9;
                             if (userStopped[0]) {
@@ -2407,7 +2557,7 @@ public class MainActivity extends Activity {
                                 break;
                             }
                             if (out.isEmpty()) {
-                                String err = VlmNativeEngine.getLastError();
+                                String err = activeAgentLastError();
                                 log.append("\n步驟 ").append(step).append("：推論失敗（")
                                    .append(err != null && !err.isEmpty() ? err : "無輸出").append("）");
                                 break;
@@ -2497,7 +2647,7 @@ public class MainActivity extends Activity {
                             GenerationConfig sumCfg = cfgCopy.copy();
                             sumCfg.nPredict = 380;
                             sumCfg.temperature = 0.2f;
-                            String summary = VlmNativeEngine.infer(
+                            String summary = activeAgentInfer(
                                 VlmNativeEngine.SUMMARY_SYNTHESIS_SYSTEM_PROMPT, sumPrompt, null, sumCfg, null).trim();
                             if (!summary.isEmpty()) {
                                 log.insert(0, "【畫面真實話題總結】\n" + summary + "\n\n--- 執行紀錄 ---\n");
@@ -2541,7 +2691,7 @@ public class MainActivity extends Activity {
                             GenerationConfig refCfg = cfgCopy.copy();
                             refCfg.nPredict = 200;
                             refCfg.temperature = 0f;
-                            String refOut = VlmNativeEngine.infer(
+                            String refOut = activeAgentInfer(
                                 VlmNativeEngine.SKILL_REFLECTION_SYSTEM_PROMPT, rp.toString(), null, refCfg, null).trim();
 
                             String skName = extractXmlTag(refOut, "skill_name");
@@ -2604,7 +2754,7 @@ public class MainActivity extends Activity {
                     }
                     double ms = (System.nanoTime() - t0) / 1e6;
                     String finalAns = log.length() > 0 ? log.toString().trim() : "視覺代理執行完成";
-                    String finalMeta = String.format("本地視覺代理 · %.1f 秒 · %s", ms / 1000.0, modelLabel);
+                    String finalMeta = String.format("本地代理 (%s) · %.1f 秒 · %s", activeAgentBackendName(), ms / 1000.0, modelLabel);
                     runOnUiThread(() -> {
                         targetSession.messages.add(new ChatMsg(false, finalAns, finalMeta));
                         saveChatHistoryToDisk();
@@ -2630,7 +2780,7 @@ public class MainActivity extends Activity {
                 if (!umChat.isEmpty()) {
                     sys = sys + "\n\n【使用者長期記憶】\n" + umChat;
                 }
-                String rawOut = VlmNativeEngine.infer(sys, text, null, cfgCopy, cb).trim();
+                String rawOut = activeAgentInfer(sys, text, null, cfgCopy, cb).trim();
                 double ms = (System.nanoTime() - t0) / 1e6;
 
                 String toolCall = extractXmlTag(rawOut, "tool");
@@ -2640,8 +2790,10 @@ public class MainActivity extends Activity {
                     runOnUiThread(() -> tr[0] = PhoneTools.executeToolCall(MainActivity.this, tc));
                     try { Thread.sleep(300); } catch (InterruptedException ignored) {}
                     String shown = tr[0] != null ? tr[0].reply : rawOut;
-                    if (!VlmNativeEngine.hasVision()) {
-                        shown += "\n（提示：尚未配對 mmproj 視覺檔，請在「模型」頁重新載入主模型以啟用看圖自動操作）";
+                    if (!activeAgentHasVision()) {
+                        shown += litertLoaded
+                            ? "\n（提示：目前載入的 .litertlm 為純文字版，若要看圖自動點擊請改用 Gemma 4 E2B/E4B 或 Qwen3.5-2B-VL）"
+                            : "\n（提示：尚未配對 mmproj 視覺檔，請在「模型」頁重新載入主模型以啟用看圖自動操作）";
                     }
                     String meta = String.format("手機工具 · %.0f 毫秒 · %s", ms, modelLabel);
                     final String fShown = shown;
@@ -2658,8 +2810,11 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                String shown = rawOut.isEmpty() ? "（無輸出）" : rawOut;
-                String meta = String.format("%.0f 毫秒 · %s", ms, modelLabel);
+                String shown = rawOut.isEmpty() ? ("（無輸出：" + activeAgentLastError() + "）") : rawOut;
+                String benchTag = (litertLoaded && !LiteRtEngine.getLastBenchmarkSummary().isEmpty())
+                    ? (" · " + LiteRtEngine.getLastBenchmarkSummary())
+                    : "";
+                String meta = String.format("%s · %.0f 毫秒%s · %s", activeAgentBackendName(), ms, benchTag, modelLabel);
                 runOnUiThread(() -> {
                     targetSession.messages.add(new ChatMsg(false, shown, meta));
                     saveChatHistoryToDisk();

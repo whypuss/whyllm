@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# 零 Gradle、原生編譯並簽章 whyllm.apk（含 Gemma-3 + Qwen3 + llama.cpp/libmtmd Qwen3-VL-4B 視覺引擎）
+# 零 Gradle、原生編譯並簽章 whyllm.apk（含 Gemma-3 + Qwen3 + llama.cpp Vulkan/CPU + Google LiteRT-LM & MediaTek NPU）
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
-BUILD_TOOLS="$SDK/build-tools/35.0.0"
+BUILD_TOOLS="$SDK/build-tools/37.0.0"
+if [[ ! -d "$BUILD_TOOLS" ]]; then
+  BUILD_TOOLS="$SDK/build-tools/35.0.0"
+fi
 ANDROID_JAR="$SDK/platforms/android-35/android.jar"
 NDK="${ANDROID_NDK_HOME:-$SDK/ndk/29.0.14206865}"
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin"
@@ -16,12 +19,13 @@ if [[ -f "$LLAMA_SRC/build-android-arm64-vk/bin/libggml-vulkan.so" ]]; then
 else
   LLAMA_BLD="$LLAMA_SRC/build-android-arm64"
 fi
+LITERT_DEPS="${LITERT_DEPS:-/Volumes/Lexar/MacOffload/cache/litert-deps}"
 JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
 export PATH="$JAVA_HOME/bin:$BUILD_TOOLS:$PATH"
 
 BUILD_DIR="$APP_DIR/build"
 rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$BUILD_DIR/res_compiled" "$BUILD_DIR/lib/arm64-v8a"
+mkdir -p "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$BUILD_DIR/res_compiled" "$BUILD_DIR/lib/arm64-v8a" "$BUILD_DIR/java_res"
 
 # 0a. 交叉編譯 Gemma-3 + Qwen3 .safetensors 原生引擎
 "$NDK_CLANG" -std=c++17 -O3 -shared -fPIC \
@@ -55,8 +59,51 @@ cp "$NDK/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/lib/aarch64-linux-an
   -Wl,-rpath,'$ORIGIN' \
   -o "$BUILD_DIR/lib/arm64-v8a/libwhyllm_vlm.so"
 
-# 瘦身所有 .so（移除除錯符號，從 86MB 壓縮至 ~10MB）
+# 瘦身自編譯 .so（移除除錯符號）
 "$NDK_STRIP" --strip-unneeded "$BUILD_DIR/lib/arm64-v8a/"*.so
+
+# 0c. 複製 Google LiteRT-LM 0.20.1 + LiteRT 2.4.1 (GPU + MediaTek NPU 890) 原廠預編譯 .so（保持原封不動）
+cp "$LITERT_DEPS/extracted/litertlm/jni/arm64-v8a/liblitertlm_jni.so" "$BUILD_DIR/lib/arm64-v8a/"
+cp "$LITERT_DEPS/extracted/litert/jni/arm64-v8a/libLiteRt.so" "$BUILD_DIR/lib/arm64-v8a/"
+cp "$LITERT_DEPS/extracted/litert-gpu/jni/arm64-v8a/libLiteRtClGlAccelerator.so" "$BUILD_DIR/lib/arm64-v8a/"
+cp "$LITERT_DEPS/extracted/litert-npu/jni/arm64-v8a/libLiteRtCompilerPlugin_MediaTek.so" "$BUILD_DIR/lib/arm64-v8a/"
+cp "$LITERT_DEPS/extracted/litert-npu/jni/arm64-v8a/libLiteRtDispatch_MediaTek.so" "$BUILD_DIR/lib/arm64-v8a/"
+
+LITERT_JARS=(
+  "$LITERT_DEPS/extracted/litertlm/classes.jar"
+  "$LITERT_DEPS/extracted/litert/classes.jar"
+  "$LITERT_DEPS/jars/gson-2.14.0.jar"
+  "$LITERT_DEPS/jars/kotlin-stdlib-2.4.0.jar"
+  "$LITERT_DEPS/jars/kotlin-reflect-2.4.0.jar"
+  "$LITERT_DEPS/jars/kotlinx-coroutines-core-jvm-1.11.0.jar"
+  "$LITERT_DEPS/jars/kotlinx-coroutines-android-1.11.0.jar"
+)
+
+# litertlm-android 0.20.1 以 JDK 25 (major 69) 封裝；僅供 JDK 21 javac 讀取簽章用（d8 仍使用原版未修改 classes.jar）
+LITERTLM_COMPILE_JAR="$BUILD_DIR/litertlm_javac_cp.jar"
+python3 - "$LITERT_DEPS/extracted/litertlm/classes.jar" "$LITERTLM_COMPILE_JAR" <<'PY'
+import sys, zipfile, struct
+src, dst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+    for item in zin.infolist():
+        data = zin.read(item.filename)
+        if item.filename.endswith(".class") and len(data) >= 8 and data[:4] == b"\xca\xfe\xba\xbe":
+            major = struct.unpack(">H", data[6:8])[0]
+            if major > 65:
+                data = data[:6] + struct.pack(">H", 65) + data[8:]
+        zout.writestr(item, data)
+PY
+
+LITERT_JAVAC_JARS=(
+  "$LITERTLM_COMPILE_JAR"
+  "$LITERT_DEPS/extracted/litert/classes.jar"
+  "$LITERT_DEPS/jars/gson-2.14.0.jar"
+  "$LITERT_DEPS/jars/kotlin-stdlib-2.4.0.jar"
+  "$LITERT_DEPS/jars/kotlin-reflect-2.4.0.jar"
+  "$LITERT_DEPS/jars/kotlinx-coroutines-core-jvm-1.11.0.jar"
+  "$LITERT_DEPS/jars/kotlinx-coroutines-android-1.11.0.jar"
+)
+LITERT_CP="$(IFS=:; echo "${LITERT_JAVAC_JARS[*]}")"
 
 # 1. 編譯資源（App 圖示 mipmap + 無障礙設定 xml）
 aapt2 compile --dir "$APP_DIR/res" -o "$BUILD_DIR/res_compiled/resources.zip"
@@ -70,7 +117,7 @@ aapt2 link \
   "$BUILD_DIR/res_compiled/resources.zip"
 
 # 3. 編譯 Java 原始碼
-javac --release 11 -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" \
+javac --release 11 -cp "$ANDROID_JAR:$LITERT_CP" -d "$BUILD_DIR/classes" \
   "$APP_DIR/src/com/whypuss/whyllm/SafeTensorsLoader.java" \
   "$APP_DIR/src/com/whypuss/whyllm/GenerationConfig.java" \
   "$APP_DIR/src/com/whypuss/whyllm/Tokenizer2048.java" \
@@ -86,14 +133,23 @@ javac --release 11 -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" \
   "$APP_DIR/src/com/whypuss/whyllm/Gemma3NativeEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/Qwen3NativeEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/VlmNativeEngine.java" \
+  "$APP_DIR/src/com/whypuss/whyllm/LiteRtEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MainActivity.java"
 
-# 4. 轉為 Dalvik DEX
+# 4. 轉為 Dalvik DEX（min-api 26 原生支援 multi-dex）
 d8 --min-api 26 --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" \
-  "$BUILD_DIR/classes/com/whypuss/whyllm/"*.class
+  "$BUILD_DIR/classes/com/whypuss/whyllm/"*.class \
+  "${LITERT_JARS[@]}"
 
-# 5. 將 classes.dex 與所有 arm64-v8a .so 塞入 APK 並 zipalign
-(cd "$BUILD_DIR/dex" && zip -q "$BUILD_DIR/unsigned.apk" classes.dex)
+# 4b. 提取 Kotlin / Coroutines 必要的 Java ServiceLoader 與 builtins 資源
+(cd "$BUILD_DIR/java_res" && \
+  unzip -qo "$LITERT_DEPS/jars/kotlinx-coroutines-android-1.11.0.jar" "META-INF/services/*" 2>/dev/null || true; \
+  unzip -qo "$LITERT_DEPS/jars/kotlin-reflect-2.4.0.jar" "META-INF/services/*" 2>/dev/null || true; \
+  unzip -qo "$LITERT_DEPS/jars/kotlin-stdlib-2.4.0.jar" "kotlin/*" 2>/dev/null || true)
+
+# 5. 將全部 classes*.dex、Java 資源與所有 arm64-v8a .so 塞入 APK 並 zipalign
+(cd "$BUILD_DIR/dex" && zip -q "$BUILD_DIR/unsigned.apk" classes*.dex)
+(cd "$BUILD_DIR/java_res" && zip -qr "$BUILD_DIR/unsigned.apk" META-INF kotlin 2>/dev/null || true)
 (cd "$BUILD_DIR" && zip -q -0 "$BUILD_DIR/unsigned.apk" lib/arm64-v8a/*.so)
 zipalign -f -p 4 "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"
 

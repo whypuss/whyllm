@@ -1,0 +1,481 @@
+package com.whypuss.whyllm;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+
+import com.google.ai.edge.litertlm.Backend;
+import com.google.ai.edge.litertlm.BackendType;
+import com.google.ai.edge.litertlm.BenchmarkInfo;
+import com.google.ai.edge.litertlm.Content;
+import com.google.ai.edge.litertlm.Contents;
+import com.google.ai.edge.litertlm.Conversation;
+import com.google.ai.edge.litertlm.ConversationConfig;
+import com.google.ai.edge.litertlm.Engine;
+import com.google.ai.edge.litertlm.EngineConfig;
+import com.google.ai.edge.litertlm.ExperimentalFlags;
+import com.google.ai.edge.litertlm.LogSeverity;
+import com.google.ai.edge.litertlm.Message;
+import com.google.ai.edge.litertlm.MessageCallback;
+import com.google.ai.edge.litertlm.Modality;
+import com.google.ai.edge.litertlm.ModelInfo;
+import com.google.ai.edge.litertlm.NpuBrand;
+import com.google.ai.edge.litertlm.SamplerConfig;
+import com.google.ai.edge.litertlm.SpeculativeDecodingConfig;
+import com.google.ai.edge.litertlm.SpeculativeDecodingMode;
+import com.google.ai.edge.litertlm.SupportedModalities;
+import com.google.ai.edge.litertlm.ThinkingConfig;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Google LiteRT-LM 本地引擎（支援 MediaTek Dimensity NPU 890 / OpenCL GPU / XNNPACK CPU）。
+ * - 自動檢查模型能力（ModelInfo：視覺支援、NPU/GPU/CPU 支援清單、上下文上限、Speculative Decoding）
+ * - 自動降級保護：NPU 初始化失敗（如 OEM libneuron 版本不合）時自動無縫退回 GPU → CPU
+ * - 零磁碟截圖傳輸：直接把 ScreenFrame RGB 記憶體轉 JPEG bytes 餵給 Content.ImageBytes
+ */
+public class LiteRtEngine {
+
+    public static final int BACKEND_AUTO = 0; // 優先 NPU → GPU → CPU
+    public static final int BACKEND_GPU  = 1; // 強制 GPU → CPU
+    public static final int BACKEND_CPU  = 2; // 強制純 CPU (XNNPACK)
+
+    private static final Object LOCK = new Object();
+    private static Engine engine = null;
+    private static boolean visionEnabled = false;
+    private static boolean supportsThinking = false;
+    private static boolean speculativeEnabled = false;
+    private static int maxContextTokens = 4096;
+    private static String activeBackendName = "LiteRT";
+    private static String lastError = "";
+    private static String lastFallbackNote = "";
+    private static String lastBenchmarkSummary = "";
+
+    public static boolean isLoaded() {
+        synchronized (LOCK) {
+            return engine != null && engine.isInitialized();
+        }
+    }
+
+    public static boolean hasVision() {
+        synchronized (LOCK) {
+            return engine != null && engine.isInitialized() && visionEnabled;
+        }
+    }
+
+    public static String getBackendName() {
+        return activeBackendName;
+    }
+
+    public static String getLastError() {
+        return lastError;
+    }
+
+    public static String getLastFallbackNote() {
+        return lastFallbackNote;
+    }
+
+    public static String getLastBenchmarkSummary() {
+        return lastBenchmarkSummary;
+    }
+
+    public static int getMaxContextTokens() {
+        return maxContextTokens;
+    }
+
+    public static String getPreferredBackendLabel(int pref) {
+        if (pref == BACKEND_GPU) return "LiteRT GPU（ML Drift）";
+        if (pref == BACKEND_CPU) return "LiteRT CPU（XNNPACK）";
+        return "自動優先（NPU → GPU → CPU）";
+    }
+
+    public static void unload() {
+        synchronized (LOCK) {
+            if (engine != null) {
+                try {
+                    engine.close();
+                } catch (Throwable ignored) {
+                }
+                engine = null;
+            }
+            visionEnabled = false;
+            supportsThinking = false;
+            speculativeEnabled = false;
+            activeBackendName = "LiteRT";
+        }
+    }
+
+    /**
+     * 載入 .litertlm / .task 模型並依序嘗試最佳硬體後端。
+     * @return 是否具備視覺（多模態圖片輸入）能力
+     */
+    public static boolean load(Context ctx, File modelFile, int preferredBackend) throws Exception {
+        if (modelFile == null || !modelFile.exists()) {
+            throw new IllegalArgumentException("模型檔案不存在");
+        }
+
+        synchronized (LOCK) {
+            unload();
+            lastError = "";
+            lastFallbackNote = "";
+            lastBenchmarkSummary = "";
+
+            try {
+                Engine.Companion.setNativeMinLogSeverity(LogSeverity.WARNING);
+            } catch (Throwable ignored) {}
+            try {
+                ExperimentalFlags.INSTANCE.setEnableBenchmark(true);
+            } catch (Throwable ignored) {}
+
+            String modelPath = modelFile.getAbsolutePath();
+            String nativeLibDir = ctx.getApplicationInfo().nativeLibraryDir;
+            File cacheDir = new File(ctx.getCacheDir(), "litert_cache");
+            if (!cacheDir.exists()) cacheDir.mkdirs();
+
+            // 1. 讀取模型中繼資訊（ModelInfo）以決定實際支援的後端、視覺能力與上下文長度
+            boolean modelHasVision = false;
+            boolean modelSupportsSpec = false;
+            boolean modelSupportsThink = false;
+            int modelMaxCtx = 4096;
+            List<BackendType> textBackends = new ArrayList<>();
+            List<BackendType> visionBackends = new ArrayList<>();
+            NpuBrand npuBrand = NpuBrand.UNKNOWN;
+
+            try (ModelInfo info = ModelInfo.from(modelPath)) {
+                SupportedModalities mods = info.inputModalities();
+                if (mods != null) {
+                    modelHasVision = mods.getVision();
+                }
+                int mc = info.maxContextTokens();
+                if (mc > 0) {
+                    modelMaxCtx = Math.min(8192, mc);
+                }
+                List<BackendType> tb = info.supportedBackends(Modality.TEXT);
+                if (tb != null) textBackends.addAll(tb);
+                if (modelHasVision) {
+                    List<BackendType> vb = info.supportedBackends(Modality.VISION);
+                    if (vb != null) visionBackends.addAll(vb);
+                }
+                try {
+                    npuBrand = info.npuBrand(Modality.TEXT);
+                } catch (Throwable ignored) {}
+
+                if (info instanceof ModelInfo.Llm) {
+                    ModelInfo.Llm llmInfo = (ModelInfo.Llm) info;
+                    try { modelSupportsSpec = llmInfo.hasSpeculativeDecodingSupport(); } catch (Throwable ignored) {}
+                    try { modelSupportsThink = llmInfo.supportsThinking(); } catch (Throwable ignored) {}
+                }
+            } catch (Throwable ignored) {
+                // 舊版 .task 或無法讀 ModelInfo 時仍繼續嘗試常規後端清單
+            }
+
+            // 2. 組合後端嘗試順序
+            List<BackendType> candidates = new ArrayList<>();
+            boolean lowerNpuHint = modelFile.getName().toLowerCase().contains("npu")
+                || modelFile.getName().toLowerCase().contains("mt6991")
+                || modelFile.getName().toLowerCase().contains("mediatek");
+
+            if (preferredBackend == BACKEND_CPU) {
+                candidates.add(BackendType.CPU);
+            } else if (preferredBackend == BACKEND_GPU) {
+                candidates.add(BackendType.GPU);
+                candidates.add(BackendType.CPU);
+            } else {
+                // BACKEND_AUTO：只要模型支援 NPU（或檔名帶 NPU/mt6991）就優先嘗試 MediaTek NPU！
+                boolean canTryNpu = textBackends.contains(BackendType.NPU) || lowerNpuHint;
+                if (canTryNpu) candidates.add(BackendType.NPU);
+                if (textBackends.isEmpty() || textBackends.contains(BackendType.GPU)) {
+                    candidates.add(BackendType.GPU);
+                }
+                if (textBackends.isEmpty() || textBackends.contains(BackendType.CPU)) {
+                    candidates.add(BackendType.CPU);
+                }
+                if (candidates.isEmpty()) {
+                    candidates.add(BackendType.GPU);
+                    candidates.add(BackendType.CPU);
+                }
+            }
+
+            int cpuThreads = Math.min(6, Math.max(4, Runtime.getRuntime().availableProcessors() / 2));
+            StringBuilder failLog = new StringBuilder();
+
+            for (BackendType bt : candidates) {
+                Backend mainBe = buildBackend(bt, nativeLibDir, cpuThreads);
+                Backend visBe = null;
+                if (modelHasVision) {
+                    visBe = pickVisionBackend(bt, visionBackends, nativeLibDir, cpuThreads);
+                }
+                SpeculativeDecodingConfig specCfg = null;
+                if (modelSupportsSpec && bt != BackendType.NPU) {
+                    specCfg = new SpeculativeDecodingConfig(SpeculativeDecodingMode.ADAPTIVE);
+                }
+
+                // 若開啟視覺失敗，則自動嘗試關閉視覺只載文字，避免整個模型不能用
+                boolean[] visionTries = modelHasVision ? new boolean[]{true, false} : new boolean[]{false};
+                for (boolean tryVis : visionTries) {
+                    Engine candidateEngine = null;
+                    try {
+                        EngineConfig cfg = new EngineConfig(
+                            modelPath,
+                            mainBe,
+                            tryVis ? visBe : null,
+                            null, // audioBackend 關閉省 RAM
+                            Integer.valueOf(modelMaxCtx),
+                            tryVis ? Integer.valueOf(2) : null,
+                            cacheDir.getAbsolutePath(),
+                            null,
+                            specCfg
+                        );
+                        candidateEngine = new Engine(cfg);
+                        candidateEngine.initialize();
+
+                        engine = candidateEngine;
+                        visionEnabled = tryVis;
+                        supportsThinking = modelSupportsThink;
+                        speculativeEnabled = (specCfg != null);
+                        maxContextTokens = modelMaxCtx;
+
+                        String tag;
+                        if (bt == BackendType.NPU) {
+                            tag = "LiteRT NPU" + (npuBrand == NpuBrand.MEDIATEK ? " (MTK)" : "");
+                        } else if (bt == BackendType.GPU) {
+                            tag = "LiteRT GPU";
+                        } else {
+                            tag = "LiteRT CPU";
+                        }
+                        if (speculativeEnabled) tag += "+Spec";
+                        activeBackendName = tag;
+
+                        if (failLog.length() > 0) {
+                            lastFallbackNote = failLog.toString().trim();
+                        }
+                        return visionEnabled;
+                    } catch (Throwable t) {
+                        if (candidateEngine != null) {
+                            try { candidateEngine.close(); } catch (Throwable ignored) {}
+                        }
+                        String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                        if (msg.length() > 140) msg = msg.substring(0, 140) + "…";
+                        failLog.append(bt.name()).append(tryVis ? "(視)" : "").append("失敗:").append(msg).append(" | ");
+                    }
+                }
+            }
+
+            lastError = "LiteRT-LM 所有後端均載入失敗：" + failLog.toString();
+            throw new IllegalStateException(lastError);
+        }
+    }
+
+    private static Backend buildBackend(BackendType bt, String nativeLibDir, int cpuThreads) {
+        if (bt == BackendType.NPU) {
+            return new Backend.NPU(nativeLibDir);
+        } else if (bt == BackendType.GPU) {
+            return new Backend.GPU();
+        } else {
+            return new Backend.CPU(Integer.valueOf(cpuThreads), null);
+        }
+    }
+
+    private static Backend pickVisionBackend(
+        BackendType mainType, List<BackendType> visionBackends, String nativeLibDir, int cpuThreads
+    ) {
+        // 混合管線：若主後端是 NPU，視覺優先匹配模型支援清單（Gemma 4 常見為文字 NPU + 視覺 GPU/CPU）
+        if (visionBackends != null && !visionBackends.isEmpty()) {
+            if (mainType == BackendType.NPU && visionBackends.contains(BackendType.NPU)) {
+                return new Backend.NPU(nativeLibDir);
+            }
+            if (visionBackends.contains(BackendType.GPU)) {
+                return new Backend.GPU();
+            }
+            if (visionBackends.contains(BackendType.CPU)) {
+                return new Backend.CPU(Integer.valueOf(cpuThreads), null);
+            }
+        }
+        return (mainType == BackendType.CPU)
+            ? new Backend.CPU(Integer.valueOf(cpuThreads), null)
+            : new Backend.GPU();
+    }
+
+    /**
+     * 執行單次推論（支援純文字與多模態截圖串流），介面與 VlmNativeEngine.infer 完全對齊。
+     */
+    public static String infer(
+        String systemPrompt,
+        String userPrompt,
+        WhyLLMAccessibilityService.ScreenFrame frame,
+        GenerationConfig cfg,
+        Qwen3NativeEngine.StreamCallback cb
+    ) {
+        Engine eng;
+        boolean hasVis;
+        boolean canThink;
+        synchronized (LOCK) {
+            eng = engine;
+            hasVis = visionEnabled;
+            canThink = supportsThinking;
+        }
+        if (eng == null || !eng.isInitialized()) {
+            lastError = "LiteRT-LM 模型尚未載入";
+            return "";
+        }
+        if (cfg == null) cfg = GenerationConfig.defaults();
+
+        int maxTok = Math.max(48, Math.min(cfg.nPredict, 1024));
+        int topK = Math.max(1, cfg.topK);
+        double topP = Math.max(0.05, Math.min(1.0, cfg.topP));
+        double temp = Math.max(0.0, Math.min(2.0, cfg.temperature));
+
+        Contents sysContents = (systemPrompt != null && !systemPrompt.trim().isEmpty())
+            ? Contents.Companion.of(systemPrompt)
+            : null;
+        SamplerConfig sampler = new SamplerConfig(topK, topP, temp, 0);
+        ThinkingConfig thinkCfg = canThink ? new ThinkingConfig(false) : null;
+
+        ConversationConfig convCfg = new ConversationConfig(
+            sysContents,
+            Collections.emptyList(),
+            Collections.emptyList(),
+            sampler,
+            false,
+            Collections.emptyList(),
+            Collections.emptyMap(),
+            null,
+            false,
+            Integer.valueOf(maxTok),
+            thinkCfg,
+            false,
+            null,
+            null,
+            null
+        );
+
+        Conversation conv = null;
+        try {
+            conv = eng.createConversation(convCfg);
+
+            List<Content> parts = new ArrayList<>();
+            if (frame != null && frame.rgb != null && hasVis) {
+                byte[] jpeg = encodeRgbToJpeg(frame.rgb, frame.width, frame.height, 85);
+                if (jpeg != null && jpeg.length > 0) {
+                    parts.add(new Content.ImageBytes(jpeg));
+                }
+            }
+            parts.add(new Content.Text(userPrompt != null ? userPrompt : ""));
+            Contents inputContents = Contents.Companion.of(parts);
+
+            StringBuilder full = new StringBuilder();
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<Throwable> errRef = new AtomicReference<>(null);
+            final Conversation activeConv = conv;
+
+            conv.sendMessageAsync(
+                inputContents,
+                new MessageCallback() {
+                    @Override
+                    public void onMessage(Message message) {
+                        if (message == null) return;
+                        String piece = extractText(message);
+                        if (piece.isEmpty()) return;
+                        full.append(piece);
+                        if (cb != null) {
+                            cb.onUpdate(full.toString());
+                        }
+                    }
+
+                    @Override
+                    public void onDone() {
+                        latch.countDown();
+                    }
+
+                    @Override
+                    public void onError(Throwable throwable) {
+                        errRef.set(throwable);
+                        latch.countDown();
+                    }
+                },
+                Collections.emptyMap(),
+                null,
+                null,
+                null,
+                Integer.valueOf(maxTok),
+                thinkCfg
+            );
+
+            boolean finished = latch.await(180, TimeUnit.SECONDS);
+            if (!finished) {
+                try { conv.cancelProcess(); } catch (Throwable ignored) {}
+                lastError = "LiteRT-LM 推論超時 (180s)";
+            }
+
+            try {
+                BenchmarkInfo bi = conv.getBenchmarkInfo();
+                if (bi != null) {
+                    lastBenchmarkSummary = String.format(
+                        java.util.Locale.US,
+                        "Prefill %.0f tok/s (%d tok) · Decode %.1f tok/s (%d tok) · TTFT %.2fs",
+                        bi.getLastPrefillTokensPerSecond(),
+                        bi.getLastPrefillTokenCount(),
+                        bi.getLastDecodeTokensPerSecond(),
+                        bi.getLastDecodeTokenCount(),
+                        bi.getTimeToFirstTokenInSecond()
+                    );
+                }
+            } catch (Throwable ignored) {}
+
+            Throwable err = errRef.get();
+            if (err != null && full.length() == 0) {
+                lastError = err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName();
+                return "";
+            }
+            return full.toString();
+        } catch (Throwable t) {
+            lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+            return "";
+        } finally {
+            if (conv != null) {
+                try { conv.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static String extractText(Message msg) {
+        if (msg == null) return "";
+        Contents contents = msg.getContents();
+        if (contents == null) return "";
+        List<Content> list = contents.getContents();
+        if (list == null || list.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (Content c : list) {
+            if (c instanceof Content.Text) {
+                String t = ((Content.Text) c).getText();
+                if (t != null) sb.append(t);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static byte[] encodeRgbToJpeg(byte[] rgb, int w, int h, int quality) {
+        if (rgb == null || w <= 0 || h <= 0 || rgb.length < w * h * 3) return null;
+        int[] pixels = new int[w * h];
+        for (int i = 0; i < pixels.length; i++) {
+            int r = rgb[i * 3] & 0xFF;
+            int g = rgb[i * 3 + 1] & 0xFF;
+            int b = rgb[i * 3 + 2] & 0xFF;
+            pixels[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+        }
+        Bitmap bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(24 * 1024);
+            bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos);
+            return baos.toByteArray();
+        } finally {
+            bmp.recycle();
+        }
+    }
+}
