@@ -161,11 +161,23 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
             }
             synchronized (this) {
                 if (demoActions.size() < 12) {
+                    // Chrome/WebView 長按圖片彈出選單不會觸發 TYPE_VIEW_LONG_CLICKED，若直接點到「下載圖片/保存圖片」自動補記前置「長按圖片」
+                    String lowDesc = desc.toLowerCase();
+                    if (et == AccessibilityEvent.TYPE_VIEW_CLICKED
+                        && (lowDesc.contains("下載圖片") || lowDesc.contains("下载图片")
+                            || lowDesc.contains("儲存圖片") || lowDesc.contains("保存图片")
+                            || lowDesc.contains("download image"))) {
+                        boolean hasLongPress = !demoActions.isEmpty()
+                            && demoActions.get(demoActions.size() - 1).startsWith("長按");
+                        if (!hasLongPress) {
+                            demoActions.add("長按圖片");
+                        }
+                    }
                     if (demoActions.isEmpty() || !demoActions.get(demoActions.size() - 1).equals(stepStr)) {
                         demoActions.add(stepStr);
                         if (hud != null) {
                             hud.updatePhase("⏸ 接管示範中（已學 " + demoActions.size() + " 步）",
-                                "小藍貓剛記下：" + stepStr + "\n做完點「▶ 繼續」我接著幹活！",
+                                "小藍貓剛記下：" + stepStr + "\n做完點「▶ 繼續」就會立刻寫進 SKILL！",
                                 AgentFloatingHud.Mood.PAUSED_TAKEOVER, false);
                         }
                     }
@@ -785,6 +797,75 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
             .addStroke(new GestureDescription.StrokeDescription(p, 0, 1100))
             .build();
         return dispatchGestureSync(gd, 2200);
+    }
+
+    /** 掃描所有非 whyllm 視窗（含 Chrome 長按彈窗），直接點擊包含任一關鍵字的真實按鈕，成功回傳命中的文字。 */
+    public String clickNodeContainingAny(String... keywords) {
+        if (keywords == null || keywords.length == 0) return null;
+        List<AccessibilityNodeInfo> roots = new ArrayList<>();
+        try {
+            List<AccessibilityWindowInfo> wins = getWindows();
+            if (wins != null) {
+                for (AccessibilityWindowInfo w : wins) {
+                    if (w == null) continue;
+                    AccessibilityNodeInfo r = w.getRoot();
+                    if (r == null) continue;
+                    CharSequence pkg = r.getPackageName();
+                    if (pkg != null && getPackageName().equals(pkg.toString())) continue;
+                    roots.add(r);
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (roots.isEmpty()) {
+            AccessibilityNodeInfo r = getRootInActiveWindow();
+            if (r != null) roots.add(r);
+        }
+        int[] sz = getRealScreenSize();
+        for (AccessibilityNodeInfo root : roots) {
+            AccessibilityNodeInfo hit = findNodeByKeywords(root, keywords, 0);
+            if (hit != null) {
+                String label = hit.getText() != null && hit.getText().length() > 0
+                    ? hit.getText().toString().trim()
+                    : (hit.getContentDescription() != null ? hit.getContentDescription().toString().trim() : keywords[0]);
+                // 1. 優先無障礙點擊節點或其可點擊父節點
+                AccessibilityNodeInfo cur = hit;
+                for (int up = 0; up < 4 && cur != null; up++) {
+                    if (cur.isClickable() && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        return label;
+                    }
+                    cur = cur.getParent();
+                }
+                // 2. 退而改用實體座標精準點擊
+                Rect rect = new Rect();
+                hit.getBoundsInScreen(rect);
+                if (rect.width() > 0 && rect.height() > 0) {
+                    int nx = Math.max(0, Math.min(1000, Math.round(rect.exactCenterX() * 1000f / sz[0])));
+                    int ny = Math.max(0, Math.min(1000, Math.round(rect.exactCenterY() * 1000f / sz[1])));
+                    if (performTapXY(nx, ny)) return label;
+                }
+            }
+        }
+        return null;
+    }
+
+    private AccessibilityNodeInfo findNodeByKeywords(AccessibilityNodeInfo node, String[] keywords, int depth) {
+        if (node == null || depth > 18) return null;
+        CharSequence t = node.getText();
+        CharSequence cd = node.getContentDescription();
+        String combined = ((t != null ? t.toString() : "") + " " + (cd != null ? cd.toString() : "")).trim().toLowerCase();
+        if (!combined.isEmpty()) {
+            for (String kw : keywords) {
+                if (kw != null && !kw.isEmpty() && combined.contains(kw.toLowerCase())) {
+                    return node;
+                }
+            }
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt; i++) {
+            AccessibilityNodeInfo found = findNodeByKeywords(node.getChild(i), keywords, depth + 1);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     /** 點擊座標 (normX, normY) 聚焦輸入框並注入文字。 */

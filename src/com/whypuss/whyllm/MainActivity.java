@@ -2944,7 +2944,57 @@ public class MainActivity extends Activity {
                         final int MAX_STEPS = 6;
                         String userMemCompact = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
 
-                        for (int step = 1; step <= MAX_STEPS; step++) {
+                        // ⚡ 確定性快路徑：若剛剛自動用 Chrome 開啟了 Google 圖片搜尋且任務要「下載/保存圖片」，直接用 5 秒手勢＋無障礙文字點擊完成，完全不必等模型慢吞吞猜座標！
+                        boolean launchedGoogleImage = launchRes[0] != null
+                            && "開啟網頁搜尋".equals(launchRes[0].tag)
+                            && (text.contains("圖") || text.contains("图") || text.contains("照片") || text.contains("相片"))
+                            && (text.contains("下載") || text.contains("下载") || text.contains("保存") || text.contains("相冊") || text.contains("相册"));
+                        if (launchedGoogleImage && !userStopped[0]) {
+                            WhyLLMAccessibilityService fastSvc = WhyLLMAccessibilityService.getInstance();
+                            if (fastSvc != null) {
+                                fastSvc.updateHud("⚡ 極速下載圖片中",
+                                    "正在 Chrome 圖片搜尋頁選圖並長按保存（約 5 秒）…",
+                                    AgentFloatingHud.Mood.ACTING, true);
+                                try { Thread.sleep(1600); } catch (InterruptedException ignored) {}
+                                if (!userStopped[0]) {
+                                    // 1. 點第一張縮圖進預覽
+                                    fastSvc.performTapXY(260, 420);
+                                    try { Thread.sleep(1200); } catch (InterruptedException ignored) {}
+                                }
+                                String clickedMenu = null;
+                                int[][] pressPoints = new int[][]{{500, 360}, {500, 480}};
+                                for (int pi = 0; pi < pressPoints.length && clickedMenu == null && !userStopped[0]; pi++) {
+                                    // 2. 長按預覽大圖叫出 Chrome 選單
+                                    fastSvc.performLongPressXY(pressPoints[pi][0], pressPoints[pi][1]);
+                                    try { Thread.sleep(700); } catch (InterruptedException ignored) {}
+                                    // 3. 精準點擊真實無障礙選單「下載圖片 / Download image」
+                                    clickedMenu = fastSvc.clickNodeContainingAny(
+                                        "下載圖片", "下载图片", "儲存圖片", "保存图片", "Download image", "下載"
+                                    );
+                                }
+                                if (clickedMenu != null) {
+                                    try { Thread.sleep(1200); } catch (InterruptedException ignored) {}
+                                    log.append("\n⚡ [極速路徑完成]：點開首張圖片 → 長按叫出選單 → 精準點擊「")
+                                       .append(clickedMenu).append("」（已開始下載至相冊！）");
+                                    wm.recordStep(1, "Chrome圖片極速下載", "tap(260,420) -> long_press(500,360) -> click(" + clickedMenu + ")", "已下載圖片", 100.0);
+                                    taskSucceeded = true;
+                                    finalDoneMsg = "已透過 Chrome Google 圖片搜尋並點擊「" + clickedMenu + "」";
+                                    AgentMemoryManager.upsertSkill(
+                                        MainActivity.this,
+                                        wm.activePackage.isEmpty() ? "com.android.chrome" : wm.activePackage,
+                                        "Chrome 搜圖下載",
+                                        "網上找圖片,下載圖片,Chrome,Google搜圖",
+                                        "1. Chrome 打開 Google 圖片搜尋\n2. 點第一張縮圖進預覽\n3. 長按大圖 → 點擊「" + clickedMenu + "」",
+                                        "勿在未長按前直接點擊選單座標",
+                                        true
+                                    );
+                                } else {
+                                    log.append("\n（極速下載未偵測到「下載圖片」彈窗，切回視覺代理繼續操作）");
+                                }
+                            }
+                        }
+
+                        for (int step = 1; step <= MAX_STEPS && !taskSucceeded; step++) {
                             // 若使用者按了「⏸ 接管」，暫停等待直到按「▶ 繼續」或「停止」
                             while (userPaused[0] && !userStopped[0]) {
                                 try { Thread.sleep(150); } catch (InterruptedException ignored) {}
@@ -2956,13 +3006,26 @@ public class MainActivity extends Activity {
                             WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
                             if (svc == null) break;
 
-                            // 收集主人剛才接管示範的動作（直接注入工作記憶＋事後寫入 SKILL.md！）
+                            // 收集主人剛才接管示範的動作（0 毫秒立刻寫進 SKILL.md，就算之後按停止也不會白教！）
                             List<String> recentDemos = svc.drainDemoActions();
                             if (!recentDemos.isEmpty()) {
                                 allHumanDemos.addAll(recentDemos);
                                 String demoJoined = String.join(" → ", recentDemos);
                                 log.append("\n[主人親手示範]：").append(demoJoined);
                                 wm.recordStep(step, "主人接管示範", "human_demo(" + demoJoined + ")", "主人已示範", 50.0);
+                                String skTitle = text.split("[，,。！？!?\\n]")[0];
+                                if (skTitle.length() > 14) skTitle = skTitle.substring(0, 14);
+                                AgentMemoryManager.SkillDoc instantSaved = AgentMemoryManager.upsertSkill(
+                                    MainActivity.this,
+                                    wm.activePackage.isEmpty() ? svc.getCurrentPackageName() : wm.activePackage,
+                                    skTitle,
+                                    skTitle,
+                                    "主人示範步驟：" + String.join(" → ", allHumanDemos),
+                                    "務必嚴格按照主人示範順序執行（含長按後再點選單）",
+                                    true
+                                );
+                                log.append("\n[已即時記進 SKILL]：").append(instantSaved.id).append(".md（✓")
+                                   .append(instantSaved.successCount).append("）");
                             }
 
                             final int curStep = step;
@@ -3207,8 +3270,22 @@ public class MainActivity extends Activity {
                         }
                         } // end else (interactive visual agent mode)
 
-                        // ==================== 任務後自動復盤 & 自己寫 SKILL.md（含主人接管示範！） ====================
-                        if ((!wm.executedActions.isEmpty() || !allHumanDemos.isEmpty()) && !userStopped[0]) {
+                        // ==================== 任務後自動復盤 & 自己寫 SKILL.md（主人示範即使按停止也保證存檔！） ====================
+                        if (userStopped[0] && !allHumanDemos.isEmpty()) {
+                            String skTitle = text.split("[，,。！？!?\\n]")[0];
+                            if (skTitle.length() > 14) skTitle = skTitle.substring(0, 14);
+                            AgentMemoryManager.SkillDoc saved = AgentMemoryManager.upsertSkill(
+                                MainActivity.this,
+                                wm.activePackage,
+                                skTitle,
+                                skTitle,
+                                "主人示範步驟：" + String.join(" → ", allHumanDemos),
+                                "按主人示範順序操作",
+                                true
+                            );
+                            log.append("\n[已保存主人示範技能] ").append(saved.id).append(".md");
+                        } else if (!wm.executedActions.isEmpty() && !userStopped[0]
+                                && !(taskSucceeded && finalDoneMsg.startsWith("已透過 Chrome Google"))) {
                             WhyLLMAccessibilityService refSvc = WhyLLMAccessibilityService.getInstance();
                             if (refSvc != null) {
                                 refSvc.updateHud("小藍貓寫筆記中", "正在復盤經驗並更新 SKILL.md…",
@@ -3329,6 +3406,14 @@ public class MainActivity extends Activity {
                 String umChat = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
                 if (!umChat.isEmpty()) {
                     sys = sys + "\n\n【使用者長期記憶】\n" + umChat;
+                }
+                List<AgentMemoryManager.SkillDoc> allSkills = AgentMemoryManager.listSkills(MainActivity.this);
+                if (!allSkills.isEmpty()) {
+                    StringBuilder skList = new StringBuilder("\n\n【我已學會的手機操作技能(SKILL.md)】\n");
+                    for (int si = 0; si < Math.min(6, allSkills.size()); si++) {
+                        skList.append("- ").append(allSkills.get(si).toCompactPrompt()).append("\n");
+                    }
+                    sys = sys + skList.toString();
                 }
                 String rawOut = activeAgentInfer(sys, text, null, cfgCopy, cb).trim();
                 double ms = (System.nanoTime() - t0) / 1e6;

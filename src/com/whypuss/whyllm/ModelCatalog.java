@@ -63,12 +63,22 @@ public class ModelCatalog {
     public static final List<Entry> BUILTIN_MODELS = Arrays.asList(
         new Entry(
             "gemma4_e2b_official",
-            "Gemma 4 E2B 官方全能版",
-            "支援看圖操作 App＋極速連刷總結，ML Drift GPU + Speculative 最高 50~90 tok/s",
+            "Gemma 4 E2B 官方極速 GPU 版（首推）",
+            "實測最快！ML Drift GPU + Speculative（50~90 tok/s），支援看圖操作＋200 條連刷總結",
             new String[]{"LiteRT-LM", "視覺", "GPU極速"},
             "litert-community/gemma-4-E2B-it-litert-lm",
             "gemma-4-E2B-it.litertlm",
             2482241536L,
+            null, 0L, false
+        ),
+        new Entry(
+            "gemma4_e2b_gpu_lite",
+            "Gemma 4 E2B 純 GPU 精簡版",
+            "體積更小（2.23 GB）專為行動 GPU 最佳化，文字與多模態回應極快",
+            new String[]{"LiteRT-LM", "視覺", "GPU極速"},
+            "litert-community/gemma-4-E2B-it-litert-lm",
+            "gemma-4-E2B-it-gpu.litertlm",
+            2340421632L,
             null, 0L, false
         ),
         new Entry(
@@ -80,16 +90,6 @@ public class ModelCatalog {
             "gemma-4-E2B-it-Uncensored-MAX.litertlm",
             2550041824L,
             null, 0L, true
-        ),
-        new Entry(
-            "gemma4_e2b_npu",
-            "Gemma 4 E2B 天璣 NPU 實驗版",
-            "實驗性機上編譯 NPU（看圖視覺會退回 CPU 較慢；日常看圖建議改載上方「官方全能版 GPU」）",
-            new String[]{"LiteRT-LM", "NPU實驗"},
-            "litert-community/gemma-4-E2B-it-litert-lm",
-            "gemma-4-E2B-it_NPU_Uncompiled.litertlm",
-            2614099968L,
-            null, 0L, false
         ),
         new Entry(
             "qwen35_4b_abliterated_vl",

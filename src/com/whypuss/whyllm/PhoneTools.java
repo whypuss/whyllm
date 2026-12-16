@@ -542,10 +542,12 @@ public class PhoneTools {
         if (wantsWeb) {
             boolean wantsImage = lowerText.contains("圖") || lowerText.contains("图")
                 || lowerText.contains("照片") || lowerText.contains("相片") || lowerText.contains("壁紙") || lowerText.contains("壁纸");
-            String kw = userText
+            // 只取第一句（避開後面「，我教過你了，但你還是不會」等吐槽污染搜尋關鍵字）
+            String firstClause = userText.split("[，,。！？!?\\n]")[0];
+            String kw = firstClause
                 .replaceAll("(幫我|帮我|請|请|去|在|從|从|網上|网上|上網|上网|打開|打开|瀏覽器|浏览器|搵|找|搜尋|搜索|一下|一張|一张|個|个|下載|下载|保存|存|到|去相冊|去相册|相冊|相册|圖片|图片)", " ")
                 .replaceAll("\\s+", " ").trim();
-            if (kw.isEmpty()) kw = wantsImage ? "高清圖片" : userText.trim();
+            if (kw.isEmpty()) kw = wantsImage ? "高清圖片" : firstClause.trim();
             try {
                 String encoded = Uri.encode(kw);
                 String url = wantsImage
