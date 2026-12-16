@@ -63,7 +63,8 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = 4096;
-    cparams.n_batch = 512;
+    cparams.n_batch = 2048;
+    cparams.n_ubatch = 2048;
     cparams.n_threads = nThreads > 0 ? nThreads : 6;
     cparams.n_threads_batch = cparams.n_threads;
 
@@ -175,7 +176,7 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
             return env->NewStringUTF("");
         }
 
-        int32_t eval_rc = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, 512, true, &n_past);
+        int32_t eval_rc = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, 2048, true, &n_past);
         mtmd_input_chunks_free(chunks);
         if (eval_rc != 0) {
             g_err = "mtmd_helper_eval_chunks 失敗 (" + std::to_string(eval_rc) + ")";
@@ -185,10 +186,16 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
         std::vector<llama_token> toks(full_prompt.size() + 32);
         int n_tok = llama_tokenize(vocab, full_prompt.c_str(), static_cast<int>(full_prompt.size()),
                                    toks.data(), static_cast<int>(toks.size()), true, true);
-        if (n_tok <= 0) return env->NewStringUTF("");
+        if (n_tok <= 0) {
+            g_err = "llama_tokenize 失敗";
+            return env->NewStringUTF("");
+        }
         toks.resize(n_tok);
         llama_batch batch = llama_batch_get_one(toks.data(), n_tok);
-        if (llama_decode(g_ctx, batch) != 0) return env->NewStringUTF("");
+        if (llama_decode(g_ctx, batch) != 0) {
+            g_err = "llama_decode (prompt) 失敗";
+            return env->NewStringUTF("");
+        }
         n_past = n_tok;
     }
 
@@ -203,6 +210,7 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
         llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
     }
 
+    llama_batch next_b = llama_batch_init(1, 0, 1);
     std::string out;
     int limit = maxTokens > 0 ? maxTokens : 128;
     for (int step = 0; step < limit; step++) {
@@ -218,11 +226,17 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
             }
         }
 
-        llama_batch next_b = llama_batch_get_one(&tok, 1);
+        next_b.n_tokens = 1;
+        next_b.token[0] = tok;
+        next_b.pos[0] = n_past;
+        next_b.n_seq_id[0] = 1;
+        next_b.seq_id[0][0] = 0;
+        next_b.logits[0] = 1;
         if (llama_decode(g_ctx, next_b) != 0) break;
         n_past++;
     }
 
+    llama_batch_free(next_b);
     llama_sampler_free(smpl);
     return env->NewStringUTF(out.c_str());
 }

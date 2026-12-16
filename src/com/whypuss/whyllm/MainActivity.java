@@ -1662,27 +1662,48 @@ public class MainActivity extends Activity {
                     if (!WhyLLMAccessibilityService.isRunning()) {
                         log.append("\n尚未開啟「無障礙操作」，請點右上角 ⋮ → 開啟無障礙操作，才能自動看圖點擊下一步。");
                     } else {
+                        GenerationConfig stepCfg = cfgCopy.copy();
+                        stepCfg.nPredict = 64;
+                        stepCfg.temperature = 0f;
                         StringBuilder historySteps = new StringBuilder();
                         for (int step = 1; step <= 8; step++) {
                             WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
                             if (svc == null) break;
-                            WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(448);
+                            final int curStep = step;
+                            final String capStatus = log + "\n步驟 " + curStep + "/8：正在記憶體截圖…";
+                            runOnUiThread(() -> {
+                                if (targetSession == activeSession) placeholder[0].setText(capStatus.trim());
+                            });
+
+                            WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(336);
                             if (frame == null) {
                                 log.append("\n無法擷取螢幕截圖（錯誤碼 ").append(svc.lastScreenshotError)
                                    .append("，請重新關閉再開啟無障礙服務「whyllm 手機自動操作」）");
                                 break;
                             }
 
-                            final int curStep = step;
-                            runOnUiThread(() -> Toast.makeText(MainActivity.this,
-                                "視覺代理步驟 " + curStep + "/8：正在看螢幕…", Toast.LENGTH_SHORT).show());
+                            final String thinkStatus = log + "\n步驟 " + curStep + "/8：截圖成功 (" + frame.width + "×" + frame.height + ")，Qwen3-VL 看圖中…";
+                            runOnUiThread(() -> {
+                                if (targetSession == activeSession) placeholder[0].setText(thinkStatus.trim());
+                                Toast.makeText(MainActivity.this,
+                                    "視覺代理 " + curStep + "/8：正在看螢幕…", Toast.LENGTH_SHORT).show();
+                            });
 
                             String stepPrompt = "使用者任務：" + text
                                 + (historySteps.length() > 0 ? ("\n已完成步驟：" + historySteps) : "")
                                 + "\n請觀察這張最新手機截圖，輸出下一步單一 <action>...</action> 指令。";
 
+                            long ts0 = System.nanoTime();
                             String out = VlmNativeEngine.infer(
-                                VlmNativeEngine.VISUAL_AGENT_SYSTEM_PROMPT, stepPrompt, frame, cfgCopy, null).trim();
+                                VlmNativeEngine.VISUAL_AGENT_SYSTEM_PROMPT, stepPrompt, frame, stepCfg, null).trim();
+                            double stepSec = (System.nanoTime() - ts0) / 1e9;
+                            if (out.isEmpty()) {
+                                String err = VlmNativeEngine.getLastError();
+                                log.append("\n步驟 ").append(step).append("：推論失敗（")
+                                   .append(err != null && !err.isEmpty() ? err : "無輸出").append("）");
+                                break;
+                            }
+
                             String act = extractXmlTag(out, "action");
                             if (act == null) {
                                 log.append("\n步驟 ").append(step).append("：").append(out);
@@ -1690,14 +1711,18 @@ public class MainActivity extends Activity {
                             }
 
                             String stepSummary = executeVisualAction(svc, act, collected);
-                            log.append("\n步驟 ").append(step).append("：").append(stepSummary);
+                            log.append(String.format("\n步驟 %d：%s（%.1f秒）", step, stepSummary, stepSec));
                             historySteps.append(act).append("; ");
 
                             final String toastTxt = "步驟 " + step + "：" + stepSummary;
-                            runOnUiThread(() -> Toast.makeText(MainActivity.this, toastTxt, Toast.LENGTH_SHORT).show());
+                            final String liveLog = log.toString().trim();
+                            runOnUiThread(() -> {
+                                if (targetSession == activeSession) placeholder[0].setText(liveLog);
+                                Toast.makeText(MainActivity.this, toastTxt, Toast.LENGTH_SHORT).show();
+                            });
 
                             if (act.startsWith("done(")) break;
-                            try { Thread.sleep(1800); } catch (InterruptedException ignored) {}
+                            try { Thread.sleep(1600); } catch (InterruptedException ignored) {}
                         }
                     }
 

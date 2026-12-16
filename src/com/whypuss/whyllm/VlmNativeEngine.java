@@ -69,6 +69,10 @@ public class VlmNativeEngine {
         return libLoaded && nativeHasVision();
     }
 
+    public static String getLastError() {
+        return libLoaded ? nativeLastError() : "未載入 libwhyllm_vlm.so";
+    }
+
     public static String infer(String systemPrompt, String userPrompt,
                                WhyLLMAccessibilityService.ScreenFrame frame,
                                GenerationConfig cfg,
