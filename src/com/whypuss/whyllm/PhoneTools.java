@@ -131,12 +131,18 @@ public class PhoneTools {
             if (!num.isEmpty()) return openDialer(ctx, num);
         }
 
-        // 12. 打開已安裝 App（例如：打開微信、打開相機、打開地圖）
-        if ((s.startsWith("打開") || s.startsWith("開啟") || lower.startsWith("open ")) && s.length() <= 24) {
-            String appName = s.replaceFirst("^(打開|開啟|[Oo]pen\\s+)", "").trim();
-            if (!appName.isEmpty()) {
-                ToolResult appRes = openAppByName(ctx, appName);
-                if (appRes != null) return appRes;
+        // 12. 僅在「單純打開 App」時才走 0 延遲捷徑；若帶有後續多步動作（下載/保存/刷/搜尋/點擊等）交給視覺 Agent 執行
+        if ((s.startsWith("打開") || s.startsWith("打开") || s.startsWith("開啟") || lower.startsWith("open ")) && s.length() <= 14) {
+            boolean hasFollowUpTask = s.contains("下載") || s.contains("下载") || s.contains("保存")
+                || s.contains("刷") || s.contains("蒐集") || s.contains("收集") || s.contains("點") || s.contains("点")
+                || s.contains("搜") || s.contains("找") || s.contains("看") || s.contains("去") || s.contains("然後") || s.contains("然后")
+                || s.contains("並") || s.contains("并") || s.contains("，") || s.contains(",");
+            if (!hasFollowUpTask) {
+                String appName = s.replaceFirst("^(打開|打开|開啟|[Oo]pen\\s+)", "").trim();
+                if (!appName.isEmpty() && appName.length() <= 8) {
+                    ToolResult appRes = openAppByName(ctx, appName, false);
+                    if (appRes != null) return appRes;
+                }
             }
         }
 
@@ -176,7 +182,7 @@ public class PhoneTools {
             case "open_settings":
                 return openSettings(ctx, args.length > 0 ? args[0] : "main");
             case "open_app":
-                return args.length > 0 ? openAppByName(ctx, args[0]) : null;
+                return args.length > 0 ? openAppByName(ctx, args[0], true) : null;
             case "web_search":
                 return args.length > 0 ? webSearch(ctx, args[0]) : null;
             case "open_url":
@@ -472,7 +478,7 @@ public class PhoneTools {
         {"设置", "com.android.settings", "設定"}
     };
 
-    private static ToolResult openAppByName(Context ctx, String target) {
+    private static ToolResult openAppByName(Context ctx, String target, boolean reportNotFound) {
         if (target == null) return null;
         PackageManager pm = ctx.getPackageManager();
         String needle = target.trim().toLowerCase(Locale.US);
@@ -509,7 +515,7 @@ public class PhoneTools {
                 }
             }
         }
-        return new ToolResult("找不到已安裝的 App：「" + target + "」", "手機工具 · 啟動失敗");
+        return reportNotFound ? new ToolResult("找不到已安裝的 App：「" + target + "」", "手機工具 · 啟動失敗") : null;
     }
 
     private static ToolResult webSearch(Context ctx, String query) {
