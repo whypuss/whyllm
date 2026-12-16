@@ -207,24 +207,38 @@ public class LiteRtEngine {
 
             for (BackendType bt : candidates) {
                 Backend mainBe = buildBackend(bt, nativeLibDir, cpuThreads);
-                Backend visBe = null;
-                if (modelHasVision) {
-                    visBe = pickVisionBackend(bt, visionBackends, nativeLibDir, cpuThreads);
-                }
                 SpeculativeDecodingConfig specCfg = null;
                 if (modelSupportsSpec && bt != BackendType.NPU) {
                     specCfg = new SpeculativeDecodingConfig(SpeculativeDecodingMode.ADAPTIVE);
                 }
 
-                // 若開啟視覺失敗，則自動嘗試關閉視覺只載文字，避免整個模型不能用
-                boolean[] visionTries = modelHasVision ? new boolean[]{true, false} : new boolean[]{false};
-                for (boolean tryVis : visionTries) {
+                // 針對視覺子模型建立多組候選後端（先試 GPU → 再試 CPU → 再試 NPU → 最後純文字保底），
+                // 並在 load() 內直接以 createConversation() 實測，避開 LiteRT-LM 延遲初始化 vision executor 才爆錯的坑！
+                List<BackendType> visTries = new ArrayList<>();
+                if (modelHasVision) {
+                    if (bt == BackendType.NPU) {
+                        // 混合管線：文字跑 NPU 890，視覺優先 GPU → CPU → NPU，再不行降純文字保住 NPU！
+                        if (visionBackends.isEmpty() || visionBackends.contains(BackendType.GPU)) visTries.add(BackendType.GPU);
+                        if (visionBackends.isEmpty() || visionBackends.contains(BackendType.CPU)) visTries.add(BackendType.CPU);
+                        if (visionBackends.contains(BackendType.NPU)) visTries.add(BackendType.NPU);
+                    } else if (bt == BackendType.GPU) {
+                        visTries.add(BackendType.GPU);
+                        visTries.add(BackendType.CPU);
+                    } else {
+                        visTries.add(BackendType.CPU);
+                    }
+                }
+                visTries.add(null); // 最後保底：純文字模式（保留 NPU/GPU 高速文字推論）
+
+                for (BackendType visBt : visTries) {
+                    boolean tryVis = (visBt != null);
+                    Backend visBe = tryVis ? buildBackend(visBt, nativeLibDir, cpuThreads) : null;
                     Engine candidateEngine = null;
                     try {
                         EngineConfig cfg = new EngineConfig(
                             modelPath,
                             mainBe,
-                            tryVis ? visBe : null,
+                            visBe,
                             null, // audioBackend 關閉省 RAM
                             Integer.valueOf(modelMaxCtx),
                             tryVis ? Integer.valueOf(2) : null,
@@ -234,6 +248,11 @@ public class LiteRtEngine {
                         );
                         candidateEngine = new Engine(cfg);
                         candidateEngine.initialize();
+
+                        // 關鍵探針：立刻觸發一次空 Conversation 建立，確保延遲載入的 vision_litert_compiled_model_executor 也能正常編譯！
+                        try (Conversation probe = candidateEngine.createConversation(new ConversationConfig())) {
+                            // probe ok
+                        }
 
                         engine = candidateEngine;
                         visionEnabled = tryVis;
@@ -249,6 +268,9 @@ public class LiteRtEngine {
                         } else {
                             tag = "LiteRT CPU";
                         }
+                        if (tryVis && visBt != bt) {
+                            tag += "+視" + visBt.name();
+                        }
                         if (speculativeEnabled) tag += "+Spec";
                         activeBackendName = tag;
 
@@ -262,7 +284,9 @@ public class LiteRtEngine {
                         }
                         String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
                         if (msg.length() > 140) msg = msg.substring(0, 140) + "…";
-                        failLog.append(bt.name()).append(tryVis ? "(視)" : "").append("失敗:").append(msg).append(" | ");
+                        failLog.append(bt.name())
+                            .append(tryVis ? ("+視" + visBt.name()) : "(純字)")
+                            .append("失敗:").append(msg).append(" | ");
                     }
                 }
             }
