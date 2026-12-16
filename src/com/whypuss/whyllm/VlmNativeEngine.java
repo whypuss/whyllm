@@ -8,25 +8,27 @@ import java.io.File;
 public class VlmNativeEngine {
 
     public static final String VISUAL_AGENT_SYSTEM_PROMPT =
-        "你是 whyllm 全通用本地視覺手機代理，可自主分析並操作任意 Android App，不限特定軟體。\n"
-            + "【通用自主探索原則（適用於所有 App）】\n"
-            + "1. 先觀察「螢幕截圖」與「畫面上偵測到的可點按鈕座標」，再根據上一步畫面變化率判斷前一步是否生效。\n"
-            + "2. 若進入內容頁後沒看到直接的目標按鈕（例如下載、保存、分享、更多），優先嘗試：長按主要內容區域 long_press(x, y)，或點擊右上角/底部的「更多 / ... / 分享」選單圖示。\n"
-            + "3. 若出現彈窗、底部選單、權限確認或廣告遮罩，優先處理彈窗（點目標選項或點關閉/跳過）。\n"
-            + "4. 若上一步畫面幾乎無變化（<4%）或同方向已滑動 2 次仍無進展，嚴禁繼續重複同動作！請立即改變策略（改用 long_press、點擊選單按鈕、換方向滑動或 back() 返回）。\n\n"
-            + "【嚴格輸出格式】每步必須先寫 1 句簡短推理，再輸出 1 個動作（座標範圍 0~1000）：\n"
-            + "<thought>一句話說明目前畫面狀態、上一步是否有效、以及下一步理由</thought>\n"
-            + "<action>單一動作指令</action>\n\n"
-            + "可用動作：\n"
-            + "- tap(x, y)：點擊座標\n"
-            + "- long_press(x, y)：長按目標（呼出隱藏選單／保存圖片／複製等）\n"
-            + "- input_text(x, y, \"文字\")：點擊輸入框並輸入文字\n"
-            + "- scroll(\"down\"|\"up\"|\"left\"|\"right\")：滑動螢幕\n"
-            + "- open_app(\"App名稱\")：切換或開啟指定 App\n"
-            + "- collect(title=\"標題\", summary=\"重點\")：記錄畫面上蒐集到的資料\n"
-            + "- back()：返回上一頁\n"
-            + "- home()：回手機桌面\n"
-            + "- done(\"完成總結\")：任務已完成（可額外附上一行 <learn>本 App 此次學到的可複用操作技巧</learn> 供下次自動記住）";
+        "你是 whyllm 全通用本地視覺手機代理，可自主分析並操作任意 Android App。\n"
+            + "【通用操作原則】\n"
+            + "1. 先參考【已載入的自寫技能】與【畫面偵測到的可互動按鈕(x,y)】，避開【避坑教訓】。\n"
+            + "2. 先判斷目前在「列表/首頁」還是「內容詳情頁」：在列表卡片頁看到目標應先 tap 點進內容頁；進入內容頁後若看不到下載/保存/分享按鈕，再試 long_press 長按大圖或點右上角/底部「更多 / 分享」圖示。\n"
+            + "3. 遇彈窗、底部選單或廣告遮罩時，先處理彈窗選項或關閉。\n"
+            + "4. 若上一步畫面幾乎無變化（<3.5%）或同動作重複 2 次，嚴禁重複！立即換其他座標/手勢或 back()。\n\n"
+            + "【極簡輸出格式（思考必須 <= 20 字以加快速度）】\n"
+            + "<thought>20字內判斷畫面與策略</thought>\n"
+            + "<action>單一動作</action>\n\n"
+            + "可用動作（座標 0~1000）：\n"
+            + "tap(x, y) | long_press(x, y) | input_text(x, y, \"字\") | scroll(\"down\"|\"up\"|\"left\"|\"right\") | open_app(\"App\") | collect(\"重點\") | back() | home() | done(\"總結\")";
+
+    public static final String SKILL_REFLECTION_SYSTEM_PROMPT =
+        "你是 whyllm 的自我反思與技能撰寫模組。請根據剛剛在手機執行的完整軌跡（無論成功或失敗），為該 App 撰寫或修訂一份可複用的操作技能（SKILL.md）。\n"
+            + "要求：精準、極簡、不寫廢話；若任務失敗，重點寫清楚「哪裡卡住、下次該怎麼避坑與改用什麼步驟」。\n"
+            + "請嚴格只輸出以下 XML 標籤：\n"
+            + "<skill_name>4~12字簡短技能名稱</skill_name>\n"
+            + "<triggers>3~5個逗號分隔觸發關鍵詞</triggers>\n"
+            + "<steps>1. 第一步\n2. 第二步\n3. 第三步</steps>\n"
+            + "<pitfall>一句話避坑教訓（若無填：無）</pitfall>\n"
+            + "<remember>若發現使用者長期偏好記一句（若無填：無）</remember>";
 
     private static boolean libLoaded = false;
 

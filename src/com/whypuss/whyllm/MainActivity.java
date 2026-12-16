@@ -142,6 +142,7 @@ public class MainActivity extends Activity {
             buildUI();
             setupLightSystemBars();
             loadBundledTokenizer();
+            AgentMemoryManager.migrateLegacyIfNeeded(this);
             loadChatHistoryFromDisk();
             ensureBundledModelInstalled();
             loadInitialModel();
@@ -599,6 +600,14 @@ public class MainActivity extends Activity {
             }
         ));
         drawerPanel.addView(makeDrawerNavItem(
+            new ChatNavIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
+            "記憶與技能",
+            () -> {
+                closeDrawer();
+                showAgentMemorySheet();
+            }
+        ));
+        drawerPanel.addView(makeDrawerNavItem(
             new GearIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
             "生成設定",
             () -> {
@@ -735,11 +744,11 @@ public class MainActivity extends Activity {
         ));
         card.addView(makePopupRow(
             new ChatNavIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
-            "自學經驗管理",
+            "記憶與技能",
             false,
             () -> {
                 popup.dismiss();
-                showSkillMemoryDialog();
+                showAgentMemorySheet();
             }
         ));
         card.addView(makePopupRow(
@@ -1463,17 +1472,259 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void showSkillMemoryDialog() {
-        String summary = AgentSkillMemory.getAllSummary(this);
-        new android.app.AlertDialog.Builder(this)
-            .setTitle("視覺代理自學經驗記憶")
-            .setMessage(summary)
-            .setPositiveButton("關閉", null)
-            .setNeutralButton("清除全部經驗", (d, w) -> {
-                AgentSkillMemory.clearAll(this);
-                Toast.makeText(this, "已清除全部自學經驗", Toast.LENGTH_SHORT).show();
-            })
-            .show();
+    /** 四層記憶與自寫 Skill 檢視／管理面板（Skills / 長期記憶 / 情節日誌）。 */
+    private void showAgentMemorySheet() {
+        final Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable sheetBg = new GradientDrawable();
+        sheetBg.setColor(Color.WHITE);
+        sheetBg.setCornerRadii(new float[]{dp(20), dp(20), dp(20), dp(20), 0, 0, 0, 0});
+        sheet.setBackground(sheetBg);
+
+        // 頂部拖曳條
+        View handle = new View(this);
+        GradientDrawable handleBg = new GradientDrawable();
+        handleBg.setColor(Color.parseColor("#D1D5DB"));
+        handleBg.setCornerRadius(dp(3));
+        handle.setBackground(handleBg);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(dp(40), dp(4));
+        hLp.gravity = Gravity.CENTER_HORIZONTAL;
+        hLp.topMargin = dp(10);
+        hLp.bottomMargin = dp(6);
+        sheet.addView(handle, hLp);
+
+        // 標題列
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(20), dp(6), dp(14), dp(10));
+
+        TextView title = new TextView(this);
+        title.setText("Agent 記憶與自寫技能");
+        title.setTextColor(Color.parseColor("#111827"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(title);
+
+        TextView closeBtn = new TextView(this);
+        closeBtn.setText("✕");
+        closeBtn.setTextColor(Color.parseColor("#4B5563"));
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        closeBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+        closeBtn.setOnClickListener(v -> dlg.dismiss());
+        header.addView(closeBtn);
+        sheet.addView(header);
+
+        // 分頁切換列（Skills / 長期記憶 / 情節日誌）
+        LinearLayout tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        tabRow.setPadding(dp(16), 0, dp(16), dp(10));
+
+        final TextView[] tabs = new TextView[3];
+        String[] tabNames = {"技能 (SKILL)", "長期記憶", "任務日誌"};
+        final int[] activeTab = {0};
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ));
+        LinearLayout contentBox = new LinearLayout(this);
+        contentBox.setOrientation(LinearLayout.VERTICAL);
+        contentBox.setPadding(dp(16), dp(8), dp(16), dp(20));
+        scroll.addView(contentBox);
+
+        final Runnable[] renderTab = new Runnable[1];
+        renderTab[0] = () -> {
+            for (int i = 0; i < 3; i++) {
+                boolean sel = (i == activeTab[0]);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setCornerRadius(dp(16));
+                bg.setColor(sel ? Color.parseColor("#111827") : Color.parseColor("#F3F4F6"));
+                tabs[i].setBackground(bg);
+                tabs[i].setTextColor(sel ? Color.WHITE : Color.parseColor("#374151"));
+            }
+            contentBox.removeAllViews();
+
+            if (activeTab[0] == 0) {
+                // Layer 4: Procedural Skills (*.md)
+                List<AgentMemoryManager.SkillDoc> skills = AgentMemoryManager.listSkills(this);
+                if (skills.isEmpty()) {
+                    TextView empty = new TextView(this);
+                    empty.setText("目前尚未生成任何 SKILL.md。\n\n只要讓本地視覺代理執行任務（無論成功或失敗），任務結束後它就會自動復盤並在手機裡撰寫並持續迭代該 App 的 SKILL.md 技能檔。");
+                    empty.setTextColor(Color.parseColor("#6B7280"));
+                    empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                    empty.setPadding(dp(4), dp(16), dp(4), dp(16));
+                    contentBox.addView(empty);
+                } else {
+                    for (AgentMemoryManager.SkillDoc sk : skills) {
+                        LinearLayout card = new LinearLayout(this);
+                        card.setOrientation(LinearLayout.VERTICAL);
+                        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+                        GradientDrawable cbg = new GradientDrawable();
+                        cbg.setColor(Color.parseColor("#F9FAFB"));
+                        cbg.setCornerRadius(dp(14));
+                        cbg.setStroke(1, Color.parseColor("#E5E7EB"));
+                        card.setBackground(cbg);
+                        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                        clp.bottomMargin = dp(10);
+                        card.setLayoutParams(clp);
+
+                        TextView skTitle = new TextView(this);
+                        skTitle.setText(sk.name + "  （✓" + sk.successCount + " / ✗" + sk.failCount + "）");
+                        skTitle.setTextColor(Color.parseColor("#111827"));
+                        skTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                        skTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                        card.addView(skTitle);
+
+                        TextView skMeta = new TextView(this);
+                        skMeta.setText("App：" + sk.appPackage + " · 關鍵詞：" + (sk.triggers.isEmpty() ? "—" : sk.triggers));
+                        skMeta.setTextColor(Color.parseColor("#6B7280"));
+                        skMeta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                        skMeta.setPadding(0, dp(3), 0, dp(6));
+                        card.addView(skMeta);
+
+                        TextView skPrev = new TextView(this);
+                        skPrev.setText(sk.toCompactPrompt());
+                        skPrev.setTextColor(Color.parseColor("#374151"));
+                        skPrev.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                        card.addView(skPrev);
+
+                        card.setOnClickListener(v -> new android.app.AlertDialog.Builder(this)
+                            .setTitle(sk.id + ".md")
+                            .setMessage(sk.toMarkdown())
+                            .setPositiveButton("關閉", null)
+                            .setNegativeButton("刪除此技能", (d2, w2) -> {
+                                AgentMemoryManager.deleteSkill(this, sk.id);
+                                Toast.makeText(this, "已刪除技能：" + sk.name, Toast.LENGTH_SHORT).show();
+                                renderTab[0].run();
+                            })
+                            .show());
+                        contentBox.addView(card);
+                    }
+                }
+            } else if (activeTab[0] == 1) {
+                // Layer 3: Semantic / User Memory (USER_MEMORY.md)
+                LinearLayout addRow = new LinearLayout(this);
+                addRow.setOrientation(LinearLayout.HORIZONTAL);
+                addRow.setGravity(Gravity.CENTER_VERTICAL);
+                addRow.setPadding(0, 0, 0, dp(12));
+
+                EditText memEdit = new EditText(this);
+                memEdit.setHint("手動新增一條長期偏好（例如：優先下載靜態圖）");
+                memEdit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+                memEdit.setPadding(dp(12), dp(8), dp(12), dp(8));
+                GradientDrawable ebg = new GradientDrawable();
+                ebg.setColor(Color.parseColor("#F9FAFB"));
+                ebg.setCornerRadius(dp(10));
+                ebg.setStroke(1, Color.parseColor("#E5E7EB"));
+                memEdit.setBackground(ebg);
+                memEdit.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                addRow.addView(memEdit);
+
+                TextView addBtn = new TextView(this);
+                addBtn.setText("記住");
+                addBtn.setTextColor(Color.WHITE);
+                addBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                addBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+                GradientDrawable abg = new GradientDrawable();
+                abg.setColor(Color.parseColor("#111827"));
+                abg.setCornerRadius(dp(10));
+                addBtn.setBackground(abg);
+                LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                alp.leftMargin = dp(8);
+                addBtn.setLayoutParams(alp);
+                addBtn.setOnClickListener(v -> {
+                    String t = memEdit.getText().toString().trim();
+                    if (!t.isEmpty()) {
+                        AgentMemoryManager.appendUserMemory(this, t);
+                        renderTab[0].run();
+                    }
+                });
+                addRow.addView(addBtn);
+                contentBox.addView(addRow);
+
+                TextView memTv = new TextView(this);
+                String um = AgentMemoryManager.getUserMemory(this);
+                memTv.setText(um.isEmpty() ? "尚無長期偏好記憶。\n\n你可以在上方手動輸入，或對模型說「記住：…」，模型在事後復盤時也會自動補充。" : um);
+                memTv.setTextColor(Color.parseColor("#374151"));
+                memTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+                memTv.setTextIsSelectable(true);
+                contentBox.addView(memTv);
+            } else {
+                // Layer 2: Episodic Memory (episodes.jsonl)
+                TextView epTv = new TextView(this);
+                epTv.setText(AgentMemoryManager.getEpisodesReadable(this));
+                epTv.setTextColor(Color.parseColor("#374151"));
+                epTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                epTv.setTextIsSelectable(true);
+                contentBox.addView(epTv);
+            }
+        };
+
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            TextView tv = new TextView(this);
+            tv.setText(tabNames[i]);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            tv.setGravity(Gravity.CENTER);
+            tv.setPadding(dp(12), dp(8), dp(12), dp(8));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(8);
+            tv.setLayoutParams(lp);
+            tv.setOnClickListener(v -> {
+                activeTab[0] = idx;
+                renderTab[0].run();
+            });
+            tabs[i] = tv;
+            tabRow.addView(tv);
+        }
+        sheet.addView(tabRow);
+
+        View topDiv = new View(this);
+        topDiv.setBackgroundColor(Color.parseColor("#F1F3F5"));
+        sheet.addView(topDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+        sheet.addView(scroll);
+
+        View botDiv = new View(this);
+        botDiv.setBackgroundColor(Color.parseColor("#F1F3F5"));
+        sheet.addView(botDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setPadding(dp(20), dp(10), dp(20), dp(14));
+
+        TextView clearBtn = new TextView(this);
+        clearBtn.setText("清空當前分頁");
+        clearBtn.setTextColor(Color.parseColor("#DC2626"));
+        clearBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        clearBtn.setOnClickListener(v -> {
+            if (activeTab[0] == 0) AgentMemoryManager.clearAllSkills(this);
+            else if (activeTab[0] == 1) AgentMemoryManager.clearUserMemory(this);
+            else AgentMemoryManager.clearEpisodes(this);
+            Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show();
+            renderTab[0].run();
+        });
+        footer.addView(clearBtn);
+        sheet.addView(footer);
+
+        renderTab[0].run();
+        dlg.setContentView(sheet);
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int h = Math.round(getResources().getDisplayMetrics().heightPixels * 0.82f);
+            win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, h);
+            win.setGravity(Gravity.BOTTOM);
+            win.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+        }
+        dlg.show();
     }
 
     private void showModePickerDialog() {
@@ -1663,6 +1914,27 @@ public class MainActivity extends Activity {
 
             worker.execute(() -> {
                 long t0 = System.nanoTime();
+                // 支援直接對 Agent 下達「記住：...」指令寫入 Layer 3 長期記憶
+                if ((text.startsWith("記住") || text.startsWith("记住")) && text.length() > 3) {
+                    String fact = text.replaceFirst("^(記住|记住)[：:，,\\s]*", "").trim();
+                    if (!fact.isEmpty()) {
+                        AgentMemoryManager.appendUserMemory(MainActivity.this, fact);
+                        String ans = "已寫入長期記憶（USER_MEMORY.md）：\n• " + fact;
+                        String meta = "長期記憶 · Layer 3";
+                        runOnUiThread(() -> {
+                            targetSession.messages.add(new ChatMsg(false, ans, meta));
+                            saveChatHistoryToDisk();
+                            if (targetSession == activeSession) {
+                                placeholder[0].setText(ans);
+                                placeholder[1].setText(meta);
+                                placeholder[1].setVisibility(View.VISIBLE);
+                                scrollToBottom();
+                            }
+                        });
+                        return;
+                    }
+                }
+
                 boolean wantsVisualAgent = text.contains("打開") || text.contains("打开") || text.contains("刷")
                     || text.contains("下載") || text.contains("下载") || text.contains("保存")
                     || text.contains("蒐集") || text.contains("收集") || text.contains("幫我") || text.contains("帮我")
@@ -1670,9 +1942,11 @@ public class MainActivity extends Activity {
 
                 if (wantsVisualAgent && VlmNativeEngine.hasVision()) {
                     StringBuilder log = new StringBuilder();
-                    StringBuilder collected = new StringBuilder();
+                    AgentMemoryManager.WorkingMemory wm = new AgentMemoryManager.WorkingMemory(text);
+                    boolean taskSucceeded = false;
+                    String finalDoneMsg = "";
 
-                    // 1. 動態掃描手機全部已安裝 App（不寫死任何清單），若任務提到某 App 就先啟動
+                    // 1. 動態掃描手機全部已安裝 App（零寫死），若任務提到某 App 就先全螢幕啟動
                     final PhoneTools.ToolResult[] launchRes = new PhoneTools.ToolResult[1];
                     runOnUiThread(() -> launchRes[0] = PhoneTools.tryLaunchMentionedApp(MainActivity.this, text));
                     try { Thread.sleep(2200); } catch (InterruptedException ignored) {}
@@ -1684,23 +1958,17 @@ public class MainActivity extends Activity {
                         log.append("\n尚未開啟「無障礙操作」，請點右上角 ⋮ → 開啟無障礙操作，才能自動看圖點擊下一步。");
                     } else {
                         GenerationConfig stepCfg = cfgCopy.copy();
-                        stepCfg.nPredict = 140;
+                        stepCfg.nPredict = 84;
                         stepCfg.temperature = 0f;
 
                         final int MAX_STEPS = 10;
-                        StringBuilder historySteps = new StringBuilder();
-                        List<String> executedActions = new ArrayList<>();
-                        byte[] prevThumb = null;
-                        String prevActionKey = "";
-                        int repeatCount = 0;
-                        int stagnantCount = 0;
-                        String lastActivePkg = "unknown";
+                        String userMemCompact = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
 
                         for (int step = 1; step <= MAX_STEPS; step++) {
                             WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
                             if (svc == null) break;
                             final int curStep = step;
-                            final String capStatus = log + "\n步驟 " + curStep + "/" + MAX_STEPS + "：正在觀察畫面…";
+                            final String capStatus = log + "\n步驟 " + curStep + "/" + MAX_STEPS + "：觀察畫面與檢索記憶…";
                             runOnUiThread(() -> {
                                 if (targetSession == activeSession) placeholder[0].setText(capStatus.trim());
                             });
@@ -1712,52 +1980,68 @@ public class MainActivity extends Activity {
                                 break;
                             }
 
-                            // 通用演算法：偵測目前前景 App 包名、可點按鈕提示、以及與上一步截圖的像素變化率
+                            // 混合感知：前景包名 + 可點按鈕座標 + 像素變化率
                             String curPkg = svc.getCurrentPackageName();
                             if (!"unknown".equals(curPkg) && !curPkg.equals(getPackageName())) {
-                                lastActivePkg = curPkg;
+                                wm.activePackage = curPkg;
                             }
                             String uiHints = svc.dumpCompactUiHints(16);
-                            double diffPct = WhyLLMAccessibilityService.ScreenFrame.diffPercent(prevThumb, frame.thumb);
-                            if (prevThumb != null) {
-                                if (diffPct < 3.5) stagnantCount++;
-                                else stagnantCount = 0;
+                            double diffPct = WhyLLMAccessibilityService.ScreenFrame.diffPercent(wm.prevThumb, frame.thumb);
+                            if (wm.prevThumb != null) {
+                                if (diffPct < 3.5) wm.stagnantCount++;
+                                else wm.stagnantCount = 0;
                             }
-                            prevThumb = frame.thumb;
+                            wm.prevThumb = frame.thumb;
 
-                            // 讀取模型過去在本 App 自學到的經驗（開箱為空，零寫死）
-                            String learnedHints = AgentSkillMemory.getHintsForPackage(MainActivity.this, lastActivePkg);
+                            // 檢索 Layer 4 自寫技能庫 + Layer 2 同 App 情節記憶
+                            List<AgentMemoryManager.SkillDoc> matchedSkills =
+                                AgentMemoryManager.retrieveSkills(MainActivity.this, wm.activePackage, text, 2);
+                            if (!matchedSkills.isEmpty() && wm.matchedSkillId == null) {
+                                wm.matchedSkillId = matchedSkills.get(0).id;
+                                log.append("\n[已載入自寫技能]：").append(matchedSkills.get(0).name)
+                                   .append("（✓").append(matchedSkills.get(0).successCount)
+                                   .append("/✗").append(matchedSkills.get(0).failCount).append("）");
+                            }
+                            String recentEp = AgentMemoryManager.getRecentEpisodesForApp(MainActivity.this, wm.activePackage, 2);
 
-                            final String thinkStatus = log + "\n步驟 " + curStep + "/" + MAX_STEPS + "：Qwen3-VL 自主思考中…";
+                            final String thinkStatus = log + "\n步驟 " + curStep + "/" + MAX_STEPS + "：Qwen3-VL 思考中…";
                             runOnUiThread(() -> {
                                 if (targetSession == activeSession) placeholder[0].setText(thinkStatus.trim());
                                 Toast.makeText(MainActivity.this,
                                     "視覺代理 " + curStep + "/" + MAX_STEPS + "：分析畫面中…", Toast.LENGTH_SHORT).show();
                             });
 
+                            // 組裝四層記憶上下文（精簡控制 token 數以維持速度）
                             StringBuilder sp = new StringBuilder();
-                            sp.append("使用者任務：").append(text).append("\n");
-                            sp.append("目前前景 App：").append(curPkg).append("\n");
-                            if (!learnedHints.isEmpty()) {
-                                sp.append("【過去在此 App 自學成功的經驗】\n").append(learnedHints).append("\n");
+                            sp.append("任務：").append(text).append("\n");
+                            sp.append("前景 App：").append(curPkg).append("\n");
+                            if (curPkg.equals(getPackageName())) {
+                                sp.append("（注意：目前前景是 whyllm 自身，目標 App 可能被切走或在懸浮小窗，請用 open_app 切回全螢幕目標 App）\n");
+                            }
+                            if (!userMemCompact.isEmpty()) {
+                                sp.append("【長期偏好】").append(userMemCompact).append("\n");
+                            }
+                            if (!matchedSkills.isEmpty()) {
+                                sp.append("【已載入的自寫技能(SKILL.md)】\n");
+                                for (AgentMemoryManager.SkillDoc sk : matchedSkills) {
+                                    sp.append(sk.toCompactPrompt()).append("\n");
+                                }
+                            } else if (!recentEp.isEmpty()) {
+                                sp.append("【本 App 近期情節記憶】\n").append(recentEp).append("\n");
                             }
                             if (!uiHints.isEmpty()) {
-                                sp.append("【畫面偵測到的可互動按鈕(x,y)】\n").append(uiHints).append("\n");
+                                sp.append("【畫面可互動按鈕(x,y)】").append(uiHints).append("\n");
                             }
-                            if (historySteps.length() > 0) {
-                                sp.append("【已執行軌跡】\n").append(historySteps);
-                                sp.append(String.format("【上一步效果】畫面變化 %.1f%%", diffPct));
-                                if (diffPct < 3.5) {
-                                    sp.append("（畫面幾乎無變化，上一步可能未生效！）");
-                                } else {
-                                    sp.append("（畫面已更新）");
-                                }
-                                sp.append("\n");
+                            String recentWin = wm.renderRecentWindow();
+                            if (!recentWin.isEmpty()) {
+                                sp.append("【工作記憶(近期步驟)】\n").append(recentWin).append("\n");
+                                sp.append(String.format("上一步畫面變化：%.1f%%%s\n", diffPct,
+                                    diffPct < 3.5 ? "（無變化！）" : "（已更新）"));
                             }
-                            if (repeatCount >= 2 || stagnantCount >= 2) {
-                                sp.append("【系統演算法警告】偵測到重複動作或畫面停滯！嚴禁再重複相同操作（尤其不要繼續同方向滑動）。請在 <thought> 重新檢視畫面並切換策略（例如 long_press 長按主要內容、點擊上方/底部選單按鈕、或 back() 返回）。\n");
+                            if (wm.repeatCount >= 2 || wm.stagnantCount >= 2) {
+                                sp.append("【系統警告】已重複動作或畫面停滯！禁止重複上一步，請立即換手勢/按鈕座標或 back()。\n");
                             }
-                            sp.append("請先輸出 <thought>...</thought> 分析目前狀態與策略，再輸出單一 <action>...</action>。");
+                            sp.append("請輸出 <thought>20字內判斷</thought> 與單一 <action>...</action>。");
 
                             long ts0 = System.nanoTime();
                             String out = VlmNativeEngine.infer(
@@ -1772,25 +2056,22 @@ public class MainActivity extends Activity {
 
                             String thought = extractXmlTag(out, "thought");
                             String act = extractXmlTag(out, "action");
-                            String learn = extractXmlTag(out, "learn");
                             if (act == null) {
                                 log.append("\n步驟 ").append(step).append("：").append(out);
                                 break;
                             }
 
-                            // 追蹤動作重複度（不寫死任何 App，純比對動作類型）
                             String actionKey = act.toLowerCase().replaceAll("\\s+", "");
                             if (actionKey.startsWith("scroll(")) actionKey = actionKey.contains("up") ? "scroll_up" : "scroll_down";
-                            if (actionKey.equals(prevActionKey)) repeatCount++;
-                            else { repeatCount = 1; prevActionKey = actionKey; }
+                            if (actionKey.equals(wm.prevActionKey)) wm.repeatCount++;
+                            else { wm.repeatCount = 1; wm.prevActionKey = actionKey; }
 
-                            String stepSummary = executeVisualAction(svc, act, collected);
-                            executedActions.add(act);
+                            String stepSummary = executeVisualAction(svc, act, wm.collectedNotes);
+                            wm.recordStep(step, thought, act, stepSummary, diffPct);
                             if (thought != null && !thought.isEmpty()) {
                                 log.append(String.format("\n步驟 %d [思考]：%s", step, thought));
                             }
                             log.append(String.format("\n步驟 %d [執行]：%s（%.1f秒）", step, stepSummary, stepSec));
-                            historySteps.append(step).append(". ").append(act).append(" -> ").append(stepSummary).append("\n");
 
                             final String toastTxt = "步驟 " + step + "：" + stepSummary;
                             final String liveLog = log.toString().trim();
@@ -1800,22 +2081,85 @@ public class MainActivity extends Activity {
                             });
 
                             if (act.trim().toLowerCase().startsWith("done(")) {
-                                // 自動沉澱本次成功經驗進本地記憶庫（下次進入同 App 直接變聰明）
-                                String lessonToSave = (learn != null && !learn.isEmpty())
-                                    ? learn
-                                    : buildAutoLesson(text, executedActions);
-                                if (lessonToSave != null && !lessonToSave.isEmpty() && executedActions.size() >= 2) {
-                                    AgentSkillMemory.addLesson(MainActivity.this, lastActivePkg, lessonToSave);
-                                    log.append("\n[已自動學習並記住本 App 經驗]：").append(lessonToSave);
-                                }
+                                taskSucceeded = true;
+                                finalDoneMsg = stepSummary;
                                 break;
                             }
                             try { Thread.sleep(1600); } catch (InterruptedException ignored) {}
                         }
+
+                        // ==================== 任務後自動復盤 & 自己寫 SKILL.md（成功與失敗都學！） ====================
+                        if (!wm.executedActions.isEmpty()) {
+                            final String refStatus = log + "\n[事後復盤] 正在總結本次經驗並撰寫 SKILL.md…";
+                            runOnUiThread(() -> {
+                                if (targetSession == activeSession) placeholder[0].setText(refStatus.trim());
+                            });
+
+                            List<AgentMemoryManager.SkillDoc> existingSkills =
+                                AgentMemoryManager.retrieveSkills(MainActivity.this, wm.activePackage, text, 1);
+                            StringBuilder rp = new StringBuilder();
+                            rp.append("目標 App：").append(wm.activePackage).append("\n");
+                            rp.append("使用者任務：").append(text).append("\n");
+                            rp.append("任務結果：").append(taskSucceeded ? ("成功：" + finalDoneMsg) : "未完成（達到步數上限或中斷）").append("\n");
+                            if (!existingSkills.isEmpty()) {
+                                rp.append("既有技能參考：\n").append(existingSkills.get(0).toCompactPrompt()).append("\n");
+                            }
+                            rp.append("完整執行軌跡：\n").append(wm.renderFullTrajectory()).append("\n");
+                            if (!wm.failedMoves.isEmpty()) {
+                                rp.append("無效動作觀察：").append(wm.failedMoves).append("\n");
+                            }
+                            rp.append("請復盤並撰寫更新此 App 的 SKILL.md。");
+
+                            GenerationConfig refCfg = cfgCopy.copy();
+                            refCfg.nPredict = 220;
+                            refCfg.temperature = 0f;
+                            String refOut = VlmNativeEngine.infer(
+                                VlmNativeEngine.SKILL_REFLECTION_SYSTEM_PROMPT, rp.toString(), null, refCfg, null).trim();
+
+                            String skName = extractXmlTag(refOut, "skill_name");
+                            String skTriggers = extractXmlTag(refOut, "triggers");
+                            String skSteps = extractXmlTag(refOut, "steps");
+                            String skPitfall = extractXmlTag(refOut, "pitfall");
+                            String skRemember = extractXmlTag(refOut, "remember");
+
+                            if (skName == null || skName.isEmpty()) {
+                                skName = text.length() > 12 ? text.substring(0, 12) : text;
+                            }
+                            if (skSteps == null || skSteps.isEmpty()) {
+                                skSteps = buildAutoLesson(text, wm.executedActions);
+                            }
+
+                            AgentMemoryManager.SkillDoc saved = AgentMemoryManager.upsertSkill(
+                                MainActivity.this, wm.activePackage, skName,
+                                skTriggers != null ? skTriggers : text,
+                                skSteps, skPitfall, taskSucceeded);
+
+                            String epLesson = (skPitfall != null && !skPitfall.isEmpty() && !"無".equals(skPitfall))
+                                ? ("避坑：" + skPitfall)
+                                : ("技能：" + saved.name);
+                            AgentMemoryManager.recordEpisode(
+                                MainActivity.this, wm.activePackage, text, taskSucceeded,
+                                wm.executedActions.size(),
+                                taskSucceeded ? finalDoneMsg : "未完成", epLesson);
+
+                            if (skRemember != null && !skRemember.isEmpty()
+                                && !"無".equals(skRemember) && !"暫無".equals(skRemember)) {
+                                AgentMemoryManager.appendUserMemory(MainActivity.this, skRemember);
+                                log.append("\n[寫入長期記憶]：").append(skRemember);
+                            }
+
+                            log.append("\n\n[自寫技能已更新] ").append(saved.id).append(".md")
+                               .append("（").append(saved.name)
+                               .append(" · ✓").append(saved.successCount)
+                               .append("/✗").append(saved.failCount).append("）");
+                            if (skPitfall != null && !skPitfall.isEmpty() && !"無".equals(skPitfall)) {
+                                log.append("\n[避坑紀錄]：").append(skPitfall);
+                            }
+                        }
                     }
 
-                    if (collected.length() > 0) {
-                        log.append("\n\n【已蒐集資料】\n").append(collected);
+                    if (wm.collectedNotes.length() > 0) {
+                        log.append("\n\n【已蒐集資料】\n").append(wm.collectedNotes);
                     }
                     double ms = (System.nanoTime() - t0) / 1e6;
                     String finalAns = log.length() > 0 ? log.toString().trim() : "視覺代理執行完成";
@@ -1833,7 +2177,7 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                // 純文字對話模式（即時串流 + 自動執行模型輸出的 <tool>...</tool> 指令）
+                // 純文字對話模式（注入 Layer 3 長期記憶 + 即時串流 + 自動執行 <tool>）
                 Qwen3NativeEngine.StreamCallback cb = partial -> runOnUiThread(() -> {
                     if (targetSession == activeSession && partial != null && !partial.isEmpty()) {
                         placeholder[0].setText(partial);
@@ -1841,6 +2185,10 @@ public class MainActivity extends Activity {
                     }
                 });
                 String sys = Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex];
+                String umChat = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
+                if (!umChat.isEmpty()) {
+                    sys = sys + "\n\n【使用者長期記憶】\n" + umChat;
+                }
                 String rawOut = VlmNativeEngine.infer(sys, text, null, cfgCopy, cb).trim();
                 double ms = (System.nanoTime() - t0) / 1e6;
 
