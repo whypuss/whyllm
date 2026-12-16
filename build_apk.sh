@@ -69,6 +69,7 @@ javac --release 11 -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" \
   "$APP_DIR/src/com/whypuss/whyllm/Tokenizer2048.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MathSandbox.java" \
   "$APP_DIR/src/com/whypuss/whyllm/WhyLLMAccessibilityService.java" \
+  "$APP_DIR/src/com/whypuss/whyllm/AgentFloatingHud.java" \
   "$APP_DIR/src/com/whypuss/whyllm/AgentKeepAliveService.java" \
   "$APP_DIR/src/com/whypuss/whyllm/AgentMemoryManager.java" \
   "$APP_DIR/src/com/whypuss/whyllm/PhoneTools.java" \

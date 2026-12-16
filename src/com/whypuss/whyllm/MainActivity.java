@@ -1958,6 +1958,12 @@ public class MainActivity extends Activity {
                     if (!WhyLLMAccessibilityService.isRunning()) {
                         log.append("\n尚未開啟「無障礙操作」，請點右上角 ⋮ → 開啟無障礙操作，才能自動看圖點擊下一步。");
                     } else {
+                        final boolean[] userStopped = {false};
+                        WhyLLMAccessibilityService initSvc = WhyLLMAccessibilityService.getInstance();
+                        if (initSvc != null) {
+                            initSvc.showHud("whyllm 準備中", () -> userStopped[0] = true);
+                        }
+
                         // 任務期間保持螢幕常亮，徹底防止長任務跑到一半自動息屏鎖屏（com.android.systemui）
                         PowerManager.WakeLock wakeLock = null;
                         try {
@@ -1980,10 +1986,15 @@ public class MainActivity extends Activity {
                         String userMemCompact = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
 
                         for (int step = 1; step <= MAX_STEPS; step++) {
+                            if (userStopped[0]) {
+                                log.append("\n[使用者已從浮窗手動停止任務]");
+                                break;
+                            }
                             WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
                             if (svc == null) break;
                             final int curStep = step;
                             final String capStatus = log + "\n步驟 " + curStep + "/" + MAX_STEPS + "：觀察畫面與檢索記憶…";
+                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 截圖中", "正在讀取畫面與按鈕座標…", true);
                             runOnUiThread(() -> {
                                 if (targetSession == activeSession) placeholder[0].setText(capStatus.trim());
                             });
@@ -2023,11 +2034,14 @@ public class MainActivity extends Activity {
                             }
                             String recentEp = AgentMemoryManager.getRecentEpisodesForApp(MainActivity.this, wm.activePackage, 2);
 
+                            String hudHint = !matchedSkills.isEmpty()
+                                ? ("已載入技能：" + matchedSkills.get(0).name + "\n目標：" + text)
+                                : ("正在看圖分析：" + text);
+                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 思考中", hudHint, true);
+
                             final String thinkStatus = log + "\n步驟 " + curStep + "/" + MAX_STEPS + "：Qwen3-VL 思考中…";
                             runOnUiThread(() -> {
                                 if (targetSession == activeSession) placeholder[0].setText(thinkStatus.trim());
-                                Toast.makeText(MainActivity.this,
-                                    "視覺代理 " + curStep + "/" + MAX_STEPS + "：分析畫面中…", Toast.LENGTH_SHORT).show();
                             });
 
                             // 組裝四層記憶上下文（精簡控制 token 數以維持速度）
@@ -2066,6 +2080,10 @@ public class MainActivity extends Activity {
                             String out = VlmNativeEngine.infer(
                                 VlmNativeEngine.VISUAL_AGENT_SYSTEM_PROMPT, sp.toString(), frame, stepCfg, null).trim();
                             double stepSec = (System.nanoTime() - ts0) / 1e9;
+                            if (userStopped[0]) {
+                                log.append("\n[使用者已從浮窗手動停止任務]");
+                                break;
+                            }
                             if (out.isEmpty()) {
                                 String err = VlmNativeEngine.getLastError();
                                 log.append("\n步驟 ").append(step).append("：推論失敗（")
@@ -2085,6 +2103,9 @@ public class MainActivity extends Activity {
                             if (actionKey.equals(wm.prevActionKey)) wm.repeatCount++;
                             else { wm.repeatCount = 1; wm.prevActionKey = actionKey; }
 
+                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 執行動作",
+                                (thought != null && !thought.isEmpty() ? ("思考：" + thought + "\n") : "") + "動作：" + act, false);
+
                             String stepSummary = executeVisualAction(svc, act, wm.collectedNotes);
                             wm.recordStep(step, thought, act, stepSummary, diffPct);
                             if (thought != null && !thought.isEmpty()) {
@@ -2092,11 +2113,13 @@ public class MainActivity extends Activity {
                             }
                             log.append(String.format("\n步驟 %d [執行]：%s（%.1f秒 · 變化%.0f%%）", step, stepSummary, stepSec, diffPct));
 
-                            final String toastTxt = "步驟 " + step + "：" + stepSummary;
+                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 完成",
+                                (thought != null && !thought.isEmpty() ? ("思考：" + thought + "\n") : "")
+                                + "已執行：" + stepSummary + String.format(" (%.1fs)", stepSec), false);
+
                             final String liveLog = log.toString().trim();
                             runOnUiThread(() -> {
                                 if (targetSession == activeSession) placeholder[0].setText(liveLog);
-                                Toast.makeText(MainActivity.this, toastTxt, Toast.LENGTH_SHORT).show();
                             });
 
                             if (act.trim().toLowerCase().startsWith("done(")) {
@@ -2104,11 +2127,17 @@ public class MainActivity extends Activity {
                                 finalDoneMsg = stepSummary;
                                 break;
                             }
-                            try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                            for (int w = 0; w < 15 && !userStopped[0]; w++) {
+                                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                            }
                         }
 
                         // ==================== 任務後自動復盤 & 自己寫 SKILL.md（成功與失敗都學！） ====================
-                        if (!wm.executedActions.isEmpty()) {
+                        if (!wm.executedActions.isEmpty() && !userStopped[0]) {
+                            WhyLLMAccessibilityService refSvc = WhyLLMAccessibilityService.getInstance();
+                            if (refSvc != null) {
+                                refSvc.updateHud("事後復盤 · 寫入技能", "正在自動總結經驗並撰寫 SKILL.md…", true);
+                            }
                             final String refStatus = log + "\n[事後復盤] 正在總結本次經驗並撰寫 SKILL.md…";
                             runOnUiThread(() -> {
                                 if (targetSession == activeSession) placeholder[0].setText(refStatus.trim());
@@ -2174,8 +2203,15 @@ public class MainActivity extends Activity {
                             if (skPitfall != null && !skPitfall.isEmpty() && !"無".equals(skPitfall)) {
                                 log.append("\n[避坑紀錄]：").append(skPitfall);
                             }
+                            if (refSvc != null) {
+                                refSvc.updateHud(taskSucceeded ? "✓ 任務完成" : "任務結束",
+                                    "已更新技能：" + saved.name + "（✓" + saved.successCount + "/✗" + saved.failCount + "）", false);
+                                try { Thread.sleep(2200); } catch (InterruptedException ignored) {}
+                            }
                         }
                         } finally {
+                            WhyLLMAccessibilityService endSvc = WhyLLMAccessibilityService.getInstance();
+                            if (endSvc != null) endSvc.dismissHud();
                             try {
                                 if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
                             } catch (Throwable ignored) {}

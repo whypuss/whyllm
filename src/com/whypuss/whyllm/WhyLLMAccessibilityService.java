@@ -36,6 +36,7 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
 
     private final List<Rect> cachedBounds = new ArrayList<>();
     private final List<String> cachedLabels = new ArrayList<>();
+    private AgentFloatingHud hud = null;
 
     public static boolean isRunning() {
         return instance != null;
@@ -55,6 +56,19 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        hud = new AgentFloatingHud(this);
+    }
+
+    public void showHud(String status, Runnable onStop) {
+        if (hud != null) hud.show(status, onStop);
+    }
+
+    public void updateHud(String status, String detail, boolean tickSeconds) {
+        if (hud != null) hud.updatePhase(status, detail, tickSeconds);
+    }
+
+    public void dismissHud() {
+        if (hud != null) hud.dismiss();
     }
 
     @Override
@@ -68,12 +82,14 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
 
     @Override
     public boolean onUnbind(Intent intent) {
+        if (hud != null) hud.dismiss();
         instance = null;
         return super.onUnbind(intent);
     }
 
     @Override
     public void onDestroy() {
+        if (hud != null) hud.dismiss();
         instance = null;
         super.onDestroy();
     }
@@ -367,6 +383,12 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
     /** 使用 Android 11+ takeScreenshot() 直接抓取截圖到記憶體並縮放成 RGB（不寫硬碟、用完立即 recycle）。 */
     public ScreenFrame captureScreenRgb(int maxWidth) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null;
+        // 截圖瞬間暫時隱藏浮窗，確保模型看到 100% 純淨目標 App 畫面
+        if (hud != null) {
+            hud.setTemporarilyHidden(true);
+            try { Thread.sleep(70); } catch (InterruptedException ignored) {}
+        }
+        try {
         for (int attempt = 0; attempt < 2; attempt++) {
             final ScreenFrame[] result = new ScreenFrame[1];
             final int[] errBox = new int[]{0};
@@ -430,14 +452,18 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
             break;
         }
         return null;
+        } finally {
+            if (hud != null) hud.setTemporarilyHidden(false);
+        }
     }
 
-    /** 座標範圍 0~1000 轉實體全螢幕像素並同步等待點擊完成。 */
+    /** 座標範圍 0~1000 轉實體全螢幕像素並同步等待點擊完成（同時在目標點閃現藍色光環）。 */
     public boolean performTapXY(int normX, int normY) {
         int[] sz = getRealScreenSize();
         int w = sz[0], h = sz[1];
         float cx = Math.max(1f, Math.min(w - 1f, normX * w / 1000f));
         float cy = Math.max(1f, Math.min(h - 1f, normY * h / 1000f));
+        if (hud != null) hud.flashTouchMarker(cx, cy, false);
         Path p = new Path();
         p.moveTo(cx, cy);
         p.lineTo(cx, Math.min(h - 1f, cy + 0.5f));
@@ -447,12 +473,13 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         return dispatchGestureSync(gd, 800);
     }
 
-    /** 座標範圍 0~1000 轉實體全螢幕像素並同步等待長按 1100ms 完成（相容圖片長按保存與各類自訂手勢元件）。 */
+    /** 座標範圍 0~1000 轉實體全螢幕像素並同步等待長按 1100ms 完成（同時在目標點閃現紅色光環）。 */
     public boolean performLongPressXY(int normX, int normY) {
         int[] sz = getRealScreenSize();
         int w = sz[0], h = sz[1];
         float cx = Math.max(1f, Math.min(w - 1f, normX * w / 1000f));
         float cy = Math.max(1f, Math.min(h - 1f, normY * h / 1000f));
+        if (hud != null) hud.flashTouchMarker(cx, cy, true);
         Path p = new Path();
         p.moveTo(cx, cy);
         p.lineTo(cx, Math.min(h - 1f, cy + 0.5f));
