@@ -549,16 +549,11 @@ public class PhoneTools {
             try {
                 String encoded = Uri.encode(kw);
                 String url = wantsImage
-                    ? ("https://www.bing.com/images/search?q=" + encoded)
-                    : ("https://www.bing.com/search?q=" + encoded);
-                Intent web = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                web.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ResolveInfo resolved = pm.resolveActivity(web, PackageManager.MATCH_DEFAULT_ONLY);
-                String browserPkg = (resolved != null && resolved.activityInfo != null)
-                    ? resolved.activityInfo.packageName : "";
-                ctx.startActivity(web);
+                    ? ("https://www.google.com/search?tbm=isch&q=" + encoded)
+                    : ("https://www.google.com/search?q=" + encoded);
+                String browserPkg = launchInChromeOrBrowser(ctx, url);
                 return new ToolResult(
-                    "已直接打開瀏覽器搜尋「" + kw + "」" + (wantsImage ? "（圖片）" : ""),
+                    "已用 Chrome 打開 Google 搜尋「" + kw + "」" + (wantsImage ? "（圖片）" : ""),
                     "開啟網頁搜尋",
                     browserPkg
                 );
@@ -608,11 +603,29 @@ public class PhoneTools {
         return reportNotFound ? new ToolResult("找不到已安裝的 App：「" + target + "」", "手機工具 · 啟動失敗") : null;
     }
 
+    private static String launchInChromeOrBrowser(Context ctx, String url) {
+        PackageManager pm = ctx.getPackageManager();
+        Intent chromeIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+        chromeIntent.setPackage("com.android.chrome");
+        chromeIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (chromeIntent.resolveActivity(pm) != null) {
+            ctx.startActivity(chromeIntent);
+            return "com.android.chrome";
+        }
+        Intent fallback = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+        fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ResolveInfo resolved = pm.resolveActivity(fallback, PackageManager.MATCH_DEFAULT_ONLY);
+        String pkg = (resolved != null && resolved.activityInfo != null)
+            ? resolved.activityInfo.packageName : "";
+        ctx.startActivity(fallback);
+        return pkg;
+    }
+
     private static ToolResult webSearch(Context ctx, String query) {
         try {
             String url = "https://www.google.com/search?q=" + Uri.encode(query);
-            ctx.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            return new ToolResult("已在瀏覽器搜尋：「" + query + "」", "手機工具 · 搜尋");
+            String pkg = launchInChromeOrBrowser(ctx, url);
+            return new ToolResult("已用 Chrome 打開 Google 搜尋：「" + query + "」", "手機工具 · 搜尋", pkg);
         } catch (Exception e) {
             return new ToolResult("無法開啟瀏覽器：" + e.getMessage(), "手機工具");
         }
