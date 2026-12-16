@@ -478,6 +478,53 @@ public class PhoneTools {
         {"设置", "com.android.settings", "設定"}
     };
 
+    /**
+     * 動態掃描手機上所有已安裝 App（不寫死清單！），若使用者句子提到某個已安裝 App（或中英文別名）就自動啟動並回傳結果。
+     */
+    public static ToolResult tryLaunchMentionedApp(Context ctx, String userText) {
+        if (userText == null || userText.trim().isEmpty()) return null;
+        String lowerText = userText.toLowerCase(Locale.US);
+        PackageManager pm = ctx.getPackageManager();
+
+        // 1. 先查簡繁／中英文別名表
+        for (String[] alias : APP_ALIASES) {
+            if (lowerText.contains(alias[0])) {
+                Intent direct = pm.getLaunchIntentForPackage(alias[1]);
+                if (direct != null) {
+                    direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(direct);
+                    return new ToolResult("已打開 " + alias[0], "啟動 App");
+                }
+            }
+        }
+
+        // 2. 動態比對手機上所有已安裝的桌面 App 名稱（挑名稱最長且長度 >= 2 的匹配，避免誤中單字）
+        Intent query = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> apps = pm.queryIntentActivities(query, 0);
+        ResolveInfo best = null;
+        int bestLen = 1;
+        String myPkg = ctx.getPackageName();
+        for (ResolveInfo ri : apps) {
+            String pkg = ri.activityInfo.packageName;
+            if (myPkg.equals(pkg)) continue;
+            String label = ri.loadLabel(pm).toString().trim();
+            if (label.length() <= bestLen) continue;
+            if (lowerText.contains(label.toLowerCase(Locale.US))) {
+                best = ri;
+                bestLen = label.length();
+            }
+        }
+        if (best != null) {
+            Intent launch = pm.getLaunchIntentForPackage(best.activityInfo.packageName);
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(launch);
+                return new ToolResult("已打開 " + best.loadLabel(pm), "啟動 App");
+            }
+        }
+        return null;
+    }
+
     private static ToolResult openAppByName(Context ctx, String target, boolean reportNotFound) {
         if (target == null) return null;
         PackageManager pm = ctx.getPackageManager();

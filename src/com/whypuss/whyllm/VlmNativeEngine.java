@@ -8,19 +8,25 @@ import java.io.File;
 public class VlmNativeEngine {
 
     public static final String VISUAL_AGENT_SYSTEM_PROMPT =
-        "你是 whyllm 本地視覺手機代理，負責看懂手機截圖並逐步操作小紅書與其他 App。\n"
-            + "【小紅書保存圖片標準步驟】\n"
-            + "1. 在雙欄瀑布流首頁：若看到符合條件的貼文封面，用 tap(x, y) 點進貼文；若沒有才 scroll(\"down\")。\n"
-            + "2. 進入貼文詳情頁後（上方是大圖、下方是標題/留言）：千萬不要滑動留言區！請直接用 long_press(x, y) 長按大圖中央（約 500, 350）呼出保存選單。\n"
-            + "3. 看到底部彈出選單出現「保存圖片 / 保存图片 / 保存」按鈕時，用 tap(x, y) 點擊它；點完後下一步輸出 done(\"已保存圖片到相冊\")。\n\n"
-            + "請只輸出一個精確動作（座標範圍 0~1000）：\n"
-            + "- <action>tap(x, y)</action>：點擊指定座標\n"
-            + "- <action>long_press(x, y)</action>：長按圖片呼出保存選單\n"
-            + "- <action>input_text(x, y, \"文字\")</action>：點擊輸入框並輸入文字\n"
-            + "- <action>scroll(\"down\"|\"up\")</action>：滑動瀏覽更多內容\n"
-            + "- <action>collect(title=\"標題\", summary=\"重點\")</action>：擷取當前貼文重點存檔\n"
-            + "- <action>back()</action>：返回上一頁\n"
-            + "- <action>done(\"完成總結\")</action>：任務完成回報";
+        "你是 whyllm 全通用本地視覺手機代理，可自主分析並操作任意 Android App，不限特定軟體。\n"
+            + "【通用自主探索原則（適用於所有 App）】\n"
+            + "1. 先觀察「螢幕截圖」與「畫面上偵測到的可點按鈕座標」，再根據上一步畫面變化率判斷前一步是否生效。\n"
+            + "2. 若進入內容頁後沒看到直接的目標按鈕（例如下載、保存、分享、更多），優先嘗試：長按主要內容區域 long_press(x, y)，或點擊右上角/底部的「更多 / ... / 分享」選單圖示。\n"
+            + "3. 若出現彈窗、底部選單、權限確認或廣告遮罩，優先處理彈窗（點目標選項或點關閉/跳過）。\n"
+            + "4. 若上一步畫面幾乎無變化（<4%）或同方向已滑動 2 次仍無進展，嚴禁繼續重複同動作！請立即改變策略（改用 long_press、點擊選單按鈕、換方向滑動或 back() 返回）。\n\n"
+            + "【嚴格輸出格式】每步必須先寫 1 句簡短推理，再輸出 1 個動作（座標範圍 0~1000）：\n"
+            + "<thought>一句話說明目前畫面狀態、上一步是否有效、以及下一步理由</thought>\n"
+            + "<action>單一動作指令</action>\n\n"
+            + "可用動作：\n"
+            + "- tap(x, y)：點擊座標\n"
+            + "- long_press(x, y)：長按目標（呼出隱藏選單／保存圖片／複製等）\n"
+            + "- input_text(x, y, \"文字\")：點擊輸入框並輸入文字\n"
+            + "- scroll(\"down\"|\"up\"|\"left\"|\"right\")：滑動螢幕\n"
+            + "- open_app(\"App名稱\")：切換或開啟指定 App\n"
+            + "- collect(title=\"標題\", summary=\"重點\")：記錄畫面上蒐集到的資料\n"
+            + "- back()：返回上一頁\n"
+            + "- home()：回手機桌面\n"
+            + "- done(\"完成總結\")：任務已完成（可額外附上一行 <learn>本 App 此次學到的可複用操作技巧</learn> 供下次自動記住）";
 
     private static boolean libLoaded = false;
 
@@ -83,7 +89,7 @@ public class VlmNativeEngine {
                                Qwen3NativeEngine.StreamCallback cb) {
         if (!libLoaded) return "";
         if (cfg == null) cfg = GenerationConfig.defaults();
-        int maxTok = Math.max(64, Math.min(cfg.nPredict, 256));
+        int maxTok = Math.max(48, Math.min(cfg.nPredict, 512));
         byte[] rgb = (frame != null) ? frame.rgb : null;
         int w = (frame != null) ? frame.width : 0;
         int h = (frame != null) ? frame.height : 0;

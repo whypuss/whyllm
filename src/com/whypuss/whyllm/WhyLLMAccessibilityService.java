@@ -218,11 +218,107 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         public final byte[] rgb;
         public final int width;
         public final int height;
+        public final byte[] thumb; // 16x24 灰階縮圖指紋（384 bytes），用於通用畫面停滯偵測
 
         public ScreenFrame(byte[] rgb, int width, int height) {
             this.rgb = rgb;
             this.width = width;
             this.height = height;
+            this.thumb = buildThumb(rgb, width, height);
+        }
+
+        private static byte[] buildThumb(byte[] rgb, int w, int h) {
+            final int tw = 16, th = 24;
+            byte[] out = new byte[tw * th];
+            if (rgb == null || w <= 0 || h <= 0) return out;
+            for (int y = 0; y < th; y++) {
+                int sy = Math.min(h - 1, (y * h) / th);
+                for (int x = 0; x < tw; x++) {
+                    int sx = Math.min(w - 1, (x * w) / tw);
+                    int idx = (sy * w + sx) * 3;
+                    if (idx + 2 < rgb.length) {
+                        int r = rgb[idx] & 0xFF;
+                        int g = rgb[idx + 1] & 0xFF;
+                        int b = rgb[idx + 2] & 0xFF;
+                        out[y * tw + x] = (byte) ((r * 30 + g * 59 + b * 11) / 100);
+                    }
+                }
+            }
+            return out;
+        }
+
+        /** 計算與上一張截圖的畫面變化百分比（0.0 ~ 100.0），純記憶體、耗時 < 0.1ms。 */
+        public static double diffPercent(byte[] prevThumb, byte[] curThumb) {
+            if (prevThumb == null || curThumb == null || prevThumb.length != curThumb.length || prevThumb.length == 0) {
+                return 100.0;
+            }
+            int changed = 0;
+            for (int i = 0; i < prevThumb.length; i++) {
+                int d = Math.abs((prevThumb[i] & 0xFF) - (curThumb[i] & 0xFF));
+                if (d > 14) changed++;
+            }
+            return changed * 100.0 / prevThumb.length;
+        }
+    }
+
+    /** 取得目前前景 App 包名（例如 com.xingin.xhs / com.instagram.android），完全通用不寫死。 */
+    public String getCurrentPackageName() {
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root != null && root.getPackageName() != null) {
+                return root.getPackageName().toString();
+            }
+        } catch (Throwable ignored) {
+        }
+        return "unknown";
+    }
+
+    /**
+     * 通用混合感知：抓取目前前景畫面上最具價值的可互動文字/按鈕與歸一化座標 (0~1000)，
+     * 彌補低解析度縮圖看不清小字按鈕（例如「保存圖片」「分享」「關閉」「...」）的缺點。
+     */
+    public synchronized String dumpCompactUiHints(int maxItems) {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return "";
+        int sw = Math.max(1, getResources().getDisplayMetrics().widthPixels);
+        int sh = Math.max(1, getResources().getDisplayMetrics().heightPixels);
+        List<String> items = new ArrayList<>();
+        collectCompactHints(root, sw, sh, items, maxItems);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) sb.append(" | ");
+            sb.append(items.get(i));
+        }
+        return sb.toString();
+    }
+
+    private void collectCompactHints(AccessibilityNodeInfo node, int sw, int sh, List<String> out, int maxItems) {
+        if (node == null || out.size() >= maxItems) return;
+        if (!node.isVisibleToUser()) return;
+
+        CharSequence txt = node.getText();
+        CharSequence desc = node.getContentDescription();
+        String label = (txt != null && txt.length() > 0)
+            ? txt.toString().trim()
+            : (desc != null ? desc.toString().trim() : "");
+        label = label.replace("\n", " ").replace("|", " ").trim();
+
+        boolean interactive = node.isClickable() || node.isLongClickable() || node.isEditable() || node.isCheckable();
+        if (interactive && !label.isEmpty() && label.length() <= 16) {
+            Rect r = new Rect();
+            node.getBoundsInScreen(r);
+            if (r.width() > 10 && r.height() > 10 && r.right > 0 && r.bottom > 0 && r.left < sw && r.top < sh) {
+                int nx = Math.max(0, Math.min(1000, Math.round(r.exactCenterX() * 1000f / sw)));
+                int ny = Math.max(0, Math.min(1000, Math.round(r.exactCenterY() * 1000f / sh)));
+                String entry = label + "(" + nx + "," + ny + ")";
+                if (!out.contains(entry)) {
+                    out.add(entry);
+                }
+            }
+        }
+        int childCount = node.getChildCount();
+        for (int i = 0; i < childCount && out.size() < maxItems; i++) {
+            collectCompactHints(node.getChild(i), sw, sh, out, maxItems);
         }
     }
 

@@ -734,6 +734,15 @@ public class MainActivity extends Activity {
             }
         ));
         card.addView(makePopupRow(
+            new ChatNavIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
+            "自學經驗管理",
+            false,
+            () -> {
+                popup.dismiss();
+                showSkillMemoryDialog();
+            }
+        ));
+        card.addView(makePopupRow(
             new GridIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
             "模型",
             true,
@@ -1454,6 +1463,19 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void showSkillMemoryDialog() {
+        String summary = AgentSkillMemory.getAllSummary(this);
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("視覺代理自學經驗記憶")
+            .setMessage(summary)
+            .setPositiveButton("關閉", null)
+            .setNeutralButton("清除全部經驗", (d, w) -> {
+                AgentSkillMemory.clearAll(this);
+                Toast.makeText(this, "已清除全部自學經驗", Toast.LENGTH_SHORT).show();
+            })
+            .show();
+    }
+
     private void showModePickerDialog() {
         new android.app.AlertDialog.Builder(this)
             .setTitle("選擇助理模式")
@@ -1643,37 +1665,42 @@ public class MainActivity extends Activity {
                 long t0 = System.nanoTime();
                 boolean wantsVisualAgent = text.contains("打開") || text.contains("打开") || text.contains("刷")
                     || text.contains("下載") || text.contains("下载") || text.contains("保存")
-                    || text.contains("蒐集") || text.contains("收集") || text.contains("幫我") || text.contains("帮我");
+                    || text.contains("蒐集") || text.contains("收集") || text.contains("幫我") || text.contains("帮我")
+                    || text.contains("搜尋") || text.contains("搜索") || text.contains("找") || text.contains("點") || text.contains("点");
 
                 if (wantsVisualAgent && VlmNativeEngine.hasVision()) {
                     StringBuilder log = new StringBuilder();
                     StringBuilder collected = new StringBuilder();
 
-                    // 先自動偵測目標 App 並開啟（支援簡繁小紅書／微信／抖音等）
-                    String[] knownApps = {"小紅書", "小红书", "微信", "WeChat", "抖音", "YouTube", "設定", "设置", "地圖", "地图", "相簿", "相册", "相冊", "淘寶", "淘宝", "Bilibili"};
-                    for (String app : knownApps) {
-                        if (text.contains(app)) {
-                            final String targetApp = app;
-                            final PhoneTools.ToolResult[] tr = new PhoneTools.ToolResult[1];
-                            runOnUiThread(() -> tr[0] = PhoneTools.executeToolCall(MainActivity.this, "open_app(\"" + targetApp + "\")"));
-                            try { Thread.sleep(2200); } catch (InterruptedException ignored) {}
-                            log.append(tr[0] != null ? tr[0].reply : ("已嘗試開啟 " + targetApp));
-                            break;
-                        }
+                    // 1. 動態掃描手機全部已安裝 App（不寫死任何清單），若任務提到某 App 就先啟動
+                    final PhoneTools.ToolResult[] launchRes = new PhoneTools.ToolResult[1];
+                    runOnUiThread(() -> launchRes[0] = PhoneTools.tryLaunchMentionedApp(MainActivity.this, text));
+                    try { Thread.sleep(2200); } catch (InterruptedException ignored) {}
+                    if (launchRes[0] != null) {
+                        log.append(launchRes[0].reply);
                     }
 
                     if (!WhyLLMAccessibilityService.isRunning()) {
                         log.append("\n尚未開啟「無障礙操作」，請點右上角 ⋮ → 開啟無障礙操作，才能自動看圖點擊下一步。");
                     } else {
                         GenerationConfig stepCfg = cfgCopy.copy();
-                        stepCfg.nPredict = 64;
+                        stepCfg.nPredict = 140;
                         stepCfg.temperature = 0f;
+
+                        final int MAX_STEPS = 10;
                         StringBuilder historySteps = new StringBuilder();
-                        for (int step = 1; step <= 8; step++) {
+                        List<String> executedActions = new ArrayList<>();
+                        byte[] prevThumb = null;
+                        String prevActionKey = "";
+                        int repeatCount = 0;
+                        int stagnantCount = 0;
+                        String lastActivePkg = "unknown";
+
+                        for (int step = 1; step <= MAX_STEPS; step++) {
                             WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
                             if (svc == null) break;
                             final int curStep = step;
-                            final String capStatus = log + "\n步驟 " + curStep + "/8：正在記憶體截圖…";
+                            final String capStatus = log + "\n步驟 " + curStep + "/" + MAX_STEPS + "：正在觀察畫面…";
                             runOnUiThread(() -> {
                                 if (targetSession == activeSession) placeholder[0].setText(capStatus.trim());
                             });
@@ -1685,30 +1712,56 @@ public class MainActivity extends Activity {
                                 break;
                             }
 
-                            final String thinkStatus = log + "\n步驟 " + curStep + "/8：截圖成功 (" + frame.width + "×" + frame.height + ")，Qwen3-VL 看圖中…";
+                            // 通用演算法：偵測目前前景 App 包名、可點按鈕提示、以及與上一步截圖的像素變化率
+                            String curPkg = svc.getCurrentPackageName();
+                            if (!"unknown".equals(curPkg) && !curPkg.equals(getPackageName())) {
+                                lastActivePkg = curPkg;
+                            }
+                            String uiHints = svc.dumpCompactUiHints(16);
+                            double diffPct = WhyLLMAccessibilityService.ScreenFrame.diffPercent(prevThumb, frame.thumb);
+                            if (prevThumb != null) {
+                                if (diffPct < 3.5) stagnantCount++;
+                                else stagnantCount = 0;
+                            }
+                            prevThumb = frame.thumb;
+
+                            // 讀取模型過去在本 App 自學到的經驗（開箱為空，零寫死）
+                            String learnedHints = AgentSkillMemory.getHintsForPackage(MainActivity.this, lastActivePkg);
+
+                            final String thinkStatus = log + "\n步驟 " + curStep + "/" + MAX_STEPS + "：Qwen3-VL 自主思考中…";
                             runOnUiThread(() -> {
                                 if (targetSession == activeSession) placeholder[0].setText(thinkStatus.trim());
                                 Toast.makeText(MainActivity.this,
-                                    "視覺代理 " + curStep + "/8：正在看螢幕…", Toast.LENGTH_SHORT).show();
+                                    "視覺代理 " + curStep + "/" + MAX_STEPS + "：分析畫面中…", Toast.LENGTH_SHORT).show();
                             });
 
-                            String extraHint = "";
-                            boolean wantsSaveImg = text.contains("下載") || text.contains("下载") || text.contains("保存");
-                            if (wantsSaveImg && historySteps.toString().contains("tap(") && !historySteps.toString().contains("long_press(")) {
-                                extraHint = "\n提示：若目前已在貼文詳情頁看到圖片，請直接 long_press(500, 350) 長按圖片呼出保存選單，不要往下滑動！";
+                            StringBuilder sp = new StringBuilder();
+                            sp.append("使用者任務：").append(text).append("\n");
+                            sp.append("目前前景 App：").append(curPkg).append("\n");
+                            if (!learnedHints.isEmpty()) {
+                                sp.append("【過去在此 App 自學成功的經驗】\n").append(learnedHints).append("\n");
                             }
-                            if (historySteps.toString().contains("scroll(\"down\"); scroll(\"down\")")) {
-                                extraHint += "\n警告：已連續往下滑多次，請勿繼續盲目滑動！若畫面上有目標貼文請 tap，若在貼文內請 long_press 圖片或 back() 返回。";
+                            if (!uiHints.isEmpty()) {
+                                sp.append("【畫面偵測到的可互動按鈕(x,y)】\n").append(uiHints).append("\n");
                             }
-
-                            String stepPrompt = "使用者任務：" + text
-                                + (historySteps.length() > 0 ? ("\n已完成步驟：" + historySteps) : "")
-                                + extraHint
-                                + "\n請觀察這張最新手機截圖，輸出下一步單一 <action>...</action> 指令。";
+                            if (historySteps.length() > 0) {
+                                sp.append("【已執行軌跡】\n").append(historySteps);
+                                sp.append(String.format("【上一步效果】畫面變化 %.1f%%", diffPct));
+                                if (diffPct < 3.5) {
+                                    sp.append("（畫面幾乎無變化，上一步可能未生效！）");
+                                } else {
+                                    sp.append("（畫面已更新）");
+                                }
+                                sp.append("\n");
+                            }
+                            if (repeatCount >= 2 || stagnantCount >= 2) {
+                                sp.append("【系統演算法警告】偵測到重複動作或畫面停滯！嚴禁再重複相同操作（尤其不要繼續同方向滑動）。請在 <thought> 重新檢視畫面並切換策略（例如 long_press 長按主要內容、點擊上方/底部選單按鈕、或 back() 返回）。\n");
+                            }
+                            sp.append("請先輸出 <thought>...</thought> 分析目前狀態與策略，再輸出單一 <action>...</action>。");
 
                             long ts0 = System.nanoTime();
                             String out = VlmNativeEngine.infer(
-                                VlmNativeEngine.VISUAL_AGENT_SYSTEM_PROMPT, stepPrompt, frame, stepCfg, null).trim();
+                                VlmNativeEngine.VISUAL_AGENT_SYSTEM_PROMPT, sp.toString(), frame, stepCfg, null).trim();
                             double stepSec = (System.nanoTime() - ts0) / 1e9;
                             if (out.isEmpty()) {
                                 String err = VlmNativeEngine.getLastError();
@@ -1717,15 +1770,27 @@ public class MainActivity extends Activity {
                                 break;
                             }
 
+                            String thought = extractXmlTag(out, "thought");
                             String act = extractXmlTag(out, "action");
+                            String learn = extractXmlTag(out, "learn");
                             if (act == null) {
                                 log.append("\n步驟 ").append(step).append("：").append(out);
                                 break;
                             }
 
+                            // 追蹤動作重複度（不寫死任何 App，純比對動作類型）
+                            String actionKey = act.toLowerCase().replaceAll("\\s+", "");
+                            if (actionKey.startsWith("scroll(")) actionKey = actionKey.contains("up") ? "scroll_up" : "scroll_down";
+                            if (actionKey.equals(prevActionKey)) repeatCount++;
+                            else { repeatCount = 1; prevActionKey = actionKey; }
+
                             String stepSummary = executeVisualAction(svc, act, collected);
-                            log.append(String.format("\n步驟 %d：%s（%.1f秒）", step, stepSummary, stepSec));
-                            historySteps.append(act).append("; ");
+                            executedActions.add(act);
+                            if (thought != null && !thought.isEmpty()) {
+                                log.append(String.format("\n步驟 %d [思考]：%s", step, thought));
+                            }
+                            log.append(String.format("\n步驟 %d [執行]：%s（%.1f秒）", step, stepSummary, stepSec));
+                            historySteps.append(step).append(". ").append(act).append(" -> ").append(stepSummary).append("\n");
 
                             final String toastTxt = "步驟 " + step + "：" + stepSummary;
                             final String liveLog = log.toString().trim();
@@ -1734,7 +1799,17 @@ public class MainActivity extends Activity {
                                 Toast.makeText(MainActivity.this, toastTxt, Toast.LENGTH_SHORT).show();
                             });
 
-                            if (act.startsWith("done(")) break;
+                            if (act.trim().toLowerCase().startsWith("done(")) {
+                                // 自動沉澱本次成功經驗進本地記憶庫（下次進入同 App 直接變聰明）
+                                String lessonToSave = (learn != null && !learn.isEmpty())
+                                    ? learn
+                                    : buildAutoLesson(text, executedActions);
+                                if (lessonToSave != null && !lessonToSave.isEmpty() && executedActions.size() >= 2) {
+                                    AgentSkillMemory.addLesson(MainActivity.this, lastActivePkg, lessonToSave);
+                                    log.append("\n[已自動學習並記住本 App 經驗]：").append(lessonToSave);
+                                }
+                                break;
+                            }
                             try { Thread.sleep(1600); } catch (InterruptedException ignored) {}
                         }
                     }
@@ -2163,9 +2238,18 @@ public class MainActivity extends Activity {
                     return "輸入參數不足";
                 }
                 case "scroll": {
-                    String dir = args.toLowerCase().contains("up") ? "up" : "down";
+                    String low = args.toLowerCase();
+                    String dir = low.contains("up") ? "up"
+                        : (low.contains("left") ? "left" : (low.contains("right") ? "right" : "down"));
                     svc.performScroll(dir);
                     return "向 " + dir + " 滑動";
+                }
+                case "open_app": {
+                    String app = args.replaceAll("^[\"']|[\"']$", "").trim();
+                    final PhoneTools.ToolResult[] tr = new PhoneTools.ToolResult[1];
+                    runOnUiThread(() -> tr[0] = PhoneTools.executeToolCall(MainActivity.this, "open_app(\"" + app + "\")"));
+                    try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
+                    return tr[0] != null ? tr[0].reply : ("嘗試打開 " + app);
                 }
                 case "collect":
                     collected.append("• ").append(args).append("\n");
@@ -2173,6 +2257,9 @@ public class MainActivity extends Activity {
                 case "back":
                     svc.performBack();
                     return "返回上一頁";
+                case "home":
+                    svc.performHome();
+                    return "回到桌面";
                 case "done":
                     return args.replaceAll("^[\"']|[\"']$", "");
                 default:
@@ -2181,6 +2268,21 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             return "執行失敗：" + e.getMessage();
         }
+    }
+
+    private static String buildAutoLesson(String task, List<String> actions) {
+        if (actions == null || actions.isEmpty()) return "";
+        String shortTask = task.length() > 24 ? task.substring(0, 24) + "…" : task;
+        StringBuilder sb = new StringBuilder("完成「").append(shortTask).append("」有效路徑：");
+        int count = 0;
+        for (String a : actions) {
+            if (a.trim().toLowerCase().startsWith("done(")) continue;
+            if (count > 0) sb.append(" → ");
+            sb.append(a);
+            count++;
+            if (count >= 5) break;
+        }
+        return count > 0 ? sb.toString() : "";
     }
 
     private static String extractXmlTag(String text, String tag) {
