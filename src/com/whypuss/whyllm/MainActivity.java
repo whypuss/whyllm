@@ -1964,9 +1964,42 @@ public class MainActivity extends Activity {
                         log.append("\n尚未開啟「無障礙操作」，請點右上角 ⋮ → 開啟無障礙操作，才能自動看圖點擊下一步。");
                     } else {
                         final boolean[] userStopped = {false};
+                        final boolean[] userPaused = {false};
+                        final String[] pendingSteer = {null};
+                        final List<String> allHumanDemos = new ArrayList<>();
+
                         WhyLLMAccessibilityService initSvc = WhyLLMAccessibilityService.getInstance();
                         if (initSvc != null) {
-                            initSvc.showHud("whyllm 準備中", () -> userStopped[0] = true);
+                            initSvc.showHud("小藍貓準備中", new AgentFloatingHud.HudListener() {
+                                @Override
+                                public void onStopRequested() {
+                                    userStopped[0] = true;
+                                    userPaused[0] = false;
+                                }
+
+                                @Override
+                                public void onSteerMessage(String msg) {
+                                    pendingSteer[0] = msg;
+                                }
+
+                                @Override
+                                public void onTogglePause(boolean paused) {
+                                    userPaused[0] = paused;
+                                    WhyLLMAccessibilityService s = WhyLLMAccessibilityService.getInstance();
+                                    if (s != null) {
+                                        s.setDemoRecording(paused);
+                                        if (paused) {
+                                            s.updateHud("⏸ 主人接管示範中",
+                                                "我先讓開～你直接操作一遍，做完點「▶ 繼續」我幫你學進 SKILL！",
+                                                AgentFloatingHud.Mood.PAUSED_TAKEOVER, false);
+                                        } else {
+                                            s.updateHud("▶ 小藍貓接手繼續",
+                                                "收到你的示範！馬上接著執行…",
+                                                AgentFloatingHud.Mood.THINKING, true);
+                                        }
+                                    }
+                                }
+                            });
                         }
 
                         // 任務期間保持螢幕常亮，徹底防止長任務跑到一半自動息屏鎖屏（com.android.systemui）
@@ -1991,15 +2024,30 @@ public class MainActivity extends Activity {
                         String userMemCompact = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
 
                         for (int step = 1; step <= MAX_STEPS; step++) {
+                            // 若使用者按了「⏸ 接管」，暫停等待直到按「▶ 繼續」或「停止」
+                            while (userPaused[0] && !userStopped[0]) {
+                                try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+                            }
                             if (userStopped[0]) {
-                                log.append("\n[使用者已從浮窗手動停止任務]");
+                                log.append("\n[使用者已從小藍貓浮窗停止任務]");
                                 break;
                             }
                             WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
                             if (svc == null) break;
+
+                            // 收集主人剛才接管示範的動作（直接注入工作記憶＋事後寫入 SKILL.md！）
+                            List<String> recentDemos = svc.drainDemoActions();
+                            if (!recentDemos.isEmpty()) {
+                                allHumanDemos.addAll(recentDemos);
+                                String demoJoined = String.join(" → ", recentDemos);
+                                log.append("\n[主人親手示範]：").append(demoJoined);
+                                wm.recordStep(step, "主人接管示範", "human_demo(" + demoJoined + ")", "主人已示範", 50.0);
+                            }
+
                             final int curStep = step;
                             final String capStatus = log + "\n步驟 " + curStep + "/" + MAX_STEPS + "：觀察畫面與檢索記憶…";
-                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 截圖中", "正在讀取畫面與按鈕座標…", true);
+                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 觀察畫面",
+                                "小藍貓正在看螢幕與按鈕…", AgentFloatingHud.Mood.THINKING, true);
                             runOnUiThread(() -> {
                                 if (targetSession == activeSession) placeholder[0].setText(capStatus.trim());
                             });
@@ -2048,12 +2096,22 @@ public class MainActivity extends Activity {
                             }
                             String recentEp = AgentMemoryManager.getRecentEpisodesForApp(MainActivity.this, wm.activePackage, 2);
 
-                            String hudHint = isSummarizeTask
-                                ? ("已讀真實貼文：" + wm.capturedFeedTexts.size() + " 條（本頁+" + newlyCaptured + "）\n目標：" + text)
-                                : (!matchedSkills.isEmpty()
-                                    ? ("已載入技能：" + matchedSkills.get(0).name + "\n目標：" + text)
-                                    : ("正在看圖分析：" + text));
-                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 思考中", hudHint, true);
+                            // 取出主人剛才「💬 插話」的糾偏指令（最高優先權！）
+                            String steerNow = pendingSteer[0];
+                            pendingSteer[0] = null;
+                            if (steerNow != null && !steerNow.isEmpty()) {
+                                log.append("\n[主人插話指揮]：").append(steerNow);
+                            }
+
+                            String hudHint = steerNow != null
+                                ? ("收到插話：「" + steerNow + "」\n小藍貓馬上調整下一步…")
+                                : (isSummarizeTask
+                                    ? ("已讀真實貼文：" + wm.capturedFeedTexts.size() + " 條（本頁+" + newlyCaptured + "）\n目標：" + text)
+                                    : (!matchedSkills.isEmpty()
+                                        ? ("套用筆記：" + matchedSkills.get(0).name + "\n正在想下一步…")
+                                        : ("嗯…讓我看看這頁要點哪裡…")));
+                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 思考中",
+                                hudHint, AgentFloatingHud.Mood.THINKING, true);
 
                             final String thinkStatus = log + "\n步驟 " + curStep + "/" + MAX_STEPS + "：Qwen3-VL 思考中…";
                             runOnUiThread(() -> {
@@ -2064,6 +2122,13 @@ public class MainActivity extends Activity {
                             StringBuilder sp = new StringBuilder();
                             sp.append("任務：").append(text).append("\n");
                             sp.append("前景 App：").append(curPkg).append("\n");
+                            if (steerNow != null && !steerNow.isEmpty()) {
+                                sp.append("【主人剛剛插話糾偏（最高優先權，必須立即照辦！）】").append(steerNow).append("\n");
+                            }
+                            if (!recentDemos.isEmpty()) {
+                                sp.append("【主人剛剛親手示範過的操作】").append(String.join(" → ", recentDemos))
+                                  .append("（請接著目前最新畫面往下完成任務）\n");
+                            }
                             if (!recentToast.isEmpty()) {
                                 sp.append("【剛剛系統提示(Toast)】").append(recentToast).append("\n");
                                 log.append("\n[捕捉系統提示]：").append(recentToast);
@@ -2115,7 +2180,7 @@ public class MainActivity extends Activity {
                                 VlmNativeEngine.VISUAL_AGENT_SYSTEM_PROMPT, sp.toString(), frame, stepCfg, null).trim();
                             double stepSec = (System.nanoTime() - ts0) / 1e9;
                             if (userStopped[0]) {
-                                log.append("\n[使用者已從浮窗手動停止任務]");
+                                log.append("\n[使用者已從小藍貓浮窗停止任務]");
                                 break;
                             }
                             if (out.isEmpty()) {
@@ -2132,6 +2197,19 @@ public class MainActivity extends Activity {
                                 break;
                             }
 
+                            // Skydive 高風險動作自動攔截確認閘門（發送／刪除／付款／下單前先問主人！）
+                            String riskyHit = checkActionRisk(svc, act, thought);
+                            if (riskyHit != null) {
+                                boolean allowed = svc.requestHudApproval("小藍貓準備執行敏感操作：「" + riskyHit + "」\n動作：" + act + "\n確定允許嗎？");
+                                if (!allowed) {
+                                    log.append("\n步驟 ").append(step).append(" [已攔截高風險操作]：主人拒絕執行 ").append(act);
+                                    wm.recordStep(step, thought, act, "已被主人拒絕（敏感按鈕：" + riskyHit + "）", 0.0);
+                                    svc.updateHud("🛡️ 已取消高風險操作", "小藍貓乖乖縮手了，換其他安全做法…",
+                                        AgentFloatingHud.Mood.THINKING, false);
+                                    continue;
+                                }
+                            }
+
                             String actionKey = act.toLowerCase().replaceAll("\\s+", "");
                             if (actionKey.startsWith("scroll(")) {
                                 actionKey = actionKey.contains("up") ? "scroll_up" : "scroll_down";
@@ -2140,8 +2218,9 @@ public class MainActivity extends Activity {
                             if (actionKey.equals(wm.prevActionKey)) wm.repeatCount++;
                             else { wm.repeatCount = 1; wm.prevActionKey = actionKey; }
 
-                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 執行動作",
-                                (thought != null && !thought.isEmpty() ? ("思考：" + thought + "\n") : "") + "動作：" + act, false);
+                            svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 動手啦！",
+                                (thought != null && !thought.isEmpty() ? ("「" + thought + "」\n") : "") + "執行：" + act,
+                                AgentFloatingHud.Mood.ACTING, false);
 
                             String stepSummary = executeVisualAction(svc, act, wm.collectedNotes);
                             wm.recordStep(step, thought, act, stepSummary, diffPct);
@@ -2151,8 +2230,9 @@ public class MainActivity extends Activity {
                             log.append(String.format("\n步驟 %d [執行]：%s（%.1f秒 · 變化%.0f%%）", step, stepSummary, stepSec, diffPct));
 
                             svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 完成",
-                                (thought != null && !thought.isEmpty() ? ("思考：" + thought + "\n") : "")
-                                + "已執行：" + stepSummary + String.format(" (%.1fs)", stepSec), false);
+                                (thought != null && !thought.isEmpty() ? ("「" + thought + "」\n") : "")
+                                + "已執行：" + stepSummary + String.format(" (%.1fs)", stepSec),
+                                AgentFloatingHud.Mood.ACTING, false);
 
                             final String liveLog = log.toString().trim();
                             runOnUiThread(() -> {
@@ -2164,7 +2244,7 @@ public class MainActivity extends Activity {
                                 finalDoneMsg = stepSummary;
                                 break;
                             }
-                            for (int w = 0; w < 15 && !userStopped[0]; w++) {
+                            for (int w = 0; w < 15 && !userStopped[0] && !userPaused[0]; w++) {
                                 try { Thread.sleep(100); } catch (InterruptedException ignored) {}
                             }
                         }
@@ -2173,8 +2253,9 @@ public class MainActivity extends Activity {
                         if (isSummarizeTask && !wm.capturedFeedTexts.isEmpty() && !userStopped[0]) {
                             WhyLLMAccessibilityService sumSvc = WhyLLMAccessibilityService.getInstance();
                             if (sumSvc != null) {
-                                sumSvc.updateHud("彙整總結中",
-                                    "正依據已讀 " + wm.capturedFeedTexts.size() + " 條真實貼文產出總結…", true);
+                                sumSvc.updateHud("小藍貓整理總結中",
+                                    "正在幫你消化 " + wm.capturedFeedTexts.size() + " 條真實貼文…",
+                                    AgentFloatingHud.Mood.LEARNING, true);
                             }
                             String feedDump = wm.renderCapturedFeedForSummary(2400);
                             String sumPrompt = "使用者要求：" + text + "\n目標 App：" + wm.activePackage
@@ -2191,11 +2272,12 @@ public class MainActivity extends Activity {
                             }
                         }
 
-                        // ==================== 任務後自動復盤 & 自己寫 SKILL.md（成功與失敗都學！） ====================
-                        if (!wm.executedActions.isEmpty() && !userStopped[0]) {
+                        // ==================== 任務後自動復盤 & 自己寫 SKILL.md（含主人接管示範！） ====================
+                        if ((!wm.executedActions.isEmpty() || !allHumanDemos.isEmpty()) && !userStopped[0]) {
                             WhyLLMAccessibilityService refSvc = WhyLLMAccessibilityService.getInstance();
                             if (refSvc != null) {
-                                refSvc.updateHud("事後復盤 · 寫入技能", "正在自動總結經驗並撰寫 SKILL.md…", true);
+                                refSvc.updateHud("小藍貓寫筆記中", "正在復盤經驗並更新 SKILL.md…",
+                                    AgentFloatingHud.Mood.LEARNING, true);
                             }
                             final String refStatus = log + "\n[事後復盤] 正在總結本次經驗並撰寫 SKILL.md…";
                             runOnUiThread(() -> {
@@ -2210,6 +2292,10 @@ public class MainActivity extends Activity {
                             rp.append("任務結果：").append(taskSucceeded ? ("成功：" + finalDoneMsg) : "未完成（達到步數上限或中斷）").append("\n");
                             if (!existingSkills.isEmpty()) {
                                 rp.append("既有技能參考：\n").append(existingSkills.get(0).toCompactPrompt()).append("\n");
+                            }
+                            if (!allHumanDemos.isEmpty()) {
+                                rp.append("主人親手示範的正確動作（極高價值，務必寫進技能步驟！）：")
+                                  .append(String.join(" → ", allHumanDemos)).append("\n");
                             }
                             rp.append("完整執行軌跡：\n").append(wm.renderFullTrajectory()).append("\n");
                             if (!wm.failedMoves.isEmpty()) {
@@ -2263,9 +2349,10 @@ public class MainActivity extends Activity {
                                 log.append("\n[避坑紀錄]：").append(skPitfall);
                             }
                             if (refSvc != null) {
-                                refSvc.updateHud(taskSucceeded ? "✓ 任務完成" : "任務結束",
-                                    "已更新技能：" + saved.name + "（✓" + saved.successCount + "/✗" + saved.failCount + "）", false);
-                                try { Thread.sleep(2200); } catch (InterruptedException ignored) {}
+                                refSvc.updateHud(taskSucceeded ? "✓ 搞定啦！" : "本次結束",
+                                    "小藍貓已記進筆記：" + saved.name + "（✓" + saved.successCount + "/✗" + saved.failCount + "）",
+                                    taskSucceeded ? AgentFloatingHud.Mood.DONE : AgentFloatingHud.Mood.LEARNING, false);
+                                try { Thread.sleep(2400); } catch (InterruptedException ignored) {}
                             }
                         }
                         } finally {
@@ -2735,6 +2822,21 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             return "執行失敗：" + e.getMessage();
         }
+    }
+
+    private static String checkActionRisk(WhyLLMAccessibilityService svc, String act, String thought) {
+        if (svc == null || act == null) return null;
+        String low = act.trim().toLowerCase();
+        if (low.startsWith("tap(") || low.startsWith("input_text(")) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("-?\\d+").matcher(act);
+            List<Integer> nums = new ArrayList<>();
+            while (m.find() && nums.size() < 2) nums.add(Integer.parseInt(m.group()));
+            if (nums.size() >= 2) {
+                String hit = svc.findRiskyLabelAt(nums.get(0), nums.get(1));
+                if (hit != null) return hit;
+            }
+        }
+        return null;
     }
 
     private static String buildAutoLesson(String task, List<String> actions) {

@@ -40,6 +40,8 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
     private AgentFloatingHud hud = null;
     private volatile String lastToastText = "";
     private volatile long lastToastTimeMs = 0L;
+    private volatile boolean demoRecording = false;
+    private final List<String> demoActions = new ArrayList<>();
 
     public static boolean isRunning() {
         return instance != null;
@@ -62,25 +64,47 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         hud = new AgentFloatingHud(this);
     }
 
-    public void showHud(String status, Runnable onStop) {
-        if (hud != null) hud.show(status, onStop);
+    public void showHud(String status, AgentFloatingHud.HudListener listener) {
+        if (hud != null) hud.show(status, listener);
+    }
+
+    public void updateHud(String status, String detail, AgentFloatingHud.Mood mood, boolean tickSeconds) {
+        if (hud != null) hud.updatePhase(status, detail, mood, tickSeconds);
     }
 
     public void updateHud(String status, String detail, boolean tickSeconds) {
         if (hud != null) hud.updatePhase(status, detail, tickSeconds);
     }
 
+    public boolean requestHudApproval(String desc) {
+        return hud == null || hud.requestApproval(desc);
+    }
+
     public void dismissHud() {
+        demoRecording = false;
         if (hud != null) hud.dismiss();
+    }
+
+    public synchronized void setDemoRecording(boolean enabled) {
+        demoRecording = enabled;
+        if (enabled) demoActions.clear();
+    }
+
+    public synchronized List<String> drainDemoActions() {
+        List<String> copy = new ArrayList<>(demoActions);
+        demoActions.clear();
+        return copy;
     }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null) return;
-        // 通用捕捉任意 App 閃現的 Toast 系統提示（例如「已保存至相冊」「保存成功」「已複製」）
-        if (event.getEventType() == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
-            CharSequence pkg = event.getPackageName();
-            if (pkg != null && getPackageName().equals(pkg.toString())) return;
+        CharSequence pkg = event.getPackageName();
+        if (pkg != null && getPackageName().equals(pkg.toString())) return;
+        int et = event.getEventType();
+
+        // 1. 通用捕捉任意 App 閃現的 Toast 系統提示（例如「已保存至相冊」「保存成功」「已複製」）
+        if (et == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
             List<CharSequence> texts = event.getText();
             if (texts != null && !texts.isEmpty()) {
                 StringBuilder sb = new StringBuilder();
@@ -96,7 +120,94 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
                     lastToastTimeMs = System.currentTimeMillis();
                 }
             }
+            return;
         }
+
+        // 2. Skydive 真人接管示範錄製：暫停接管期間記錄主人點擊／長按／滑動的實際元件與座標，學進 SKILL.md！
+        if (demoRecording && (et == AccessibilityEvent.TYPE_VIEW_CLICKED
+                || et == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED
+                || et == AccessibilityEvent.TYPE_VIEW_SCROLLED)) {
+            String desc = "";
+            AccessibilityNodeInfo src = event.getSource();
+            int nx = -1, ny = -1;
+            if (src != null) {
+                CharSequence t = src.getText();
+                CharSequence cd = src.getContentDescription();
+                desc = (t != null && t.length() > 0) ? t.toString().trim()
+                    : (cd != null ? cd.toString().trim() : "");
+                Rect r = new Rect();
+                src.getBoundsInScreen(r);
+                int[] sz = getRealScreenSize();
+                if (r.width() > 0 && r.height() > 0) {
+                    nx = Math.max(0, Math.min(1000, Math.round(r.exactCenterX() * 1000f / sz[0])));
+                    ny = Math.max(0, Math.min(1000, Math.round(r.exactCenterY() * 1000f / sz[1])));
+                }
+            }
+            if (desc.isEmpty() && event.getText() != null && !event.getText().isEmpty()) {
+                desc = String.valueOf(event.getText().get(0)).trim();
+            }
+            if (desc.length() > 20) desc = desc.substring(0, 20);
+            String stepStr;
+            if (et == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED) {
+                stepStr = "長按" + (desc.isEmpty() ? "" : "「" + desc + "」") + (nx >= 0 ? ("(" + nx + "," + ny + ")") : "");
+            } else if (et == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+                stepStr = "點擊" + (desc.isEmpty() ? "" : "「" + desc + "」") + (nx >= 0 ? ("(" + nx + "," + ny + ")") : "");
+            } else {
+                stepStr = "滑動頁面";
+            }
+            synchronized (this) {
+                if (demoActions.size() < 12) {
+                    if (demoActions.isEmpty() || !demoActions.get(demoActions.size() - 1).equals(stepStr)) {
+                        demoActions.add(stepStr);
+                        if (hud != null) {
+                            hud.updatePhase("⏸ 接管示範中（已學 " + demoActions.size() + " 步）",
+                                "小藍貓剛記下：" + stepStr + "\n做完點「▶ 繼續」我接著幹活！",
+                                AgentFloatingHud.Mood.PAUSED_TAKEOVER, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static final String[] RISKY_KEYWORDS = {
+        "發送", "发送", "刪除", "删除", "付款", "支付", "立即購買", "立即购买",
+        "下單", "下单", "轉帳", "转账", "發表", "发表", "發布", "发布",
+        "確認送出", "确认提交", "登出", "註銷", "注销", "send", "delete", "pay", "purchase"
+    };
+
+    /** Skydive 高風險動作檢查：判斷目標座標 (0~1000) 是否命中發送／刪除／付款／下單等敏感按鈕。 */
+    public String findRiskyLabelAt(int normX, int normY) {
+        AccessibilityNodeInfo root = getTargetAppRoot();
+        if (root == null) return null;
+        int[] sz = getRealScreenSize();
+        int px = Math.round(normX * sz[0] / 1000f);
+        int py = Math.round(normY * sz[1] / 1000f);
+        return scanRiskyNode(root, px, py);
+    }
+
+    private String scanRiskyNode(AccessibilityNodeInfo node, int px, int py) {
+        if (node == null || !node.isVisibleToUser()) return null;
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        if (!r.contains(px, py)) return null;
+
+        // 優先找最內層命中的子元件
+        for (int i = 0; i < node.getChildCount(); i++) {
+            String hit = scanRiskyNode(node.getChild(i), px, py);
+            if (hit != null) return hit;
+        }
+        CharSequence t = node.getText();
+        CharSequence cd = node.getContentDescription();
+        String label = (t != null && t.length() > 0) ? t.toString().trim()
+            : (cd != null ? cd.toString().trim() : "");
+        if (!label.isEmpty() && label.length() <= 14) {
+            String low = label.toLowerCase();
+            for (String kw : RISKY_KEYWORDS) {
+                if (low.contains(kw)) return label;
+            }
+        }
+        return null;
     }
 
     /** 讀取並消耗最近 withinMs 毫秒內任意 App 彈出的系統提示（Toast）。 */
