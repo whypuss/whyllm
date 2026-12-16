@@ -1295,6 +1295,8 @@ public class MainActivity extends Activity {
                         currentModelName = name;
                         currentModelParams = 0;
                         chatModelSubView.setText(hasVis ? (currentModelName + " · 視覺已就緒") : currentModelName);
+                        AgentKeepAliveService.start(MainActivity.this,
+                            hasVis ? ("視覺模型待命中：" + currentModelName) : ("模型待命中：" + currentModelName));
                         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                             .edit().putString(KEY_LAST_MODEL, currentModelName).apply();
                         if (notifyUser) {
@@ -1422,6 +1424,7 @@ public class MainActivity extends Activity {
         Gemma3NativeEngine.unload();
         Qwen3NativeEngine.unload();
         VlmNativeEngine.unload();
+        AgentKeepAliveService.stop(this);
         gemma3Loaded = false;
         qwen3Loaded = false;
         vlmLoaded = false;
@@ -1675,7 +1678,7 @@ public class MainActivity extends Activity {
                                 if (targetSession == activeSession) placeholder[0].setText(capStatus.trim());
                             });
 
-                            WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(336);
+                            WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(308);
                             if (frame == null) {
                                 log.append("\n無法擷取螢幕截圖（錯誤碼 ").append(svc.lastScreenshotError)
                                    .append("，請重新關閉再開啟無障礙服務「whyllm 手機自動操作」）");

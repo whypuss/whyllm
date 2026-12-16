@@ -62,9 +62,12 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
     }
 
     llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = 4096;
-    cparams.n_batch = 2048;
-    cparams.n_ubatch = 2048;
+    cparams.n_ctx = 1536;
+    cparams.n_batch = 512;
+    cparams.n_ubatch = 512;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cparams.type_k = GGML_TYPE_Q8_0;
+    cparams.type_v = GGML_TYPE_Q8_0;
     cparams.n_threads = nThreads > 0 ? nThreads : 6;
     cparams.n_threads_batch = cparams.n_threads;
 
@@ -176,7 +179,7 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
             return env->NewStringUTF("");
         }
 
-        int32_t eval_rc = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, 2048, true, &n_past);
+        int32_t eval_rc = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, 512, true, &n_past);
         mtmd_input_chunks_free(chunks);
         if (eval_rc != 0) {
             g_err = "mtmd_helper_eval_chunks 失敗 (" + std::to_string(eval_rc) + ")";
