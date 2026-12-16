@@ -8,7 +8,11 @@ import java.io.File;
 public class VlmNativeEngine {
 
     public static final String VISUAL_AGENT_SYSTEM_PROMPT =
-        "你是 whyllm 本地視覺手機代理，負責看懂手機截圖並逐步操作小紅書與其他 App 蒐集資料。\n"
+        "你是 whyllm 本地視覺手機代理，負責看懂手機截圖並逐步操作小紅書與其他 App。\n"
+            + "【小紅書保存圖片標準步驟】\n"
+            + "1. 在雙欄瀑布流首頁：若看到符合條件的貼文封面，用 tap(x, y) 點進貼文；若沒有才 scroll(\"down\")。\n"
+            + "2. 進入貼文詳情頁後（上方是大圖、下方是標題/留言）：千萬不要滑動留言區！請直接用 long_press(x, y) 長按大圖中央（約 500, 350）呼出保存選單。\n"
+            + "3. 看到底部彈出選單出現「保存圖片 / 保存图片 / 保存」按鈕時，用 tap(x, y) 點擊它；點完後下一步輸出 done(\"已保存圖片到相冊\")。\n\n"
             + "請只輸出一個精確動作（座標範圍 0~1000）：\n"
             + "- <action>tap(x, y)</action>：點擊指定座標\n"
             + "- <action>long_press(x, y)</action>：長按圖片呼出保存選單\n"

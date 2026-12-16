@@ -1692,8 +1692,18 @@ public class MainActivity extends Activity {
                                     "視覺代理 " + curStep + "/8：正在看螢幕…", Toast.LENGTH_SHORT).show();
                             });
 
+                            String extraHint = "";
+                            boolean wantsSaveImg = text.contains("下載") || text.contains("下载") || text.contains("保存");
+                            if (wantsSaveImg && historySteps.toString().contains("tap(") && !historySteps.toString().contains("long_press(")) {
+                                extraHint = "\n提示：若目前已在貼文詳情頁看到圖片，請直接 long_press(500, 350) 長按圖片呼出保存選單，不要往下滑動！";
+                            }
+                            if (historySteps.toString().contains("scroll(\"down\"); scroll(\"down\")")) {
+                                extraHint += "\n警告：已連續往下滑多次，請勿繼續盲目滑動！若畫面上有目標貼文請 tap，若在貼文內請 long_press 圖片或 back() 返回。";
+                            }
+
                             String stepPrompt = "使用者任務：" + text
                                 + (historySteps.length() > 0 ? ("\n已完成步驟：" + historySteps) : "")
+                                + extraHint
                                 + "\n請觀察這張最新手機截圖，輸出下一步單一 <action>...</action> 指令。";
 
                             long ts0 = System.nanoTime();
