@@ -11,7 +11,11 @@ TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin"
 NDK_CLANG="$TOOLCHAIN/aarch64-linux-android30-clang++"
 NDK_STRIP="$TOOLCHAIN/llvm-strip"
 LLAMA_SRC="/Users/whypuss/.gemini/antigravity/scratch/llama-cpp-android"
-LLAMA_BLD="$LLAMA_SRC/build-android-arm64"
+if [[ -f "$LLAMA_SRC/build-android-arm64-vk/bin/libggml-vulkan.so" ]]; then
+  LLAMA_BLD="$LLAMA_SRC/build-android-arm64-vk"
+else
+  LLAMA_BLD="$LLAMA_SRC/build-android-arm64"
+fi
 JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
 export PATH="$JAVA_HOME/bin:$BUILD_TOOLS:$PATH"
 
@@ -29,10 +33,13 @@ mkdir -p "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$BUILD_DIR/res_compiled" "$BUILD
   -llog -lm -pthread -static-libstdc++ \
   -o "$BUILD_DIR/lib/arm64-v8a/libwhyllm_gemma3.so"
 
-# 0b. 複製 llama.cpp + libmtmd 共享庫並編譯 libwhyllm_vlm.so JNI 橋接
+# 0b. 複製 llama.cpp + libmtmd (+ Vulkan GPU) 共享庫並編譯 libwhyllm_vlm.so JNI 橋接
 for lib in libggml-base.so libggml-cpu.so libggml.so libllama.so libmtmd.so; do
   cp "$LLAMA_BLD/bin/$lib" "$BUILD_DIR/lib/arm64-v8a/$lib"
 done
+if [[ -f "$LLAMA_BLD/bin/libggml-vulkan.so" ]]; then
+  cp "$LLAMA_BLD/bin/libggml-vulkan.so" "$BUILD_DIR/lib/arm64-v8a/libggml-vulkan.so"
+fi
 # 複製 NDK libc++_shared.so（供 llama.cpp 共享庫使用）
 cp "$NDK/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
   "$BUILD_DIR/lib/arm64-v8a/libc++_shared.so"
@@ -72,6 +79,7 @@ javac --release 11 -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" \
   "$APP_DIR/src/com/whypuss/whyllm/AgentFloatingHud.java" \
   "$APP_DIR/src/com/whypuss/whyllm/AgentKeepAliveService.java" \
   "$APP_DIR/src/com/whypuss/whyllm/AgentMemoryManager.java" \
+  "$APP_DIR/src/com/whypuss/whyllm/FeedPreCompressor.java" \
   "$APP_DIR/src/com/whypuss/whyllm/PhoneTools.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MicroAddEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/WhyLLMMath5MEngine.java" \

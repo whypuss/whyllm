@@ -53,6 +53,7 @@ public class VlmNativeEngine {
         try {
             System.loadLibrary("ggml-base");
             System.loadLibrary("ggml-cpu");
+            try { System.loadLibrary("ggml-vulkan"); } catch (Throwable ignored) {}
             System.loadLibrary("ggml");
             System.loadLibrary("llama");
             System.loadLibrary("mtmd");
@@ -67,10 +68,11 @@ public class VlmNativeEngine {
         return libLoaded;
     }
 
-    private static native boolean nativeLoad(String modelPath, String mmprojPath, int nThreads);
+    private static native boolean nativeLoad(String modelPath, String mmprojPath, int nThreads, boolean useGpu);
     private static native void nativeUnload();
     private static native boolean nativeHasVision();
     private static native String nativeLastError();
+    private static native String nativeBackendName();
     private static native String nativeInfer(
         String systemPrompt, String userPrompt,
         byte[] rgbBytes, int imgW, int imgH,
@@ -78,17 +80,21 @@ public class VlmNativeEngine {
         Qwen3NativeEngine.StreamCallback callback
     );
 
-    public static boolean load(File ggufModel, File mmprojFile) throws Exception {
+    public static boolean load(File ggufModel, File mmprojFile, boolean useGpu) throws Exception {
         if (!libLoaded) {
             throw new IllegalStateException("未載入視覺引擎 libwhyllm_vlm.so");
         }
         String mmPath = (mmprojFile != null && mmprojFile.exists()) ? mmprojFile.getAbsolutePath() : "";
         int threads = Math.min(8, Math.max(4, Runtime.getRuntime().availableProcessors()));
-        boolean ok = nativeLoad(ggufModel.getAbsolutePath(), mmPath, threads);
+        boolean ok = nativeLoad(ggufModel.getAbsolutePath(), mmPath, threads, useGpu);
         if (!ok) {
             throw new IllegalStateException(nativeLastError());
         }
         return nativeHasVision();
+    }
+
+    public static String getBackendName() {
+        return libLoaded ? nativeBackendName() : "N/A";
     }
 
     public static void unload() {

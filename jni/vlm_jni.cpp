@@ -14,6 +14,7 @@ llama_model* g_model = nullptr;
 llama_context* g_ctx = nullptr;
 mtmd_context* g_mtmd = nullptr;
 std::string g_err;
+std::string g_backend = "CPU";
 
 void vlm_unload_locked() {
     if (g_mtmd) { mtmd_free(g_mtmd); g_mtmd = nullptr; }
@@ -38,7 +39,7 @@ extern "C" {
 
 JNIEXPORT jboolean JNICALL
 Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
-    JNIEnv* env, jclass, jstring jModelPath, jstring jMmprojPath, jint nThreads) {
+    JNIEnv* env, jclass, jstring jModelPath, jstring jMmprojPath, jint nThreads, jboolean useGpu) {
     const char* mp = env->GetStringUTFChars(jModelPath, nullptr);
     const char* mm = jMmprojPath ? env->GetStringUTFChars(jMmprojPath, nullptr) : nullptr;
     std::string model_path(mp ? mp : "");
@@ -49,49 +50,75 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
     std::lock_guard<std::mutex> lk(g_vlm_mu);
     vlm_unload_locked();
     g_err.clear();
+    g_backend = "CPU KleidiAI";
 
     llama_backend_init();
 
-    llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0;
+    int batch_threads = nThreads > 0 ? nThreads : 8;
+    int decode_threads = std::min(4, batch_threads); // 4 大核吐字防搶頻寬與過熱降頻，8 核預填充吃滿算力
 
-    g_model = llama_model_load_from_file(model_path.c_str(), mparams);
-    if (!g_model) {
-        g_err = "無法載入 GGUF 模型：" + model_path;
-        return JNI_FALSE;
-    }
-
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = 8192;
-    cparams.n_batch = 512;
-    cparams.n_ubatch = 512;
-    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    cparams.type_k = GGML_TYPE_Q8_0;
-    cparams.type_v = GGML_TYPE_Q8_0;
-    cparams.n_threads = nThreads > 0 ? nThreads : 6;
-    cparams.n_threads_batch = cparams.n_threads;
-
-    g_ctx = llama_init_from_model(g_model, cparams);
-    if (!g_ctx) {
-        g_err = "無法建立 llama_context";
+    bool try_gpu = (useGpu == JNI_TRUE);
+    for (int pass = 0; pass < (try_gpu ? 2 : 1); pass++) {
+        bool gpu_now = try_gpu && (pass == 0);
         vlm_unload_locked();
-        return JNI_FALSE;
-    }
 
-    if (!mmproj_path.empty()) {
-        mtmd_context_params vparams = mtmd_context_params_default();
-        vparams.use_gpu = false;
-        vparams.n_threads = cparams.n_threads;
-        vparams.print_timings = false;
-        vparams.warmup = false;
-        g_mtmd = mtmd_init_from_file(mmproj_path.c_str(), g_model, vparams);
-        if (!g_mtmd) {
-            g_err = "無法載入視覺投影檔 mmproj：" + mmproj_path;
+        llama_model_params mparams = llama_model_default_params();
+        mparams.n_gpu_layers = gpu_now ? 99 : 0;
+
+        g_model = llama_model_load_from_file(model_path.c_str(), mparams);
+        if (!g_model) {
+            if (gpu_now) continue; // GPU 載入失敗自動無縫降級純 CPU
+            g_err = "無法載入 GGUF 模型：" + model_path;
+            return JNI_FALSE;
+        }
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = 8192;
+        cparams.n_batch = 512;
+        cparams.n_ubatch = 512;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cparams.type_k = GGML_TYPE_Q8_0;
+        cparams.type_v = GGML_TYPE_Q8_0;
+        cparams.n_threads = decode_threads;
+        cparams.n_threads_batch = batch_threads;
+
+        g_ctx = llama_init_from_model(g_model, cparams);
+        if (!g_ctx) {
+            if (gpu_now) continue;
+            g_err = "無法建立 llama_context";
             vlm_unload_locked();
             return JNI_FALSE;
         }
+
+        if (!mmproj_path.empty()) {
+            mtmd_context_params vparams = mtmd_context_params_default();
+            vparams.use_gpu = gpu_now;
+            vparams.n_threads = batch_threads;
+            vparams.print_timings = false;
+            vparams.warmup = false;
+            g_mtmd = mtmd_init_from_file(mmproj_path.c_str(), g_model, vparams);
+            if (!g_mtmd && gpu_now) {
+                // 視覺編碼器若 GPU 不相容，自動退回 CPU 編碼器但保留 LLM 跑 Vulkan GPU！
+                vparams.use_gpu = false;
+                g_mtmd = mtmd_init_from_file(mmproj_path.c_str(), g_model, vparams);
+            }
+            if (!g_mtmd) {
+                if (gpu_now) continue;
+                g_err = "無法載入視覺投影檔 mmproj：" + mmproj_path;
+                vlm_unload_locked();
+                return JNI_FALSE;
+            }
+        }
+        g_backend = gpu_now ? "Vulkan GPU" : "CPU KleidiAI";
+        return JNI_TRUE;
     }
-    return JNI_TRUE;
+    return JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_whypuss_whyllm_VlmNativeEngine_nativeBackendName(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lk(g_vlm_mu);
+    return env->NewStringUTF(g_backend.c_str());
 }
 
 JNIEXPORT void JNICALL
