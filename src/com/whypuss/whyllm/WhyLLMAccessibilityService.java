@@ -16,6 +16,7 @@ import android.view.Display;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -37,6 +38,8 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
     private final List<Rect> cachedBounds = new ArrayList<>();
     private final List<String> cachedLabels = new ArrayList<>();
     private AgentFloatingHud hud = null;
+    private volatile String lastToastText = "";
+    private volatile long lastToastTimeMs = 0L;
 
     public static boolean isRunning() {
         return instance != null;
@@ -73,7 +76,69 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // 按需透過 dumpScreenTree() 主動讀取，平常零耗電
+        if (event == null) return;
+        // 通用捕捉任意 App 閃現的 Toast 系統提示（例如「已保存至相冊」「保存成功」「已複製」）
+        if (event.getEventType() == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+            CharSequence pkg = event.getPackageName();
+            if (pkg != null && getPackageName().equals(pkg.toString())) return;
+            List<CharSequence> texts = event.getText();
+            if (texts != null && !texts.isEmpty()) {
+                StringBuilder sb = new StringBuilder();
+                for (CharSequence t : texts) {
+                    if (t != null && t.length() > 0) {
+                        if (sb.length() > 0) sb.append(" ");
+                        sb.append(t.toString().trim());
+                    }
+                }
+                String msg = sb.toString().trim();
+                if (!msg.isEmpty() && msg.length() <= 60) {
+                    lastToastText = msg;
+                    lastToastTimeMs = System.currentTimeMillis();
+                }
+            }
+        }
+    }
+
+    /** 讀取並消耗最近 withinMs 毫秒內任意 App 彈出的系統提示（Toast）。 */
+    public String consumeRecentToast(long withinMs) {
+        long now = System.currentTimeMillis();
+        String msg = lastToastText;
+        long ts = lastToastTimeMs;
+        if (msg != null && !msg.isEmpty() && (now - ts) <= withinMs) {
+            lastToastText = "";
+            return msg;
+        }
+        return "";
+    }
+
+    /**
+     * 精準取得「目標 App」的視窗根節點：
+     * 優先從所有互動視窗中挑出非 whyllm 浮窗、非 systemui 的 TYPE_APPLICATION 視窗，
+     * 徹底解決懸浮監控 HUD 干擾 getRootInActiveWindow() 誤判前景 App 的問題！
+     */
+    private AccessibilityNodeInfo getTargetAppRoot() {
+        try {
+            List<AccessibilityWindowInfo> wins = getWindows();
+            if (wins != null) {
+                AccessibilityNodeInfo best = null;
+                int bestLayer = Integer.MIN_VALUE;
+                String myPkg = getPackageName();
+                for (AccessibilityWindowInfo w : wins) {
+                    if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                    AccessibilityNodeInfo r = w.getRoot();
+                    if (r == null) continue;
+                    String pkg = r.getPackageName() != null ? r.getPackageName().toString() : "";
+                    if (pkg.isEmpty() || myPkg.equals(pkg) || pkg.toLowerCase().contains("systemui")) continue;
+                    if (w.getLayer() >= bestLayer) {
+                        bestLayer = w.getLayer();
+                        best = r;
+                    }
+                }
+                if (best != null) return best;
+            }
+        } catch (Throwable ignored) {
+        }
+        return getRootInActiveWindow();
     }
 
     @Override
@@ -225,18 +290,18 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
     public boolean performScroll(String dir) {
         int[] sz = getRealScreenSize();
         int w = sz[0], h = sz[1];
-        float x1 = w * 0.5f, y1 = h * 0.72f, x2 = w * 0.5f, y2 = h * 0.28f;
-        if ("up".equalsIgnoreCase(dir)) { y1 = h * 0.28f; y2 = h * 0.72f; }
-        else if ("left".equalsIgnoreCase(dir)) { x1 = w * 0.80f; x2 = w * 0.20f; y1 = y2 = h * 0.5f; }
-        else if ("right".equalsIgnoreCase(dir)) { x1 = w * 0.20f; x2 = w * 0.80f; y1 = y2 = h * 0.5f; }
+        float x1 = w * 0.5f, y1 = h * 0.78f, x2 = w * 0.5f, y2 = h * 0.24f;
+        if ("up".equalsIgnoreCase(dir)) { y1 = h * 0.26f; y2 = h * 0.78f; }
+        else if ("left".equalsIgnoreCase(dir)) { x1 = w * 0.82f; x2 = w * 0.18f; y1 = y2 = h * 0.5f; }
+        else if ("right".equalsIgnoreCase(dir)) { x1 = w * 0.18f; x2 = w * 0.82f; y1 = y2 = h * 0.5f; }
 
         Path p = new Path();
         p.moveTo(x1, y1);
         p.lineTo(x2, y2);
         GestureDescription gd = new GestureDescription.Builder()
-            .addStroke(new GestureDescription.StrokeDescription(p, 0, 280))
+            .addStroke(new GestureDescription.StrokeDescription(p, 0, 380))
             .build();
-        return dispatchGestureSync(gd, 1200);
+        return dispatchGestureSync(gd, 1500);
     }
 
     private boolean dispatchGestureSync(GestureDescription gd, long waitMs) {
@@ -317,10 +382,10 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         }
     }
 
-    /** 取得目前前景 App 包名（例如 com.xingin.xhs / com.instagram.android），完全通用不寫死。 */
+    /** 取得目前前景目標 App 包名（自動略過 whyllm 懸浮浮窗與系統狀態列）。 */
     public String getCurrentPackageName() {
         try {
-            AccessibilityNodeInfo root = getRootInActiveWindow();
+            AccessibilityNodeInfo root = getTargetAppRoot();
             if (root != null && root.getPackageName() != null) {
                 return root.getPackageName().toString();
             }
@@ -330,11 +395,47 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
     }
 
     /**
-     * 通用混合感知：抓取目前前景畫面上最具價值的可互動文字/按鈕與歸一化座標 (0~1000)，
-     * 彌補低解析度縮圖看不清小字按鈕（例如「保存圖片」「分享」「關閉」「...」）的缺點。
+     * 通用畫面文字讀取（零 OCR、耗時 < 2ms）：
+     * 直接從前景目標 App 的無障礙樹抽出所有可見貼文／新聞／評論正文，
+     * 解決低解析度截圖看不清 Threads / 小紅書 / X 貼文小字的問題，讓 4B 模型能精準總結真實話題！
+     */
+    public synchronized List<String> dumpVisibleFeedSnippets(int maxSnippets, int maxTotalChars) {
+        List<String> out = new ArrayList<>();
+        AccessibilityNodeInfo root = getTargetAppRoot();
+        if (root == null) return out;
+        int[] totalChars = {0};
+        collectFeedText(root, out, maxSnippets, maxTotalChars, totalChars);
+        return out;
+    }
+
+    private void collectFeedText(AccessibilityNodeInfo node, List<String> out,
+                                 int maxSnippets, int maxTotalChars, int[] totalChars) {
+        if (node == null || out.size() >= maxSnippets || totalChars[0] >= maxTotalChars) return;
+        if (!node.isVisibleToUser()) return;
+
+        CharSequence txt = node.getText();
+        CharSequence desc = node.getContentDescription();
+        String s = (txt != null && txt.length() > 0) ? txt.toString() : (desc != null ? desc.toString() : "");
+        s = s.replace("\r", " ").replace("\n", " ").replaceAll("\\s+", " ").trim();
+        // 只保留有意義的正文片段（>= 8 字且非純數字／時間／按鈕計數）
+        if (s.length() >= 8 && !s.matches("^[0-9.,kKmMwW萬万小時分钟分鐘天前秒:：\\s·•]+$")) {
+            if (s.length() > 120) s = s.substring(0, 120) + "…";
+            if (!out.contains(s)) {
+                out.add(s);
+                totalChars[0] += s.length();
+            }
+        }
+        int childCount = node.getChildCount();
+        for (int i = 0; i < childCount && out.size() < maxSnippets && totalChars[0] < maxTotalChars; i++) {
+            collectFeedText(node.getChild(i), out, maxSnippets, maxTotalChars, totalChars);
+        }
+    }
+
+    /**
+     * 通用混合感知：抓取目前前景目標 App 畫面上最具價值的可互動按鈕與歸一化座標 (0~1000)。
      */
     public synchronized String dumpCompactUiHints(int maxItems) {
-        AccessibilityNodeInfo root = getRootInActiveWindow();
+        AccessibilityNodeInfo root = getTargetAppRoot();
         if (root == null) return "";
         int[] sz = getRealScreenSize();
         int sw = sz[0], sh = sz[1];

@@ -1939,7 +1939,12 @@ public class MainActivity extends Activity {
                 boolean wantsVisualAgent = text.contains("打開") || text.contains("打开") || text.contains("刷")
                     || text.contains("下載") || text.contains("下载") || text.contains("保存")
                     || text.contains("蒐集") || text.contains("收集") || text.contains("幫我") || text.contains("帮我")
-                    || text.contains("搜尋") || text.contains("搜索") || text.contains("找") || text.contains("點") || text.contains("点");
+                    || text.contains("搜尋") || text.contains("搜索") || text.contains("找") || text.contains("點") || text.contains("点")
+                    || text.contains("總結") || text.contains("总结") || text.contains("整理") || text.contains("摘要");
+
+                boolean isSummarizeTask = text.contains("總結") || text.contains("总结")
+                    || text.contains("整理") || text.contains("摘要") || text.contains("話題") || text.contains("话题")
+                    || text.contains("蒐集") || text.contains("收集") || text.contains("新聞") || text.contains("新闻");
 
                 if (wantsVisualAgent && VlmNativeEngine.hasVision()) {
                     StringBuilder log = new StringBuilder();
@@ -2006,7 +2011,7 @@ public class MainActivity extends Activity {
                                 break;
                             }
 
-                            // 混合感知：前景包名（忽略 systemui / launcher）+ 可點按鈕座標 + 像素變化率
+                            // 混合感知：前景包名（自動略過浮窗與 systemui）+ 按鈕座標 + 貼文文字 + 系統 Toast + 像素變化率
                             String curPkg = svc.getCurrentPackageName();
                             if (curPkg != null && curPkg.toLowerCase().contains("systemui")) {
                                 log.append("\n步驟 ").append(step).append("：偵測到系統鎖屏／通知遮罩，任務暫停。");
@@ -2016,12 +2021,21 @@ public class MainActivity extends Activity {
                                 wm.activePackage = curPkg;
                             }
                             String uiHints = svc.dumpCompactUiHints(12);
+                            String recentToast = svc.consumeRecentToast(12000);
+                            List<String> pageSnippets = svc.dumpVisibleFeedSnippets(10, 650);
+                            int newlyCaptured = wm.addScreenSnippets(pageSnippets);
+
                             double diffPct = WhyLLMAccessibilityService.ScreenFrame.diffPercent(wm.prevThumb, frame.thumb);
                             if (wm.prevThumb != null) {
                                 if (diffPct < 3.5) wm.stagnantCount++;
                                 else wm.stagnantCount = 0;
                             }
                             wm.prevThumb = frame.thumb;
+
+                            // 若上一步是滑動且畫面真的大幅變動（>=8%），屬於正常翻頁瀏覽，不算重複卡死！
+                            if (wm.prevActionKey.startsWith("scroll_") && diffPct >= 8.0) {
+                                wm.repeatCount = 0;
+                            }
 
                             // 檢索 Layer 4 自寫技能庫 + Layer 2 同 App 情節記憶
                             List<AgentMemoryManager.SkillDoc> matchedSkills =
@@ -2034,9 +2048,11 @@ public class MainActivity extends Activity {
                             }
                             String recentEp = AgentMemoryManager.getRecentEpisodesForApp(MainActivity.this, wm.activePackage, 2);
 
-                            String hudHint = !matchedSkills.isEmpty()
-                                ? ("已載入技能：" + matchedSkills.get(0).name + "\n目標：" + text)
-                                : ("正在看圖分析：" + text);
+                            String hudHint = isSummarizeTask
+                                ? ("已讀真實貼文：" + wm.capturedFeedTexts.size() + " 條（本頁+" + newlyCaptured + "）\n目標：" + text)
+                                : (!matchedSkills.isEmpty()
+                                    ? ("已載入技能：" + matchedSkills.get(0).name + "\n目標：" + text)
+                                    : ("正在看圖分析：" + text));
                             svc.updateHud("步驟 " + curStep + "/" + MAX_STEPS + " · 思考中", hudHint, true);
 
                             final String thinkStatus = log + "\n步驟 " + curStep + "/" + MAX_STEPS + "：Qwen3-VL 思考中…";
@@ -2048,8 +2064,17 @@ public class MainActivity extends Activity {
                             StringBuilder sp = new StringBuilder();
                             sp.append("任務：").append(text).append("\n");
                             sp.append("前景 App：").append(curPkg).append("\n");
+                            if (!recentToast.isEmpty()) {
+                                sp.append("【剛剛系統提示(Toast)】").append(recentToast).append("\n");
+                                log.append("\n[捕捉系統提示]：").append(recentToast);
+                            }
                             if (curPkg.equals(getPackageName())) {
-                                sp.append("（注意：目前前景是 whyllm 自身，目標 App 可能被切走或在懸浮小窗，請用 open_app 切回全螢幕目標 App）\n");
+                                sp.append("（注意：目標 App 未在前景，請用 open_app 開啟目標 App）\n");
+                            }
+                            if (isSummarizeTask) {
+                                sp.append("【瀏覽進度】已滑動 ").append(wm.scrollCount)
+                                  .append(" 頁，已自動擷取 ").append(wm.capturedFeedTexts.size())
+                                  .append(" 條真實貼文（滑動 3~4 頁累積足夠貼文後即可輸出 done(\"瀏覽完成\") 由系統彙整總結）。\n");
                             }
                             if (!userMemCompact.isEmpty()) {
                                 sp.append("【長期偏好】").append(userMemCompact).append("\n");
@@ -2064,6 +2089,15 @@ public class MainActivity extends Activity {
                             }
                             if (!uiHints.isEmpty()) {
                                 sp.append("【畫面可互動按鈕(x,y)】").append(uiHints).append("\n");
+                            }
+                            if (!pageSnippets.isEmpty() && isSummarizeTask) {
+                                sp.append("【本頁可見文字節錄】");
+                                for (int pi = 0; pi < Math.min(3, pageSnippets.size()); pi++) {
+                                    if (pi > 0) sp.append(" | ");
+                                    String sn = pageSnippets.get(pi);
+                                    sp.append(sn.length() > 36 ? sn.substring(0, 36) + "…" : sn);
+                                }
+                                sp.append("\n");
                             }
                             String recentWin = wm.renderRecentWindow();
                             if (!recentWin.isEmpty()) {
@@ -2099,7 +2133,10 @@ public class MainActivity extends Activity {
                             }
 
                             String actionKey = act.toLowerCase().replaceAll("\\s+", "");
-                            if (actionKey.startsWith("scroll(")) actionKey = actionKey.contains("up") ? "scroll_up" : "scroll_down";
+                            if (actionKey.startsWith("scroll(")) {
+                                actionKey = actionKey.contains("up") ? "scroll_up" : "scroll_down";
+                                wm.scrollCount++;
+                            }
                             if (actionKey.equals(wm.prevActionKey)) wm.repeatCount++;
                             else { wm.repeatCount = 1; wm.prevActionKey = actionKey; }
 
@@ -2129,6 +2166,28 @@ public class MainActivity extends Activity {
                             }
                             for (int w = 0; w < 15 && !userStopped[0]; w++) {
                                 try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                            }
+                        }
+
+                        // ==================== 若為瀏覽／總結任務：依據真實抓取的貼文文字產出高品質總結！ ====================
+                        if (isSummarizeTask && !wm.capturedFeedTexts.isEmpty() && !userStopped[0]) {
+                            WhyLLMAccessibilityService sumSvc = WhyLLMAccessibilityService.getInstance();
+                            if (sumSvc != null) {
+                                sumSvc.updateHud("彙整總結中",
+                                    "正依據已讀 " + wm.capturedFeedTexts.size() + " 條真實貼文產出總結…", true);
+                            }
+                            String feedDump = wm.renderCapturedFeedForSummary(2400);
+                            String sumPrompt = "使用者要求：" + text + "\n目標 App：" + wm.activePackage
+                                + "\n\n【剛才從螢幕真實讀取到的貼文片段（共 " + wm.capturedFeedTexts.size() + " 條）】\n" + feedDump;
+                            GenerationConfig sumCfg = cfgCopy.copy();
+                            sumCfg.nPredict = 380;
+                            sumCfg.temperature = 0.2f;
+                            String summary = VlmNativeEngine.infer(
+                                VlmNativeEngine.SUMMARY_SYNTHESIS_SYSTEM_PROMPT, sumPrompt, null, sumCfg, null).trim();
+                            if (!summary.isEmpty()) {
+                                log.insert(0, "【畫面真實話題總結】\n" + summary + "\n\n--- 執行紀錄 ---\n");
+                                taskSucceeded = true;
+                                finalDoneMsg = "已根據 " + wm.capturedFeedTexts.size() + " 條真實貼文產出總結";
                             }
                         }
 

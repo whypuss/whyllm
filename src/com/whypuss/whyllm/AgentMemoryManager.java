@@ -52,14 +52,40 @@ public class AgentMemoryManager {
         public final List<String> failedMoves = new ArrayList<>();
         public final List<String> executedActions = new ArrayList<>();
         public final StringBuilder collectedNotes = new StringBuilder();
+        public final List<String> capturedFeedTexts = new ArrayList<>();
         public byte[] prevThumb = null;
         public String prevActionKey = "";
         public int repeatCount = 0;
         public int stagnantCount = 0;
+        public int scrollCount = 0;
         public String matchedSkillId = null;
 
         public WorkingMemory(String goal) {
             this.goal = goal;
+        }
+
+        public int addScreenSnippets(List<String> snippets) {
+            if (snippets == null || snippets.isEmpty()) return 0;
+            int added = 0;
+            for (String s : snippets) {
+                if (s == null || s.length() < 8) continue;
+                if (capturedFeedTexts.size() >= 36) break;
+                if (!capturedFeedTexts.contains(s)) {
+                    capturedFeedTexts.add(s);
+                    added++;
+                }
+            }
+            return added;
+        }
+
+        public String renderCapturedFeedForSummary(int maxChars) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < capturedFeedTexts.size(); i++) {
+                String line = (i + 1) + ". " + capturedFeedTexts.get(i) + "\n";
+                if (sb.length() + line.length() > maxChars) break;
+                sb.append(line);
+            }
+            return sb.toString().trim();
         }
 
         public void recordStep(int step, String thought, String action, String summary, double diffPct) {

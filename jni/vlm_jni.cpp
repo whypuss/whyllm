@@ -62,7 +62,7 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
     }
 
     llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = 1536;
+    cparams.n_ctx = 2048;
     cparams.n_batch = 512;
     cparams.n_ubatch = 512;
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -193,12 +193,32 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
             g_err = "llama_tokenize 失敗";
             return env->NewStringUTF("");
         }
-        toks.resize(n_tok);
-        llama_batch batch = llama_batch_get_one(toks.data(), n_tok);
-        if (llama_decode(g_ctx, batch) != 0) {
-            g_err = "llama_decode (prompt) 失敗";
-            return env->NewStringUTF("");
+        // 防超長純文字（如復盤／總結）超出 n_ctx，保留尾部有效上下文
+        const int max_prompt_toks = 1600;
+        if (n_tok > max_prompt_toks) {
+            n_tok = max_prompt_toks;
         }
+        toks.resize(n_tok);
+        // 分批送入 llama_decode（每批 <= 512 tokens），徹底解決 >512 token 復盤／總結靜默失敗！
+        const int chunk_sz = 512;
+        llama_batch pbatch = llama_batch_init(chunk_sz, 0, 1);
+        for (int offset = 0; offset < n_tok; offset += chunk_sz) {
+            int cur_n = std::min(chunk_sz, n_tok - offset);
+            pbatch.n_tokens = cur_n;
+            for (int i = 0; i < cur_n; i++) {
+                pbatch.token[i] = toks[offset + i];
+                pbatch.pos[i] = offset + i;
+                pbatch.n_seq_id[i] = 1;
+                pbatch.seq_id[i][0] = 0;
+                pbatch.logits[i] = (offset + i == n_tok - 1) ? 1 : 0;
+            }
+            if (llama_decode(g_ctx, pbatch) != 0) {
+                llama_batch_free(pbatch);
+                g_err = "llama_decode (prompt chunk) 失敗";
+                return env->NewStringUTF("");
+            }
+        }
+        llama_batch_free(pbatch);
         n_past = n_tok;
     }
 

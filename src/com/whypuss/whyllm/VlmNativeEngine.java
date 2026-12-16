@@ -9,11 +9,20 @@ public class VlmNativeEngine {
 
     public static final String VISUAL_AGENT_SYSTEM_PROMPT =
         "你是 whyllm 通用本地視覺手機代理，可操作任意 Android App。\n"
-            + "原則：1)列表頁先 tap 進詳情頁；2)詳情頁找目標按鈕，看不到時試 long_press 大圖或點右上角/底部「更多/分享」圖示；3)遇彈窗先選目標或關閉；4)畫面無變化(<3.5%)或重複2次禁重複，立刻換座標/按鈕/手勢或 back()。\n"
-            + "格式（思考限15字內以提速）：\n"
+            + "【兩類任務通用原則】\n"
+            + "A. 瀏覽／總結／蒐集類任務（如總結熱門話題、刷貼文整理重點）：系統會自動讀取每頁真實貼文文字！你只需用 scroll(\"down\") 連續往下滑動瀏覽 3~4 頁（切勿亂點退出 App），累積足夠貼文後直接輸出 done(\"已瀏覽完畢，準備總結\")。\n"
+            + "B. 操作／下載類任務：1)列表頁先 tap 進詳情頁；2)詳情頁找不到按鈕時試 long_press 大圖或點「更多/分享」；3)一旦【剛剛系統提示】出現已保存／成功字樣，立刻輸出 done(\"已完成\")！\n"
+            + "C. 畫面無變化(<3.5%)或非滑動動作重複2次時禁重複，立刻換策略。\n"
+            + "【格式（思考限15字內）】\n"
             + "<thought>15字內判斷</thought>\n"
             + "<action>單一動作</action>\n"
-            + "動作(0~1000)：tap(x,y) | long_press(x,y) | input_text(x,y,\"字\") | scroll(\"down\"|\"up\"|\"left\"|\"right\") | open_app(\"App\") | collect(\"重點\") | back() | home() | done(\"總結\")";
+            + "動作(0~1000)：tap(x,y) | long_press(x,y) | input_text(x,y,\"字\") | scroll(\"down\"|\"up\"|\"left\"|\"right\") | open_app(\"App\") | back() | home() | done(\"總結\")";
+
+    public static final String SUMMARY_SYNTHESIS_SYSTEM_PROMPT =
+        "你是 whyllm 資訊整理專家。以下文字是剛才從使用者手機 App 畫面逐頁真實抓取到的貼文與標題片段。\n"
+            + "請嚴格依據這些真實內容（嚴禁編造畫面沒出現的資訊），用清晰、條列式繁體中文完成使用者的總結任務：\n"
+            + "1. 歸納 3～6 個最主要的熱門話題／重點（去除重複與介面雜訊字眼）；\n"
+            + "2. 每點 1～2 句簡明摘要，直接講重點。";
 
     public static final String SKILL_REFLECTION_SYSTEM_PROMPT =
         "你是 whyllm 的自我反思與技能撰寫模組。請根據剛剛在手機執行的完整軌跡（無論成功或失敗），為該 App 撰寫或修訂一份可複用的操作技能（SKILL.md）。\n"
