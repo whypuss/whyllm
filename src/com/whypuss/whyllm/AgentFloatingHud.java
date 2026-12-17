@@ -92,7 +92,7 @@ public class AgentFloatingHud {
     private ObjectAnimator tiltAnim;
 
     private boolean attached = false;
-    private boolean bubbleVisible = true;
+    private boolean bubbleVisible = false; // 預設僅顯示迷你小藍貓，點一下小藍貓才展開狀態／控制氣泡！
     private boolean paused = false;
     private volatile HudListener listener = null;
 
@@ -149,6 +149,7 @@ public class AgentFloatingHud {
     public void show(String initialStatus, HudListener hudListener) {
         this.listener = hudListener;
         this.paused = false;
+        this.bubbleVisible = false;
         mainHandler.post(() -> {
             if (wm == null) return;
             if (!attached) {
@@ -160,6 +161,9 @@ public class AgentFloatingHud {
                     attached = false;
                     return;
                 }
+            }
+            if (bubbleCard != null) {
+                bubbleCard.setVisibility(View.GONE);
             }
             rootWrap.setVisibility(View.VISIBLE);
             setPhaseLocked(initialStatus, "小藍貓上工啦！正在觀察螢幕…", Mood.THINKING, true);
@@ -601,9 +605,9 @@ public class AgentFloatingHud {
         rootWrap.setGravity(Gravity.CENTER_VERTICAL);
         rootWrap.setClipChildren(false);
         rootWrap.setClipToPadding(false);
-        rootWrap.setPadding(dp(4), dp(14), dp(4), dp(6));
+        rootWrap.setPadding(dp(2), dp(6), dp(2), dp(4));
 
-        // 1. 左側：活體去背藍貓吉祥物（點擊收合／展開氣泡，拖曳可任意移動）
+        // 1. 左側：精巧去背藍貓吉祥物（46×52dp，點擊收合／展開氣泡，拖曳可任意移動）
         catView = new ImageView(ctx);
         if (mascotBmp != null) {
             catView.setImageBitmap(mascotBmp);
@@ -611,20 +615,20 @@ public class AgentFloatingHud {
             catView.setImageResource(ctx.getApplicationInfo().icon);
         }
         catView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        LinearLayout.LayoutParams catLp = new LinearLayout.LayoutParams(dp(74), dp(84));
-        catLp.rightMargin = dp(4);
+        LinearLayout.LayoutParams catLp = new LinearLayout.LayoutParams(dp(46), dp(52));
+        catLp.rightMargin = dp(3);
         rootWrap.addView(catView, catLp);
 
-        // 2. 右側：清爽半透明圓角對話氣泡（非黑條進度條，像小藍貓在跟你邊做邊聊天）
+        // 2. 右側：迷你清爽半透明圓角對話氣泡（面積縮小逾半，不遮擋目標 App 畫面）
         bubbleCard = new LinearLayout(ctx);
         bubbleCard.setOrientation(LinearLayout.VERTICAL);
-        bubbleCard.setPadding(dp(12), dp(9), dp(12), dp(9));
+        bubbleCard.setPadding(dp(8), dp(6), dp(8), dp(6));
         bubbleBg = new GradientDrawable();
-        bubbleBg.setColor(Color.parseColor("#F5FFFFFF"));
-        bubbleBg.setCornerRadius(dp(18));
+        bubbleBg.setColor(Color.parseColor("#F0FFFFFF"));
+        bubbleBg.setCornerRadius(dp(13));
         bubbleBg.setStroke(dp(1), Color.parseColor("#93C5FD"));
         bubbleCard.setBackground(bubbleBg);
-        bubbleCard.setElevation(dp(6));
+        bubbleCard.setElevation(dp(4));
 
         // 狀態列（脈動藍點 ＋ 步驟與跳秒）
         LinearLayout topRow = new LinearLayout(ctx);
@@ -636,36 +640,38 @@ public class AgentFloatingHud {
         dotBg.setShape(GradientDrawable.OVAL);
         dotBg.setColor(Color.parseColor("#3B82F6"));
         statusDot.setBackground(dotBg);
-        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
-        dotLp.rightMargin = dp(6);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6), dp(6));
+        dotLp.rightMargin = dp(4);
         topRow.addView(statusDot, dotLp);
 
         headerTv = new TextView(ctx);
         headerTv.setTextColor(Color.parseColor("#1E3A8A"));
-        headerTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        headerTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         headerTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         headerTv.setSingleLine(true);
+        headerTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
         topRow.addView(headerTv);
         bubbleCard.addView(topRow);
 
-        // 藍貓即時說話內容（思考與動作）
+        // 藍貓即時說話內容（精簡 2 行內）
         detailTv = new TextView(ctx);
         detailTv.setTextColor(Color.parseColor("#1F2937"));
-        detailTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        detailTv.setMaxLines(3);
-        detailTv.setPadding(0, dp(4), 0, dp(7));
+        detailTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        detailTv.setMaxLines(2);
+        detailTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        detailTv.setPadding(0, dp(2), 0, dp(5));
         bubbleCard.addView(detailTv);
 
-        // Skydive 迷你按鈕列：💬 插話 | ⏸ 接管 | ⏹ 停止
+        // Skydive 迷你按鈕列：插話 | 接管 | 停止
         controlRow = new LinearLayout(ctx);
         controlRow.setOrientation(LinearLayout.HORIZONTAL);
         controlRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        steerBtn = makeMiniPill("💬 插話", "#EFF6FF", "#1D4ED8");
+        steerBtn = makeMiniPill("插話", "#EFF6FF", "#1D4ED8");
         steerBtn.setOnClickListener(v -> openSteerOverlayLocked());
         controlRow.addView(steerBtn);
 
-        finishBurstBtn = makeMiniPill("⚡ 立即總結", "#DBEAFE", "#1D4ED8");
+        finishBurstBtn = makeMiniPill("總結", "#DBEAFE", "#1D4ED8");
         finishBurstBtn.setVisibility(View.GONE);
         finishBurstBtn.setOnClickListener(v -> {
             finishBurstBtn.setVisibility(View.GONE);
@@ -674,15 +680,15 @@ public class AgentFloatingHud {
         });
         controlRow.addView(finishBurstBtn);
 
-        pauseBtn = makeMiniPill("⏸ 接管", "#F3E8FF", "#6D28D9");
+        pauseBtn = makeMiniPill("接管", "#F3E8FF", "#6D28D9");
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        plp.leftMargin = dp(5);
+        plp.leftMargin = dp(4);
         pauseBtn.setOnClickListener(v -> {
             paused = !paused;
-            pauseBtn.setText(paused ? "▶ 繼續" : "⏸ 接管");
+            pauseBtn.setText(paused ? "繼續" : "接管");
             GradientDrawable pbg = new GradientDrawable();
-            pbg.setCornerRadius(dp(12));
+            pbg.setCornerRadius(dp(10));
             pbg.setColor(Color.parseColor(paused ? "#10B981" : "#F3E8FF"));
             pauseBtn.setBackground(pbg);
             pauseBtn.setTextColor(Color.parseColor(paused ? "#FFFFFF" : "#6D28D9"));
@@ -694,7 +700,7 @@ public class AgentFloatingHud {
         stopBtn = makeMiniPill("停止", "#FEE2E2", "#DC2626");
         LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        stlp.leftMargin = dp(5);
+        stlp.leftMargin = dp(4);
         stopBtn.setOnClickListener(v -> {
             timerRunning = false;
             if (headerTv != null) headerTv.setText("正在收工…");
@@ -711,7 +717,7 @@ public class AgentFloatingHud {
         approvalRow.setOrientation(LinearLayout.HORIZONTAL);
         approvalRow.setVisibility(View.GONE);
 
-        approveBtn = makeMiniPill("✓ 允許執行", "#059669", "#FFFFFF");
+        approveBtn = makeMiniPill("✓ 允許", "#059669", "#FFFFFF");
         approveBtn.setOnClickListener(v -> {
             approvalResult = true;
             CountDownLatch al = approvalLatch;
@@ -722,7 +728,7 @@ public class AgentFloatingHud {
         rejectBtn = makeMiniPill("✕ 拒絕", "#DC2626", "#FFFFFF");
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.leftMargin = dp(8);
+        rlp.leftMargin = dp(6);
         rejectBtn.setOnClickListener(v -> {
             approvalResult = false;
             CountDownLatch al = approvalLatch;
@@ -732,7 +738,8 @@ public class AgentFloatingHud {
         bubbleCard.addView(approvalRow);
 
         int screenW = ctx.getResources().getDisplayMetrics().widthPixels;
-        int bubbleW = Math.min(dp(236), Math.round(screenW * 0.65f));
+        int bubbleW = Math.min(dp(172), Math.round(screenW * 0.48f));
+        bubbleCard.setVisibility(bubbleVisible ? View.VISIBLE : View.GONE);
         rootWrap.addView(bubbleCard, new LinearLayout.LayoutParams(bubbleW, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         cardParams = new WindowManager.LayoutParams(
@@ -745,10 +752,10 @@ public class AgentFloatingHud {
             PixelFormat.TRANSLUCENT
         );
         cardParams.gravity = Gravity.TOP | Gravity.START;
-        cardParams.x = dp(10);
+        cardParams.x = dp(8);
         // 預設停靠在螢幕中下方（底部導覽列上方），絕不擋住淘寶／拼多多／Chrome 的頂部搜尋框！
         int screenH = ctx.getResources().getDisplayMetrics().heightPixels;
-        cardParams.y = Math.max(dp(180), screenH - dp(215));
+        cardParams.y = Math.max(dp(180), screenH - dp(165));
 
         // 點貓咪收合／展開對話氣泡，長按／滑動自由拖曳整隻藍貓到螢幕任意角落
         View.OnTouchListener dragListener = new View.OnTouchListener() {
@@ -800,12 +807,12 @@ public class AgentFloatingHud {
         TextView tv = new TextView(ctx);
         tv.setText(label);
         tv.setTextColor(Color.parseColor(textHex));
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
         tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        tv.setPadding(dp(9), dp(4), dp(9), dp(4));
+        tv.setPadding(dp(7), dp(3), dp(7), dp(3));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.parseColor(bgHex));
-        bg.setCornerRadius(dp(12));
+        bg.setCornerRadius(dp(9));
         tv.setBackground(bg);
         return tv;
     }
