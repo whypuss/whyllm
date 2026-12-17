@@ -767,23 +767,30 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         }
     }
 
-    /** 座標範圍 0~1000 轉實體全螢幕像素並同步等待點擊完成（同時在目標點閃現藍色光環）。 */
+    /** 座標範圍 0~1000 轉實體全螢幕像素並同步等待點擊完成（手勢期間自動開啟浮窗穿透，絕不被小藍貓擋住！）。 */
     public boolean performTapXY(int normX, int normY) {
         int[] sz = getRealScreenSize();
         int w = sz[0], h = sz[1];
         float cx = Math.max(1f, Math.min(w - 1f, normX * w / 1000f));
         float cy = Math.max(1f, Math.min(h - 1f, normY * h / 1000f));
-        if (hud != null) hud.flashTouchMarker(cx, cy, false);
-        Path p = new Path();
-        p.moveTo(cx, cy);
-        p.lineTo(cx, Math.min(h - 1f, cy + 0.5f));
-        GestureDescription gd = new GestureDescription.Builder()
-            .addStroke(new GestureDescription.StrokeDescription(p, 0, 60))
-            .build();
-        return dispatchGestureSync(gd, 800);
+        if (hud != null) {
+            hud.setTouchPassthrough(true);
+            hud.flashTouchMarker(cx, cy, false);
+        }
+        try {
+            Path p = new Path();
+            p.moveTo(cx, cy);
+            p.lineTo(cx, Math.min(h - 1f, cy + 0.5f));
+            GestureDescription gd = new GestureDescription.Builder()
+                .addStroke(new GestureDescription.StrokeDescription(p, 0, 60))
+                .build();
+            return dispatchGestureSync(gd, 800);
+        } finally {
+            if (hud != null) hud.setTouchPassthrough(false);
+        }
     }
 
-    /** 座標範圍 0~1000 精準滑動手勢（用於圖片預覽橫滑換下一張或網格半頁滾動），同步等待手勢完成。 */
+    /** 座標範圍 0~1000 精準滑動手勢（手勢期間自動開啟浮窗穿透），同步等待手勢完成。 */
     public boolean performSwipeXY(int normX1, int normY1, int normX2, int normY2, long durationMs) {
         int[] sz = getRealScreenSize();
         int w = sz[0], h = sz[1];
@@ -791,30 +798,42 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         float y1 = Math.max(1f, Math.min(h - 1f, normY1 * h / 1000f));
         float x2 = Math.max(1f, Math.min(w - 1f, normX2 * w / 1000f));
         float y2 = Math.max(1f, Math.min(h - 1f, normY2 * h / 1000f));
-        Path p = new Path();
-        p.moveTo(x1, y1);
-        p.lineTo(x2, y2);
-        long dur = Math.max(80L, Math.min(1200L, durationMs));
-        GestureDescription gd = new GestureDescription.Builder()
-            .addStroke(new GestureDescription.StrokeDescription(p, 0, dur))
-            .build();
-        return dispatchGestureSync(gd, dur + 900L);
+        if (hud != null) hud.setTouchPassthrough(true);
+        try {
+            Path p = new Path();
+            p.moveTo(x1, y1);
+            p.lineTo(x2, y2);
+            long dur = Math.max(80L, Math.min(1200L, durationMs));
+            GestureDescription gd = new GestureDescription.Builder()
+                .addStroke(new GestureDescription.StrokeDescription(p, 0, dur))
+                .build();
+            return dispatchGestureSync(gd, dur + 900L);
+        } finally {
+            if (hud != null) hud.setTouchPassthrough(false);
+        }
     }
 
-    /** 座標範圍 0~1000 轉實體全螢幕像素並同步等待長按 1100ms 完成（同時在目標點閃現紅色光環）。 */
+    /** 座標範圍 0~1000 轉實體全螢幕像素並同步等待長按 1100ms 完成（手勢期間自動開啟浮窗穿透）。 */
     public boolean performLongPressXY(int normX, int normY) {
         int[] sz = getRealScreenSize();
         int w = sz[0], h = sz[1];
         float cx = Math.max(1f, Math.min(w - 1f, normX * w / 1000f));
         float cy = Math.max(1f, Math.min(h - 1f, normY * h / 1000f));
-        if (hud != null) hud.flashTouchMarker(cx, cy, true);
-        Path p = new Path();
-        p.moveTo(cx, cy);
-        p.lineTo(cx, Math.min(h - 1f, cy + 0.5f));
-        GestureDescription gd = new GestureDescription.Builder()
-            .addStroke(new GestureDescription.StrokeDescription(p, 0, 1100))
-            .build();
-        return dispatchGestureSync(gd, 2200);
+        if (hud != null) {
+            hud.setTouchPassthrough(true);
+            hud.flashTouchMarker(cx, cy, true);
+        }
+        try {
+            Path p = new Path();
+            p.moveTo(cx, cy);
+            p.lineTo(cx, Math.min(h - 1f, cy + 0.5f));
+            GestureDescription gd = new GestureDescription.Builder()
+                .addStroke(new GestureDescription.StrokeDescription(p, 0, 1100))
+                .build();
+            return dispatchGestureSync(gd, 2200);
+        } finally {
+            if (hud != null) hud.setTouchPassthrough(false);
+        }
     }
 
     /**

@@ -340,6 +340,31 @@ public class AgentFloatingHud {
         y.start();
     }
 
+    /**
+     * 執行自動化點擊／長按／滑動手勢期間瞬間開啟浮窗點擊穿透（FLAG_NOT_TOUCHABLE），
+     * 畫面零閃爍，同時 100% 避免點擊頂部搜尋框時被自家小藍貓浮窗吃掉點擊事件！
+     */
+    public void setTouchPassthrough(boolean passthrough) {
+        if (!attached || rootWrap == null || cardParams == null || wm == null) return;
+        final CountDownLatch latch = new CountDownLatch(1);
+        mainHandler.post(() -> {
+            try {
+                if (attached && rootWrap != null && cardParams != null && wm != null) {
+                    if (passthrough) {
+                        cardParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                    } else {
+                        cardParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                    }
+                    wm.updateViewLayout(rootWrap, cardParams);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                latch.countDown();
+            }
+        });
+        try { latch.await(150, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+    }
+
     /** 截圖前瞬間隱藏藍貓與氣泡，確保視覺模型看到的畫面 100% 純淨無遮擋。 */
     public void setTemporarilyHidden(boolean hidden) {
         final CountDownLatch latch = new CountDownLatch(1);
@@ -721,7 +746,9 @@ public class AgentFloatingHud {
         );
         cardParams.gravity = Gravity.TOP | Gravity.START;
         cardParams.x = dp(10);
-        cardParams.y = dp(46);
+        // 預設停靠在螢幕中下方（底部導覽列上方），絕不擋住淘寶／拼多多／Chrome 的頂部搜尋框！
+        int screenH = ctx.getResources().getDisplayMetrics().heightPixels;
+        cardParams.y = Math.max(dp(180), screenH - dp(215));
 
         // 點貓咪收合／展開對話氣泡，長按／滑動自由拖曳整隻藍貓到螢幕任意角落
         View.OnTouchListener dragListener = new View.OnTouchListener() {

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.whypuss.whyllm"
-    android:versionCode="43"
-    android:versionName="7.7.5">
+    android:versionCode="44"
+    android:versionName="7.7.6">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
 
@@ -16,6 +16,30 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <queries>
+        <package android:name="com.taobao.taobao" />
+        <package android:name="com.xunmeng.pinduoduo" />
+        <package android:name="com.xunmeng.pinduoduo.lite" />
+        <package android:name="com.einnovation.temu" />
+        <package android:name="com.jingdong.app.mall" />
+        <package android:name="com.tmall.wireless" />
+        <package android:name="com.taobao.idlefish" />
+        <package android:name="com.xingin.xhs" />
+        <package android:name="com.ss.android.ugc.aweme" />
+        <package android:name="com.instagram.barcelona" />
+        <package android:name="com.instagram.android" />
+        <package android:name="com.sankuai.meituan" />
+        <package android:name="me.ele" />
+        <package android:name="com.shopee.tw" />
+        <package android:name="com.amazon.mShop.android.shopping" />
+        <package android:name="com.hktv.android.hktvmall" />
+        <package android:name="com.android.chrome" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />

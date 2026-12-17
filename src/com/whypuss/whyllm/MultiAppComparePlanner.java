@@ -57,6 +57,8 @@ public class MultiAppComparePlanner {
         {"天貓", "com.tmall.wireless"}, {"天猫", "com.tmall.wireless"},
         {"京東", "com.jingdong.app.mall"}, {"京东", "com.jingdong.app.mall"}, {"jd", "com.jingdong.app.mall"},
         {"拼多多", "com.xunmeng.pinduoduo"}, {"pdd", "com.xunmeng.pinduoduo"},
+        {"拼多多極速版", "com.xunmeng.pinduoduo.lite"}, {"拼多多极速版", "com.xunmeng.pinduoduo.lite"},
+        {"拼多多", "com.xunmeng.pinduoduo.lite"}, {"temu", "com.einnovation.temu"},
         {"閑魚", "com.taobao.idlefish"}, {"闲鱼", "com.taobao.idlefish"},
         {"得物", "com.shizhuang.duapp"},
         {"唯品會", "com.achievo.vipshop"}, {"唯品会", "com.achievo.vipshop"},
@@ -143,13 +145,16 @@ public class MultiAppComparePlanner {
         Set<String> seenPkg = new LinkedHashSet<>();
 
         // 1. 先比對購物／外賣／訂房別名表（僅收入手機真的有裝的 App，0ms 無需掃描全部桌面圖示！）
+        Set<String> matchedAliasKeys = new LinkedHashSet<>();
         for (String[] pair : SHOPPING_ALIASES) {
             String alias = pair[0];
             String pkg = pair[1];
-            int idx = lower.indexOf(alias.toLowerCase(Locale.US));
-            if (idx < 0 || seenPkg.contains(pkg)) continue;
+            String aliasLow = alias.toLowerCase(Locale.US);
+            int idx = lower.indexOf(aliasLow);
+            if (idx < 0 || seenPkg.contains(pkg) || matchedAliasKeys.contains(aliasLow)) continue;
             if (pm.getLaunchIntentForPackage(pkg) != null) {
                 seenPkg.add(pkg);
+                matchedAliasKeys.add(aliasLow);
                 posAndIdx.add(new int[]{idx, found.size()});
                 found.add(new TargetApp(alias, pkg, alias));
             }
@@ -198,6 +203,29 @@ public class MultiAppComparePlanner {
         }
         return prod.replaceAll("(幫我|帮我|請|请|打開|打开|對比|对比|比較|比较|比價|比价|格價|格价|一下|看看|看下|買|买|查|搜|搜尋|搜索|哪個便宜|哪个便宜|哪家便宜|邊間平|邊個平|最便宜|最划算|最平|找一個|找一个|挑一個|挑一个|選一個|选一个|給我|给我|的價格|的价格|價格|价格|價錢|价钱|多少錢|多少钱|的|和|與|与|跟|同|還有|还有|以及|兩個|两个|幾個|几个|哪個|哪个|哪家|app|App|APP|[、，,。！？!?])", " ")
             .replaceAll("\\s+", " ").trim();
+    }
+
+    /** 診斷用：若使用者想比價但其中某個 App 未被系統偵測到，回傳明確提示原因（不靜默卡住）。 */
+    public static String diagnoseMissingCompareApps(Context ctx, String userText) {
+        if (!isCompareIntent(userText) || userText == null) return "";
+        String lower = userText.toLowerCase(Locale.US);
+        PackageManager pm = ctx.getPackageManager();
+        Set<String> missing = new LinkedHashSet<>();
+        Set<String> present = new LinkedHashSet<>();
+        for (String[] pair : SHOPPING_ALIASES) {
+            String alias = pair[0];
+            String pkg = pair[1];
+            if (!lower.contains(alias.toLowerCase(Locale.US))) continue;
+            if (pm.getLaunchIntentForPackage(pkg) != null) {
+                present.add(alias);
+            } else {
+                missing.add(alias);
+            }
+        }
+        missing.removeAll(present);
+        if (missing.isEmpty()) return "";
+        return "（系統未偵測到已安裝：" + String.join("、", missing)
+            + "；若手機其實有裝，請到「系統設定 → 應用程式 → whyllm → 權限 → 讀取已安裝應用列表」改為允許）";
     }
 
     /** 判斷文字片段是否包含真實價格線索。 */

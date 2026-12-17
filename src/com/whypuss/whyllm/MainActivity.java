@@ -3245,7 +3245,7 @@ public class MainActivity extends Activity {
                                             "由 " + activeAgentBackendName() + " 定位搜尋框並搜尋「" + comparePlan.productQuery + "」…",
                                             AgentFloatingHud.Mood.THINKING, true
                                         );
-                                        WhyLLMAccessibilityService.ScreenFrame nf = svc.captureScreenRgb(252);
+                                        WhyLLMAccessibilityService.ScreenFrame nf = svc.captureScreenRgb(224);
                                         if (nf == null) break;
                                         String uiH = svc.dumpCompactUiHints(12);
                                         String np = "目標：" + subGoal + "\n前景 App：" + app.packageName
@@ -3290,7 +3290,7 @@ public class MainActivity extends Activity {
                                     int pCnt = 0;
                                     for (String s : appDedup) if (MultiAppComparePlanner.looksLikePriceItem(s)) pCnt++;
                                     if (pCnt < 2 && fallbackFrames.size() < 4) {
-                                        WhyLLMAccessibilityService.ScreenFrame ff = svc.captureScreenRgb(252);
+                                        WhyLLMAccessibilityService.ScreenFrame ff = svc.captureScreenRgb(224);
                                         if (ff != null) fallbackFrames.add(ff);
                                     }
                                 }
@@ -3445,6 +3445,10 @@ public class MainActivity extends Activity {
                         if (launchRes[0].launchedPackage != null && !launchRes[0].launchedPackage.isEmpty()) {
                             wm.activePackage = launchRes[0].launchedPackage;
                         }
+                    }
+                    String cmpMissHint = MultiAppComparePlanner.diagnoseMissingCompareApps(MainActivity.this, text);
+                    if (!cmpMissHint.isEmpty()) {
+                        log.append("\n⚠️ ").append(cmpMissHint);
                     }
 
                     if (!WhyLLMAccessibilityService.isRunning()) {
@@ -4108,7 +4112,7 @@ public class MainActivity extends Activity {
                                 if (targetSession == activeSession) placeholder[0].setText(capStatus.trim());
                             });
 
-                            WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(252);
+                            WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(224);
                             if (frame == null) {
                                 log.append("\n無法擷取螢幕截圖（錯誤碼 ").append(svc.lastScreenshotError)
                                    .append("，請重新關閉再開啟無障礙服務「whyllm 手機自動操作」）");
