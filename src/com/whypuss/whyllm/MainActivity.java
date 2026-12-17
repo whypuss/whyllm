@@ -3733,7 +3733,7 @@ public class MainActivity extends Activity {
                                 final int targetImgCount = PhoneTools.parseRequestedImageCount(text);
                                 final int maxImgAttempts = (targetImgCount <= 1)
                                     ? 1
-                                    : (targetImgCount + Math.min(8, Math.max(3, targetImgCount / 2)));
+                                    : (targetImgCount + Math.min(40, Math.max(3, targetImgCount / 4)));
 
                                 fastSvc.updateHud(
                                     targetImgCount > 1
@@ -3757,6 +3757,7 @@ public class MainActivity extends Activity {
 
                                 int downloadedCount = 0;
                                 int attempts = 0;
+                                int consecutiveMisses = 0;
                                 int gridSlot = 0; // slot 0 = (260, 420) 已點開
                                 boolean useGridMode = false;
                                 boolean inPreview = true;
@@ -3817,6 +3818,15 @@ public class MainActivity extends Activity {
                                                 rowY = 700;
                                             } else {
                                                 if (gridSlot % 2 == 0) {
+                                                    // 大量連抓（如 50~200 張）滑深時若出現「更多結果」按鈕自動順手點開載入下一批
+                                                    String moreBtn = fastSvc.clickNodeContainingAny(
+                                                        "更多結果", "更多结果", "顯示更多結果", "显示更多结果", "More results"
+                                                    );
+                                                    if (moreBtn != null) {
+                                                        for (int w = 0; w < 12 && !userStopped[0]; w++) {
+                                                            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                                        }
+                                                    }
                                                     fastSvc.performSwipeXY(500, 780, 500, 320, 360);
                                                     for (int w = 0; w < 11 && !userStopped[0]; w++) {
                                                         try { Thread.sleep(100); } catch (InterruptedException ignored) {}
@@ -3859,6 +3869,7 @@ public class MainActivity extends Activity {
 
                                     if (clickedMenu != null) {
                                         downloadedCount++;
+                                        consecutiveMisses = 0;
                                         lastClickedMenu = clickedMenu;
                                         for (int w = 0; w < 8 && !userStopped[0]; w++) {
                                             try { Thread.sleep(100); } catch (InterruptedException ignored) {}
@@ -3890,9 +3901,12 @@ public class MainActivity extends Activity {
                                             });
                                         }
                                     } else if (targetImgCount > 1 && !userStopped[0]) {
+                                        consecutiveMisses++;
                                         // 若誤點到影片或連結彈窗，輕點左上空白遮罩收掉選單再換下一張
                                         fastSvc.performTapXY(20, 260);
                                         try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+                                        // 連續 8 張都找不到下載選單（可能已滑到頁面最底或網路斷線）則自動收手，不空轉
+                                        if (consecutiveMisses >= 8) break;
                                     }
                                 }
 

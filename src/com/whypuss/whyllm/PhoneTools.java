@@ -575,15 +575,15 @@ public class PhoneTools {
     public static String cleanImageSearchKeyword(String rawClause) {
         if (rawClause == null) return "";
         return rawClause
-            .replaceAll("(?:頭|头|前|首|最新|隨機|随机|一共|總共|总共|最多|大約|大概|約|约)?\\s*(?:\\d{1,3}|[一二兩两三四五六七八九十百]{1,4}|幾|几|多)\\s*(?:張圖|张图|張|张|幅|枚|個|个|pics?|photos?|images?)", " ")
+            .replaceAll("(?:頭|头|前|首|最新|隨機|随机|一共|總共|总共|最多|大約|大概|約|约)?\\s*(?:\\d{1,4}|[零一二兩两三四五六七八九十百]{1,6}|幾|几|多)\\s*(?:張圖|张图|張|张|幅|枚|個|个|pics?|photos?|images?)", " ")
             .replaceAll("(幫我|帮我|請|请|去|在|從|从|網上|网上|上網|上网|打開|打开|瀏覽器|浏览器|搵|找|搜尋|搜索|一下|下載|下载|保存|存|到|去相冊|去相册|相冊|相册|圖片|图片|照片|相片|壁紙|壁纸|個|个)", " ")
             .replaceAll("\\s+", " ")
             .trim();
     }
 
     /**
-     * 解析使用者要求下載的圖片張數（支援阿拉伯數字「頭10張 / 下載5張 / 8 pics」與中文數字「兩張 / 十張 / 十五張 / 二十張 / 幾張」）。
-     * 預設回傳 1，上限鎖定 30 張避免無限循環。
+     * 解析使用者要求下載的圖片張數（支援阿拉伯數字「頭10張 / 下載50張 / 200張」與中文數字「兩張 / 十張 / 一百張 / 兩百張 / 幾張」）。
+     * 預設回傳 1，上限 200 張（搭配浮窗與底部停止鍵可隨時中斷）。
      */
     public static int parseRequestedImageCount(String userText) {
         if (userText == null || userText.trim().isEmpty()) return 1;
@@ -591,23 +591,23 @@ public class PhoneTools {
 
         // 1. 優先抓「數字 + 張/幅/枚/pics」
         Matcher mNum = Pattern.compile(
-            "(?:頭|头|前|首|最新|隨機|随机|一共|總共|总共|下載|下载|保存|存|找|搵)?\\s*(\\d{1,3})\\s*(?:張圖|张图|張|张|幅|枚|個|个|pics?|photos?|images?)",
+            "(?:頭|头|前|首|最新|隨機|随机|一共|總共|总共|下載|下载|保存|存|找|搵)?\\s*(\\d{1,4})\\s*(?:張圖|张图|張|张|幅|枚|個|个|pics?|photos?|images?)",
             Pattern.CASE_INSENSITIVE
         ).matcher(s);
         if (mNum.find()) {
             try {
                 int v = Integer.parseInt(mNum.group(1));
-                if (v >= 1) return Math.min(30, v);
+                if (v >= 1) return Math.min(200, v);
             } catch (Exception ignored) {}
         }
 
-        // 2. 次抓中文數字 + 張/幅/枚（例如「兩張」「五張」「十張」「十二張」「二十張」）
+        // 2. 次抓中文數字 + 張/幅/枚（例如「兩張」「十張」「一百零五張」「兩百張」）
         Matcher mCn = Pattern.compile(
-            "(?:頭|头|前|首|最新|隨機|随机|一共|總共|总共|下載|下载|保存|存|找|搵)?\\s*([一二兩两三四五六七八九十百]{1,4})\\s*(?:張圖|张图|張|张|幅|枚)"
+            "(?:頭|头|前|首|最新|隨機|随机|一共|總共|总共|下載|下载|保存|存|找|搵)?\\s*([零一二兩两三四五六七八九十百]{1,6})\\s*(?:張圖|张图|張|张|幅|枚)"
         ).matcher(s);
         if (mCn.find()) {
             int v = parseChineseNumber(mCn.group(1));
-            if (v >= 1) return Math.min(30, v);
+            if (v >= 1) return Math.min(200, v);
         }
 
         // 3. 模糊數量（「幾張 / 多張 / 一批」）→ 預設抓 5 張
@@ -625,6 +625,7 @@ public class PhoneTools {
             char c = cn.charAt(i);
             int d = -1;
             switch (c) {
+                case '零': continue;
                 case '一': d = 1; break;
                 case '二': case '兩': case '两': d = 2; break;
                 case '三': d = 3; break;
