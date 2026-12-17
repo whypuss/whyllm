@@ -914,18 +914,30 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         try {
             List<AccessibilityWindowInfo> wins = getWindows();
             if (wins != null) {
+                String myPkg = getPackageName();
                 for (AccessibilityWindowInfo w : wins) {
                     if (w == null) continue;
+                    // 嚴格只掃目標 App 視窗（TYPE_APPLICATION），絕不掃 TYPE_SYSTEM / TYPE_ACCESSIBILITY_OVERLAY，
+                    // 徹底杜絕誤點 vivo OriginOS 系統「無障礙快捷按鈕 ✕」把無障礙關掉的災難！
+                    if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
                     AccessibilityNodeInfo r = w.getRoot();
                     if (r == null) continue;
                     CharSequence pkg = r.getPackageName();
-                    if (pkg != null && getPackageName().equals(pkg.toString())) continue;
+                    String pkgStr = (pkg != null) ? pkg.toString() : "";
+                    String pkgLow = pkgStr.toLowerCase();
+                    if (pkgStr.isEmpty() || myPkg.equals(pkgStr)
+                        || pkgLow.contains("systemui")
+                        || pkgLow.contains("accessibility")
+                        || pkgLow.contains("inputmethod")
+                        || pkgLow.contains("launcher")) {
+                        continue;
+                    }
                     roots.add(r);
                 }
             }
         } catch (Throwable ignored) {}
         if (roots.isEmpty()) {
-            AccessibilityNodeInfo r = getRootInActiveWindow();
+            AccessibilityNodeInfo r = getTargetAppRoot();
             if (r != null) roots.add(r);
         }
         if (roots.size() > 1) {
@@ -999,55 +1011,16 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         return null;
     }
 
-    /** 掃描所有非 whyllm 視窗（含 Chrome 長按彈窗），直接點擊包含任一關鍵字的真實按鈕，成功回傳命中的文字。 */
+    /** 掃描目標 App 視窗（含 Chrome 長按彈窗，嚴格排除 systemui 防誤點無障礙按鈕），點擊含關鍵字的真實按鈕。 */
     public String clickNodeContainingAny(String... keywords) {
         if (keywords == null || keywords.length == 0) return null;
-        List<AccessibilityNodeInfo> roots = new ArrayList<>();
-        try {
-            List<AccessibilityWindowInfo> wins = getWindows();
-            if (wins != null) {
-                for (AccessibilityWindowInfo w : wins) {
-                    if (w == null) continue;
-                    AccessibilityNodeInfo r = w.getRoot();
-                    if (r == null) continue;
-                    CharSequence pkg = r.getPackageName();
-                    if (pkg != null && getPackageName().equals(pkg.toString())) continue;
-                    roots.add(r);
-                }
-            }
-        } catch (Throwable ignored) {}
-        if (roots.isEmpty()) {
-            AccessibilityNodeInfo r = getRootInActiveWindow();
-            if (r != null) roots.add(r);
-        }
-        // 依視窗層級（高層彈窗優先）排序，避免點到背景網頁文字而非 Chrome 長按選單
-        if (roots.size() > 1) {
-            java.util.Collections.reverse(roots);
-        }
+        List<AccessibilityNodeInfo> roots = collectNonSelfWindowRoots();
+        if (roots.isEmpty()) return null;
         int[] sz = getRealScreenSize();
         for (AccessibilityNodeInfo root : roots) {
             AccessibilityNodeInfo hit = findNodeByKeywords(root, keywords, 0);
-            if (hit != null) {
-                String label = hit.getText() != null && hit.getText().length() > 0
-                    ? hit.getText().toString().trim()
-                    : (hit.getContentDescription() != null ? hit.getContentDescription().toString().trim() : keywords[0]);
-                // 1. 優先用真實手指點擊該元件中心座標（Chrome 彈出選單用 ACTION_CLICK 常會靜默無效，真實點擊 100% 觸發！）
-                Rect rect = new Rect();
-                hit.getBoundsInScreen(rect);
-                if (rect.width() > 4 && rect.height() > 4 && rect.centerY() > 0 && rect.centerY() < sz[1]) {
-                    int nx = Math.max(0, Math.min(1000, Math.round(rect.exactCenterX() * 1000f / sz[0])));
-                    int ny = Math.max(0, Math.min(1000, Math.round(rect.exactCenterY() * 1000f / sz[1])));
-                    if (performTapXY(nx, ny)) return label;
-                }
-                // 2. 退而改用無障礙節點點擊
-                AccessibilityNodeInfo cur = hit;
-                for (int up = 0; up < 4 && cur != null; up++) {
-                    if (cur.isClickable() && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                        return label;
-                    }
-                    cur = cur.getParent();
-                }
-            }
+            String res = tapFoundNode(hit, keywords[0], sz);
+            if (res != null) return res;
         }
         return null;
     }
@@ -1132,12 +1105,61 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         }
     }
 
-    /** 順手關掉淘寶／拼多多等購物 App 剛啟動時的開屏跳過或紅包彈窗。 */
+    /**
+     * 智慧關閉淘寶／拼多多／京東等 App 的開屏與大促彈窗廣告（僅掃目標 App 視窗，絕不碰 systemui 無障礙按鈕！）：
+     *   1) 優先比對文字／描述（跳過、關閉、close、×、✕、以後再說、暫不、殘忍拒絕等）；
+     *   2) 再掃描無文字的圓形 ✕ 關閉圖示（viewId 含 close/dismiss/cancel，或位於螢幕中下方彈窗正下方的方形小圖示）。
+     */
     public boolean dismissCommonSplashOrPopup() {
         String hit = clickButtonExactOrContainingAny(
-            "跳過", "跳过", "關閉", "关闭", "以後再說", "以后再说", "暫不", "暂不", "不用了", "我知道了"
+            "跳過", "跳过", "關閉", "关闭", "close", "×", "✕", "✖",
+            "以後再說", "以后再说", "下次再說", "下次再说", "暫不", "暂不",
+            "不用了", "我知道了", "殘忍拒絕", "残忍拒绝", "放棄", "放弃"
         );
-        return hit != null;
+        if (hit != null) return true;
+
+        // 掃描無文字標籤的 ✕ 關閉按鈕（例如淘寶「年尾大放價」彈窗正下方的圓形 ✕，只掃目標 App！）
+        List<AccessibilityNodeInfo> roots = collectNonSelfWindowRoots();
+        if (roots.isEmpty()) return false;
+        int[] sz = getRealScreenSize();
+        for (AccessibilityNodeInfo root : roots) {
+            AccessibilityNodeInfo[] closeIcon = new AccessibilityNodeInfo[1];
+            findModalCloseIcon(root, sz[0], sz[1], 0, new int[]{0}, closeIcon);
+            if (closeIcon[0] != null) {
+                if (tapFoundNode(closeIcon[0], "關閉廣告", sz) != null) return true;
+            }
+        }
+        return false;
+    }
+
+    private void findModalCloseIcon(
+        AccessibilityNodeInfo node, int screenW, int screenH,
+        int depth, int[] visited, AccessibilityNodeInfo[] out
+    ) {
+        if (node == null || depth > 20 || visited[0] >= 420 || out[0] != null) return;
+        if (!node.isVisibleToUser()) return;
+        visited[0]++;
+
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        int w = r.width(), h = r.height();
+        if (w >= 36 && w <= 190 && h >= 36 && h <= 190) {
+            float ratio = (float) w / Math.max(1, h);
+            if (ratio >= 0.65f && ratio <= 1.55f) {
+                String vid = node.getViewIdResourceName() != null ? node.getViewIdResourceName().toLowerCase() : "";
+                boolean idLooksClose = vid.contains("close") || vid.contains("dismiss") || vid.contains("cancel");
+                boolean posIsModalBottomCenterX = (r.centerX() >= screenW * 0.40f && r.centerX() <= screenW * 0.60f
+                    && r.centerY() >= screenH * 0.66f && r.centerY() <= screenH * 0.85f);
+                if (idLooksClose || (node.isClickable() && posIsModalBottomCenterX)) {
+                    out[0] = node;
+                    return;
+                }
+            }
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt && visited[0] < 420 && out[0] == null; i++) {
+            findModalCloseIcon(node.getChild(i), screenW, screenH, depth + 1, visited, out);
+        }
     }
 
     private static final String[] MAIN_TAB_MARKERS = {
@@ -1287,7 +1309,8 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         int minTopY = (int) (sz[1] * 0.03f);
         int topLimitY = (int) (sz[1] * 0.28f);
 
-        for (int attempt = 0; attempt < 2; attempt++) {
+        String startPkg = getCurrentPackageName();
+        for (int attempt = 0; attempt < 3; attempt++) {
             AccessibilityNodeInfo root = getTargetAppRoot();
             if (root == null) return false;
 
@@ -1309,9 +1332,13 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
                     }
                 }
                 if (tapX < 0) {
-                    // 第一次找不到時嘗試先關彈窗再重掃
-                    if (attempt == 0 && dismissCommonSplashOrPopup()) {
+                    // 找不到搜尋欄（可能被全螢幕大促彈窗蓋住）：先關廣告，再試 Back 關閉彈窗！
+                    if (attempt < 2) {
+                        if (!dismissCommonSplashOrPopup()) {
+                            performBack();
+                        }
                         try { Thread.sleep(650); } catch (InterruptedException ignored) {}
+                        if (startPkg != null && !startPkg.equals(getCurrentPackageName())) return false;
                         continue;
                     }
                     return false;
@@ -1327,10 +1354,15 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
                     edit = findFirstEditable(root2, 0, new int[]{0});
                 }
                 if (edit == null) {
-                    // 可能剛才那下剛好關掉了浮層彈窗，再試一次
-                    if (attempt == 0) {
-                        dismissCommonSplashOrPopup();
-                        try { Thread.sleep(500); } catch (InterruptedException ignored) {}
+                    // 點了搜尋欄卻沒彈出輸入框 ＝ 被「年尾大放價 / 紅包」半透明遮罩廣告攔截了！
+                    // 優先點廣告 ✕，若沒抓到就直接按一次 Back 關閉遮罩彈窗再立刻重試！
+                    if (attempt < 2) {
+                        boolean closedAd = dismissCommonSplashOrPopup();
+                        if (!closedAd) {
+                            performBack();
+                        }
+                        try { Thread.sleep(650); } catch (InterruptedException ignored) {}
+                        if (startPkg != null && !startPkg.equals(getCurrentPackageName())) return false;
                         continue;
                     }
                     return false;
