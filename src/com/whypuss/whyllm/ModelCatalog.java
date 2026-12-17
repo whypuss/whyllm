@@ -62,6 +62,42 @@ public class ModelCatalog {
 
     public static final List<Entry> BUILTIN_MODELS = Arrays.asList(
         new Entry(
+            "mai_ui_2b",
+            "阿里通義 MAI-UI-2B（控手機專精 · 最輕最快）",
+            "專攻 Android 手機多步操作＋中文 App（僅 1.48 GB 含視覺檔），自動啟用通義原廠 GUI 協議",
+            new String[]{"控手機專用", "GGUF", "視覺"},
+            "mradermacher/MAI-UI-2B-GGUF",
+            "MAI-UI-2B.Q4_K_M.gguf",
+            1107296256L,
+            "MAI-UI-2B.mmproj-Q8_0.gguf",
+            444596224L,
+            false
+        ),
+        new Entry(
+            "ui_tars_2b_sft",
+            "豆包 UI-TARS-2B（字節 Seed 控手機輕量版）",
+            "字節跳動豆包團隊開源 GUI 專用模型，2B 高速定位點擊，自動啟用豆包原廠協議",
+            new String[]{"豆包開源", "控手機專用", "視覺"},
+            "lmstudio-community/UI-TARS-2B-SFT-GGUF",
+            "UI-TARS-2B-SFT-Q4_K_M.gguf",
+            1117782016L,
+            "mmproj-model-f16.gguf",
+            1331691520L,
+            false
+        ),
+        new Entry(
+            "ui_tars_15_7b",
+            "豆包 UI-TARS-1.5-7B（官方 RL 強化學習版）",
+            "豆包團隊跑過強化學習的最強 7B 控系統大腦（需 12~16GB RAM 手機），自動連視覺檔下載",
+            new String[]{"豆包開源", "RL強化版", "視覺"},
+            "mradermacher/UI-TARS-1.5-7B-GGUF",
+            "UI-TARS-1.5-7B.Q4_K_M.gguf",
+            4682940416L,
+            "UI-TARS-1.5-7B.mmproj-Q8_0.gguf",
+            855638016L,
+            false
+        ),
+        new Entry(
             "gemma4_e2b_official",
             "Gemma 4 E2B 官方極速 GPU 版（首推）",
             "實測最快！ML Drift GPU + Speculative（50~90 tok/s），支援看圖操作＋200 條連刷總結",

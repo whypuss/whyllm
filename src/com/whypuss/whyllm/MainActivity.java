@@ -65,6 +65,7 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
 
     private static final int REQ_OPEN_SAFETENSORS = 1001;
+    private static final int REQ_EXPORT_RL_ZIP = 1002;
     private static final String PREFS_NAME = "microadd_prefs";
     private static final String KEY_INIT_BUNDLED = "init_bundled_v2";
     private static final String KEY_LAST_MODEL = "last_model_name";
@@ -1428,6 +1429,15 @@ public class MainActivity extends Activity {
             }
         ));
         card.addView(makePopupRow(
+            new PlusIconDrawable(dpF(1.7f), Color.parseColor("#2563EB")),
+            "匯出 RL 訓練資料集",
+            false,
+            () -> {
+                popup.dismiss();
+                showRlDatasetDialog();
+            }
+        ));
+        card.addView(makePopupRow(
             new GridIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
             "模型",
             true,
@@ -1844,6 +1854,24 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_EXPORT_RL_ZIP && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            Uri outUri = data.getData();
+            Toast.makeText(this, "正在打包匯出 RL/DPO 訓練資料集…", Toast.LENGTH_SHORT).show();
+            downloadExecutor.execute(() -> {
+                try (java.io.OutputStream os = getContentResolver().openOutputStream(outUri)) {
+                    if (os == null) throw new IllegalStateException("無法開啟匯出檔案");
+                    RlDatasetRecorder.exportZip(MainActivity.this, os);
+                    RlDatasetRecorder.Stats st = RlDatasetRecorder.getStats(MainActivity.this);
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                        String.format("已匯出 ZIP！（%d 筆 SFT · %d 對 DPO · %d 張截圖）",
+                            st.sftCount, st.dpoCount, st.imageCount), Toast.LENGTH_LONG).show());
+                } catch (Throwable t) {
+                    String err = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "匯出失敗：" + err, Toast.LENGTH_LONG).show());
+                }
+            });
+            return;
+        }
         if (requestCode == REQ_OPEN_SAFETENSORS && resultCode == RESULT_OK && data != null && data.getData() != null) {
             Uri uri = data.getData();
             String name = queryDisplayName(uri);
@@ -1954,12 +1982,17 @@ public class MainActivity extends Activity {
         if (mmprojs.isEmpty()) return null;
         if (mmprojs.size() == 1 || mainGguf == null) return mmprojs.get(0);
         String mainLower = mainGguf.getName().toLowerCase();
-        // 優先配對同家族（如 qwen3.5 對 qwen3.5、qwen3vl 對 qwen3vl）
-        String[] familyKeys = new String[]{"qwen3.5", "qwen3vl", "qwen3-vl", "qwen2.5", "gemma-4", "gemma4"};
+        // 優先配對同家族（如 mai-ui、ui-tars-1.5、ui-tars-2b、qwen3.5、qwen3vl）
+        String[] familyKeys = new String[]{"mai-ui", "ui-tars-1.5", "ui-tars-2b", "ui-tars", "qwen3.5", "qwen3vl", "qwen3-vl", "qwen2.5", "gemma-4", "gemma4"};
         for (String key : familyKeys) {
             if (mainLower.contains(key)) {
                 for (File m : mmprojs) {
                     if (m.getName().toLowerCase().contains(key)) return m;
+                }
+                if ("ui-tars-2b".equals(key)) {
+                    for (File m : mmprojs) {
+                        if (m.getName().toLowerCase().equals("mmproj-model-f16.gguf")) return m;
+                    }
                 }
             }
         }
@@ -2482,6 +2515,41 @@ public class MainActivity extends Activity {
                     }
                 });
             })
+            .show();
+    }
+
+    private void showRlDatasetDialog() {
+        RlDatasetRecorder.Stats st = RlDatasetRecorder.getStats(this);
+        String msg = String.format(
+            "目前手機已自動累積真實操作軌跡：\n\n"
+                + "• SFT / RFT 正樣本（成功＋主人示範）：%d 筆\n"
+                + "• DPO 偏好配對（正確 vs 錯誤動作）：%d 對\n"
+                + "• 對應螢幕截圖：%d 張（共 %s）\n\n"
+                + "匯出 ZIP 後可直接丟進 minicom-llmlab 的 train_gui_dpo_lora.py 在單張 4090 / A100 跑離線強化學習（DPO LoRA）！",
+            st.sftCount, st.dpoCount, st.imageCount, formatFileSize(st.totalBytes)
+        );
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("離線強化學習（RL / DPO）資料集")
+            .setMessage(msg)
+            .setPositiveButton("匯出 ZIP 檔", (d, w) -> {
+                if (st.sftCount == 0 && st.dpoCount == 0) {
+                    Toast.makeText(this, "目前尚無已錄製的軌跡，先跑幾次手機任務或接管示範後再匯出", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("application/zip");
+                String fname = "whyllm_rl_dataset_"
+                    + new java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US).format(new java.util.Date())
+                    + ".zip";
+                intent.putExtra(Intent.EXTRA_TITLE, fname);
+                startActivityForResult(intent, REQ_EXPORT_RL_ZIP);
+            })
+            .setNeutralButton("清空資料集", (d, w) -> {
+                RlDatasetRecorder.clearAll(this);
+                Toast.makeText(this, "已清空本地 RL 訓練資料集", Toast.LENGTH_SHORT).show();
+            })
+            .setNegativeButton("關閉", null)
             .show();
     }
 
@@ -3274,6 +3342,13 @@ public class MainActivity extends Activity {
 
                         final int MAX_STEPS = 6;
                         String userMemCompact = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
+                        final String rlEpisodeId = RlDatasetRecorder.newEpisodeId();
+                        final List<RlDatasetRecorder.StepSample> rlSamples = new ArrayList<>();
+                        final GuiProtocolAdapter.Protocol activeProto = GuiProtocolAdapter.detectProtocol(modelLabel);
+                        final boolean isUiTars15 = modelLabel != null && modelLabel.toLowerCase().contains("ui-tars-1.5");
+                        if (activeProto != GuiProtocolAdapter.Protocol.WHYLLM_DEFAULT) {
+                            log.append("\n[已啟用原廠協議]：").append(GuiProtocolAdapter.getProtocolBadge(activeProto));
+                        }
 
                         // ⚡ 確定性快路徑：若剛剛自動用 Chrome 開啟了 Google 圖片搜尋且任務要「下載/保存圖片」，直接用 5 秒手勢＋無障礙文字點擊完成，完全不必等模型慢吞吞猜座標！
                         boolean launchedGoogleImage = launchRes[0] != null
@@ -3372,6 +3447,11 @@ public class MainActivity extends Activity {
                                 );
                                 log.append("\n[已即時記進 SKILL]：").append(instantSaved.id).append(".md（✓")
                                    .append(instantSaved.successCount).append("）");
+                                rlSamples.add(new RlDatasetRecorder.StepSample(
+                                    step, "", "任務：" + text,
+                                    "<thought>主人親手接管示範</thought>\n<action>" + demoJoined + "</action>",
+                                    demoJoined, 50.0, false, true
+                                ));
                             }
 
                             final int curStep = step;
@@ -3503,11 +3583,20 @@ public class MainActivity extends Activity {
                             if (wm.repeatCount >= 2 || wm.stagnantCount >= 2) {
                                 sp.append("【系統警告】已重複動作或畫面停滯！禁止重複上一步，請立即換手勢/按鈕座標或 back()。\n");
                             }
-                            sp.append("請輸出 <thought>15字內判斷</thought> 與單一 <action>...</action>。");
+                            String stepSysPrompt = GuiProtocolAdapter.buildSystemPrompt(activeProto, text);
+                            if (activeProto == GuiProtocolAdapter.Protocol.WHYLLM_DEFAULT) {
+                                sp.append("請輸出 <thought>15字內判斷</thought> 與單一 <action>...</action>。");
+                            } else if (activeProto == GuiProtocolAdapter.Protocol.UI_TARS) {
+                                sp.append("Output Thought and Action strictly following the Action Space.");
+                            } else {
+                                sp.append("Output <thinking>...</thinking> and <tool_call>{...}</tool_call> strictly.");
+                            }
+
+                            String stepImgRel = RlDatasetRecorder.saveStepImage(MainActivity.this, rlEpisodeId, step, frame);
 
                             long ts0 = System.nanoTime();
                             String out = activeAgentInfer(
-                                VlmNativeEngine.VISUAL_AGENT_SYSTEM_PROMPT, sp.toString(), frame, stepCfg, null).trim();
+                                stepSysPrompt, sp.toString(), frame, stepCfg, null).trim();
                             double stepSec = (System.nanoTime() - ts0) / 1e9;
                             if (userStopped[0]) {
                                 log.append("\n[使用者已從小藍貓浮窗停止任務]");
@@ -3520,9 +3609,11 @@ public class MainActivity extends Activity {
                                 break;
                             }
 
-                            String thought = extractXmlTag(out, "thought");
-                            String act = extractXmlTag(out, "action");
-                            if (act == null) {
+                            GuiProtocolAdapter.ParsedDecision parsed = GuiProtocolAdapter.parseOutput(
+                                activeProto, out, frame.width, frame.height, isUiTars15);
+                            String thought = parsed.thought;
+                            String act = parsed.action;
+                            if (act == null || act.isEmpty()) {
                                 log.append("\n步驟 ").append(step).append("：").append(out);
                                 break;
                             }
@@ -3554,6 +3645,10 @@ public class MainActivity extends Activity {
 
                             String stepSummary = executeVisualAction(svc, act, wm.collectedNotes);
                             wm.recordStep(step, thought, act, stepSummary, diffPct);
+                            rlSamples.add(new RlDatasetRecorder.StepSample(
+                                step, stepImgRel, sp.toString(), out, act, diffPct,
+                                (wm.repeatCount >= 2 || (step > 1 && diffPct < 3.5)), false
+                            ));
                             if (thought != null && !thought.isEmpty()) {
                                 log.append(String.format("\n步驟 %d [思考]：%s", step, thought));
                             }
@@ -3614,6 +3709,17 @@ public class MainActivity extends Activity {
                                 finalDoneMsg = "已根據 " + wm.capturedFeedTexts.size() + " 條真實貼文產出總結";
                             }
                         }
+                        // 將本次軌跡與主人示範寫入離線強化學習資料集（SFT/RFT + DPO 偏好對，即使中途停止也照存！）
+                        if (!rlSamples.isEmpty()) {
+                            int[] rlAdded = RlDatasetRecorder.commitEpisode(
+                                MainActivity.this, rlEpisodeId, wm.activePackage, text, modelLabel, taskSucceeded, rlSamples
+                            );
+                            if (rlAdded[0] > 0 || rlAdded[1] > 0) {
+                                log.append(String.format("\n[已錄入 RL 訓練資料] +%d 筆 SFT · +%d 對 DPO（⋮ → 匯出 RL 訓練資料集）",
+                                    rlAdded[0], rlAdded[1]));
+                            }
+                        }
+
                         } // end else (interactive visual agent mode)
 
                         // ==================== 任務後自動復盤 & 自己寫 SKILL.md（主人示範即使按停止也保證存檔！） ====================

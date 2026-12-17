@@ -138,6 +138,8 @@ javac --release 11 -cp "$ANDROID_JAR:$LITERT_CP" -d "$BUILD_DIR/classes" \
   "$APP_DIR/src/com/whypuss/whyllm/WebSearchEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/KnowledgeTools.java" \
   "$APP_DIR/src/com/whypuss/whyllm/McpClient.java" \
+  "$APP_DIR/src/com/whypuss/whyllm/GuiProtocolAdapter.java" \
+  "$APP_DIR/src/com/whypuss/whyllm/RlDatasetRecorder.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MainActivity.java"
 
 # 4. 轉為 Dalvik DEX（min-api 26 原生支援 multi-dex）
