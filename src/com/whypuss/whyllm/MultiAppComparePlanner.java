@@ -99,6 +99,34 @@ public class MultiAppComparePlanner {
             || lower.contains("格價") || lower.contains("格价");
     }
 
+    // 記憶體快取已安裝 App 清單，避免每次比價重複掃描 200 個 APK 資源造成啟動卡頓！
+    private static List<String[]> cachedLauncherApps = null;
+    private static long cachedLauncherTimeMs = 0L;
+
+    private static List<String[]> getCachedLauncherApps(Context ctx) {
+        long now = System.currentTimeMillis();
+        if (cachedLauncherApps != null && (now - cachedLauncherTimeMs) < 120_000L) {
+            return cachedLauncherApps;
+        }
+        PackageManager pm = ctx.getPackageManager();
+        String myPkg = ctx.getPackageName();
+        Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> installed = pm.queryIntentActivities(q, 0);
+        List<String[]> list = new ArrayList<>(installed.size());
+        for (ResolveInfo ri : installed) {
+            String pkg = ri.activityInfo.packageName;
+            if (myPkg.equals(pkg)) continue;
+            CharSequence l = ri.loadLabel(pm);
+            String label = (l != null) ? l.toString().trim() : "";
+            if (label.length() >= 2) {
+                list.add(new String[]{label, pkg});
+            }
+        }
+        cachedLauncherApps = list;
+        cachedLauncherTimeMs = now;
+        return list;
+    }
+
     /**
      * 從使用者一句話中解析出 2~4 個「手機上真的有裝的」目標 App ＋ 乾淨商品關鍵字。
      * 若未達 2 個已安裝 App，回傳 null（交給原本單 App 或一般聯網流程處理）。
@@ -108,14 +136,13 @@ public class MultiAppComparePlanner {
 
         String lower = userText.toLowerCase(Locale.US);
         PackageManager pm = ctx.getPackageManager();
-        String myPkg = ctx.getPackageName();
 
         // 依在句子中出現的位置排序，確保操作順序符合使用者口吻
         List<int[]> posAndIdx = new ArrayList<>();
         List<TargetApp> found = new ArrayList<>();
         Set<String> seenPkg = new LinkedHashSet<>();
 
-        // 1. 先比對購物／外賣／訂房別名表（僅收入手機真的有裝的 App）
+        // 1. 先比對購物／外賣／訂房別名表（僅收入手機真的有裝的 App，0ms 無需掃描全部桌面圖示！）
         for (String[] pair : SHOPPING_ALIASES) {
             String alias = pair[0];
             String pkg = pair[1];
@@ -123,29 +150,23 @@ public class MultiAppComparePlanner {
             if (idx < 0 || seenPkg.contains(pkg)) continue;
             if (pm.getLaunchIntentForPackage(pkg) != null) {
                 seenPkg.add(pkg);
-                String label = alias;
-                try {
-                    CharSequence l = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
-                    if (l != null && l.length() > 0) label = l.toString();
-                } catch (Throwable ignored) {}
                 posAndIdx.add(new int[]{idx, found.size()});
-                found.add(new TargetApp(label, pkg, alias));
+                found.add(new TargetApp(alias, pkg, alias));
             }
         }
 
-        // 2. 再動態掃描手機桌面所有已安裝 App（涵蓋任意未列在別名表的本地 App！）
-        Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> installed = pm.queryIntentActivities(q, 0);
-        for (ResolveInfo ri : installed) {
-            String pkg = ri.activityInfo.packageName;
-            if (myPkg.equals(pkg) || seenPkg.contains(pkg)) continue;
-            String label = ri.loadLabel(pm).toString().trim();
-            if (label.length() < 2) continue;
-            int idx = lower.indexOf(label.toLowerCase(Locale.US));
-            if (idx >= 0) {
-                seenPkg.add(pkg);
-                posAndIdx.add(new int[]{idx, found.size()});
-                found.add(new TargetApp(label, pkg, label));
+        // 2. 僅在別名表未湊齊 2 個 App 時，才查快取的桌面已安裝 App 清單（避免啟動比價卡頓 2~3 秒！）
+        if (found.size() < 2) {
+            for (String[] entry : getCachedLauncherApps(ctx)) {
+                String label = entry[0];
+                String pkg = entry[1];
+                if (seenPkg.contains(pkg)) continue;
+                int idx = lower.indexOf(label.toLowerCase(Locale.US));
+                if (idx >= 0) {
+                    seenPkg.add(pkg);
+                    posAndIdx.add(new int[]{idx, found.size()});
+                    found.add(new TargetApp(label, pkg, label));
+                }
             }
         }
 
@@ -158,16 +179,25 @@ public class MultiAppComparePlanner {
             if (ordered.size() >= 4) break;
         }
 
-        // 3. 抽出乾淨商品關鍵字（移除 App 名稱與比價動詞）
-        String prod = userText;
+        // 3. 抽出乾淨商品關鍵字（優先只取第一子句，避開「，找一個最便宜的給我」等尾句污染搜尋框！）
+        String firstClause = userText.split("[，,。！？!?\\n]")[0];
+        String prod = extractProductFromClause(firstClause, ordered);
+        if (prod.isEmpty()) {
+            prod = extractProductFromClause(userText, ordered);
+        }
+
+        return new ComparePlan(ordered, prod);
+    }
+
+    private static String extractProductFromClause(String raw, List<TargetApp> ordered) {
+        if (raw == null) return "";
+        String prod = raw;
         for (TargetApp ta : ordered) {
             prod = prod.replaceAll("(?i)" + Pattern.quote(ta.matchedAlias), " ");
             prod = prod.replaceAll("(?i)" + Pattern.quote(ta.displayName), " ");
         }
-        prod = prod.replaceAll("(幫我|帮我|請|请|打開|打开|對比|对比|比較|比较|比價|比价|格價|格价|一下|看看|看下|買|买|查|搜|搜尋|搜索|哪個便宜|哪个便宜|哪家便宜|邊間平|邊個平|最便宜|的價格|的价格|價格|价格|價錢|价钱|多少錢|多少钱|和|與|与|跟|同|還有|还有|以及|兩個|两个|幾個|几个|app|App|APP|[、，,。！？!?])", " ")
+        return prod.replaceAll("(幫我|帮我|請|请|打開|打开|對比|对比|比較|比较|比價|比价|格價|格价|一下|看看|看下|買|买|查|搜|搜尋|搜索|哪個便宜|哪个便宜|哪家便宜|邊間平|邊個平|最便宜|最划算|最平|找一個|找一个|挑一個|挑一个|選一個|选一个|給我|给我|的價格|的价格|價格|价格|價錢|价钱|多少錢|多少钱|的|和|與|与|跟|同|還有|还有|以及|兩個|两个|幾個|几个|哪個|哪个|哪家|app|App|APP|[、，,。！？!?])", " ")
             .replaceAll("\\s+", " ").trim();
-
-        return new ComparePlan(ordered, prod);
     }
 
     /** 判斷文字片段是否包含真實價格線索。 */

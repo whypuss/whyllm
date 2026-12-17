@@ -3157,7 +3157,7 @@ public class MainActivity extends Activity {
                                 AgentFloatingHud.Mood.ACTING, true
                             );
 
-                            // 1. 直接啟動該 App
+                            // 1. 直接啟動該 App，動態等待直到真的切到前景（冷啟動最長等 3.6s，熱啟動 <1s 秒進！）
                             final String pkgToOpen = app.packageName;
                             runOnUiThread(() -> {
                                 try {
@@ -3168,17 +3168,38 @@ public class MainActivity extends Activity {
                                     }
                                 } catch (Throwable ignored) {}
                             });
+                            boolean arrived = false;
                             for (int w = 0; w < 24 && !cmpStopped[0]; w++) {
                                 while (cmpPaused[0] && !cmpStopped[0]) {
                                     try { Thread.sleep(150); } catch (InterruptedException ignored) {}
                                 }
+                                try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+                                if (pkgToOpen.equals(svc.getCurrentPackageName())) {
+                                    arrived = true;
+                                    break;
+                                }
+                            }
+                            if (cmpStopped[0]) break;
+                            // 等首頁／開屏渲染穩定（1.2s），並順手關掉可能的開屏廣告或紅包彈窗
+                            for (int w = 0; w < (arrived ? 12 : 10) && !cmpStopped[0]; w++) {
                                 try { Thread.sleep(100); } catch (InterruptedException ignored) {}
                             }
                             if (cmpStopped[0]) break;
+                            if (svc.dismissCommonSplashOrPopup()) {
+                                for (int w = 0; w < 8 && !cmpStopped[0]; w++) {
+                                    try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                }
+                            }
 
-                            // 2. 先試 0ms 無障礙頂部搜尋框快搜（~1.5秒免等模型！）
+                            // 2. 先試通用無障礙頂部搜尋框快搜（三層定位：viewId → 文字 → 頂部寬膠囊搜尋欄）
                             boolean searched = false;
+                            String kwLower = comparePlan.productQuery.toLowerCase();
                             if (!comparePlan.productQuery.isEmpty()) {
+                                svc.updateHud(
+                                    "🛒 " + app.displayName + "：搜尋中",
+                                    "正在自動點擊搜尋欄並輸入「" + comparePlan.productQuery + "」…",
+                                    AgentFloatingHud.Mood.ACTING, true
+                                );
                                 searched = svc.tryAutoSearchInCurrentApp(comparePlan.productQuery);
                                 if (searched) {
                                     cLog.append("\n• ").append(app.displayName).append("：已自動填入並搜尋「").append(comparePlan.productQuery).append("」");
@@ -3188,37 +3209,48 @@ public class MainActivity extends Activity {
                                 }
                             }
 
-                            // 3. 若無障礙快搜未直接進商品列表，交由 MAI-UI / 視覺模型補最多 3 步點搜尋框或關開屏廣告
+                            // 3. 驗證是否真的進入「目標商品的搜尋結果頁」（絕不把淘寶／拼多多首頁猜你喜歡的隨機價格誤判成搜尋結果！）
                             List<String> firstScan = svc.dumpPriceOrientedSnippets();
                             int pricedNow = 0;
-                            for (String s : firstScan) if (MultiAppComparePlanner.looksLikePriceItem(s)) pricedNow++;
+                            int kwHitNow = 0;
+                            for (String s : firstScan) {
+                                if (MultiAppComparePlanner.looksLikePriceItem(s)) pricedNow++;
+                                if (!kwLower.isEmpty() && s.toLowerCase().contains(kwLower)) kwHitNow++;
+                            }
 
-                            if (!searched || pricedNow < 2) {
+                            if (!searched || (kwHitNow == 0 && pricedNow < 2)) {
                                 if (activeAgentHasVision() && !cmpStopped[0]) {
                                     GenerationConfig navCfg = cfgCopy.copy();
                                     navCfg.nPredict = 96;
                                     navCfg.temperature = 0f;
-                                    String subGoal = "在「" + app.displayName + "」中搜尋商品「" + comparePlan.productQuery + "」並進到價格列表頁（若出現開屏廣告先點跳過/關閉）";
-                                    for (int ns = 1; ns <= 3 && !cmpStopped[0]; ns++) {
+                                    String subGoal = "在「" + app.displayName + "」頂部點擊搜尋框並搜尋「" + comparePlan.productQuery
+                                        + "」（目前仍在首頁或被廣告遮擋，請先點頂部搜尋欄或關閉彈窗，不要點首頁推薦商品）";
+                                    for (int ns = 1; ns <= 4 && !cmpStopped[0]; ns++) {
                                         while (cmpPaused[0] && !cmpStopped[0]) {
                                             try { Thread.sleep(150); } catch (InterruptedException ignored) {}
                                         }
-                                        List<String> curScan = svc.dumpPriceOrientedSnippets();
-                                        int pCnt = 0;
-                                        for (String s : curScan) if (MultiAppComparePlanner.looksLikePriceItem(s)) pCnt++;
-                                        if (pCnt >= 3) break;
+                                        // 僅在「確實已搜尋」或「畫面上真的出現目標商品名（如拖把）+價格」時才提早結束導航！
+                                        if (ns > 1) {
+                                            List<String> curScan = svc.dumpPriceOrientedSnippets();
+                                            int pCnt = 0, kCnt = 0;
+                                            for (String s : curScan) {
+                                                if (MultiAppComparePlanner.looksLikePriceItem(s)) pCnt++;
+                                                if (!kwLower.isEmpty() && s.toLowerCase().contains(kwLower)) kCnt++;
+                                            }
+                                            if ((searched && pCnt >= 2) || (kCnt >= 1 && pCnt >= 2)) break;
+                                        }
 
                                         svc.updateHud(
-                                            "🛒 " + app.displayName + "（導航 " + ns + "/3）",
-                                            "由 " + activeAgentBackendName() + " 協助進入商品搜尋結果…",
+                                            "🛒 " + app.displayName + "（視覺導航 " + ns + "/4）",
+                                            "由 " + activeAgentBackendName() + " 定位搜尋框並搜尋「" + comparePlan.productQuery + "」…",
                                             AgentFloatingHud.Mood.THINKING, true
                                         );
                                         WhyLLMAccessibilityService.ScreenFrame nf = svc.captureScreenRgb(252);
                                         if (nf == null) break;
-                                        String uiH = svc.dumpCompactUiHints(14);
+                                        String uiH = svc.dumpCompactUiHints(12);
                                         String np = "目標：" + subGoal + "\n前景 App：" + app.packageName
                                             + (uiH.isEmpty() ? "" : ("\n可互動按鈕：" + uiH))
-                                            + "\n請執行下一步動作（到達含價格商品列表後輸出 done）。";
+                                            + "\n請執行下一步動作（點擊頂部搜尋框、輸入關鍵字或點搜索；確定已到達「" + comparePlan.productQuery + "」搜尋結果頁才輸出 done）。";
                                         String nOut = activeAgentInfer(
                                             GuiProtocolAdapter.buildSystemPrompt(cmpProto, subGoal), np, nf, navCfg, null
                                         ).trim();
@@ -3226,8 +3258,19 @@ public class MainActivity extends Activity {
                                             cmpProto, nOut, nf.width, nf.height, cmpUiTars15);
                                         if (pd.action == null || pd.action.isEmpty() || pd.action.toLowerCase().startsWith("done(")) break;
                                         executeVisualAction(svc, pd.action, new StringBuilder());
-                                        for (int w = 0; w < 18 && !cmpStopped[0]; w++) {
+                                        for (int w = 0; w < 14 && !cmpStopped[0]; w++) {
                                             try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                        }
+                                        // 視覺模型剛幫忙點開搜尋框或關掉彈窗後，立刻再跑一次 0ms 無障礙快搜直接把關鍵字填進去送出！
+                                        if (!searched && !comparePlan.productQuery.isEmpty() && !cmpStopped[0]) {
+                                            if (svc.tryAutoSearchInCurrentApp(comparePlan.productQuery)) {
+                                                searched = true;
+                                                cLog.append("\n• ").append(app.displayName).append("：已輔助定位並搜尋「").append(comparePlan.productQuery).append("」");
+                                                for (int w = 0; w < 22 && !cmpStopped[0]; w++) {
+                                                    try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                                }
+                                                break;
+                                            }
                                         }
                                     }
                                 }
