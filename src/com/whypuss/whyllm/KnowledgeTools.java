@@ -86,7 +86,8 @@ public class KnowledgeTools {
     public static boolean isPhoneControlIntent(String userText) {
         if (userText == null) return false;
         String lower = userText.toLowerCase(Locale.US);
-        return lower.contains("打開") || lower.contains("打开")
+        return MultiAppComparePlanner.isCompareIntent(userText)
+            || lower.contains("打開") || lower.contains("打开")
             || lower.contains("下載") || lower.contains("下载")
             || lower.contains("保存圖片") || lower.contains("保存图片")
             || lower.contains("相冊") || lower.contains("相册")

@@ -1,0 +1,225 @@
+package com.whypuss.whyllm;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+/**
+ * 跨 App 雙腦自動比價規劃器（零寫死 UI，支援手機上任意已安裝購物／訂房／外賣／社群 App）：
+ * - 偵測比價意圖並從指令中動態解析出多個目標 App（最多 4 個）＋ 商品關鍵字
+ * - 過濾雜訊按鈕，保留真實商品卡片（商品名稱＋價格＋銷量／店鋪）
+ * - 產出結構化比價 Prompt 交由 Gemma 4 LiteRT 一次完成對比表＋最划算推薦＋防踩坑提醒
+ */
+public class MultiAppComparePlanner {
+
+    public static final String COMPARE_SYSTEM_PROMPT =
+        "你是 whyllm 專業跨平台比價分析師。以下資料是剛才依序從使用者手機上多個真實 App 擷取到的商品與價格清單。\n"
+            + "請嚴格依據這些真實擷取數據（嚴禁憑空編造價格或店名），用清晰繁體中文輸出：\n"
+            + "1. 【各平台價格對比】：逐一列出每個平台抓到的代表商品、真實價格區間與主流規格；\n"
+            + "2. 【最划算推薦】：直接指出哪個平台／哪款最划算及理由；\n"
+            + "3. 【防踩坑提醒】：辨識出明顯是配件／保護套／二手／單耳機等低價引流項，提醒避免誤判。";
+
+    public static class TargetApp {
+        public final String displayName;
+        public final String packageName;
+        public final String matchedAlias;
+
+        public TargetApp(String displayName, String packageName, String matchedAlias) {
+            this.displayName = displayName;
+            this.packageName = packageName;
+            this.matchedAlias = matchedAlias;
+        }
+    }
+
+    public static class ComparePlan {
+        public final List<TargetApp> apps;
+        public final String productQuery;
+
+        public ComparePlan(List<TargetApp> apps, String productQuery) {
+            this.apps = apps;
+            this.productQuery = productQuery;
+        }
+    }
+
+    // 常見購物／外賣／訂房／二手 App 簡繁中英別名（僅供包名匹配，操作完全動態通用）
+    private static final String[][] SHOPPING_ALIASES = {
+        {"淘寶", "com.taobao.taobao"}, {"淘宝", "com.taobao.taobao"}, {"taobao", "com.taobao.taobao"},
+        {"天貓", "com.tmall.wireless"}, {"天猫", "com.tmall.wireless"},
+        {"京東", "com.jingdong.app.mall"}, {"京东", "com.jingdong.app.mall"}, {"jd", "com.jingdong.app.mall"},
+        {"拼多多", "com.xunmeng.pinduoduo"}, {"pdd", "com.xunmeng.pinduoduo"},
+        {"閑魚", "com.taobao.idlefish"}, {"闲鱼", "com.taobao.idlefish"},
+        {"得物", "com.shizhuang.duapp"},
+        {"唯品會", "com.achievo.vipshop"}, {"唯品会", "com.achievo.vipshop"},
+        {"小紅書", "com.xingin.xhs"}, {"小红书", "com.xingin.xhs"},
+        {"抖音", "com.ss.android.ugc.aweme"},
+        {"hktvmall", "com.hktv.android.hktvmall"}, {"hktv", "com.hktv.android.hktvmall"},
+        {"亞馬遜", "com.amazon.mShop.android.shopping"}, {"亚马逊", "com.amazon.mShop.android.shopping"}, {"amazon", "com.amazon.mShop.android.shopping"},
+        {"蝦皮", "com.shopee.tw"}, {"虾皮", "com.shopee.tw"}, {"shopee", "com.shopee.tw"},
+        {"旋轉拍賣", "com.thecarousell.Carousell"}, {"carousell", "com.thecarousell.Carousell"},
+        {"美團", "com.sankuai.meituan"}, {"美团", "com.sankuai.meituan"},
+        {"美團外賣", "com.sankuai.meituan.takeoutnew"}, {"美团外卖", "com.sankuai.meituan.takeoutnew"},
+        {"餓了麼", "me.ele"}, {"饿了么", "me.ele"},
+        {"keeta", "com.sankuai.meituan.keeta"},
+        {"foodpanda", "com.global.foodpanda.android"},
+        {"deliveroo", "com.deliveroo.orderapp"},
+        {"攜程", "ctrip.android.view"}, {"携程", "ctrip.android.view"},
+        {"trip.com", "ctrip.english"}, {"trip", "ctrip.english"},
+        {"agoda", "com.agoda.mobile.consumer"},
+        {"booking", "com.booking"},
+        {"klook", "com.klook"},
+        {"飛豬", "com.taobao.trip"}, {"飞猪", "com.taobao.trip"},
+        {"去哪兒", "com.Qunar"}, {"去哪儿", "com.Qunar"},
+        {"大眾點評", "com.dianping.v1"}, {"大众点评", "com.dianping.v1"},
+        {"price.com", "hk.com.price.android"}, {"price", "hk.com.price.android"},
+        {"百佳", "com.asw.pns"}, {"惠康", "com.dfi.yuu"}
+    };
+
+    private static final Pattern PRICE_CUE = Pattern.compile(
+        "(¥|￥|HK\\$|NT\\$|US\\$|\\$|MOP|RMB|\\d+\\s*(?:元|蚊|塊|块|起|折)|券後|券后|到手|預估|预估|已售|付款|評價|评价)"
+    );
+
+    public static boolean isCompareIntent(String text) {
+        if (text == null) return false;
+        String lower = text.toLowerCase(Locale.US);
+        return lower.contains("對比") || lower.contains("对比")
+            || lower.contains("比價") || lower.contains("比价")
+            || lower.contains("比較") || lower.contains("比较")
+            || lower.contains("哪個便宜") || lower.contains("哪个便宜")
+            || lower.contains("哪家便宜") || lower.contains("邊間平") || lower.contains("邊個平")
+            || lower.contains("格價") || lower.contains("格价");
+    }
+
+    /**
+     * 從使用者一句話中解析出 2~4 個「手機上真的有裝的」目標 App ＋ 乾淨商品關鍵字。
+     * 若未達 2 個已安裝 App，回傳 null（交給原本單 App 或一般聯網流程處理）。
+     */
+    public static ComparePlan parse(Context ctx, String userText) {
+        if (!isCompareIntent(userText)) return null;
+
+        String lower = userText.toLowerCase(Locale.US);
+        PackageManager pm = ctx.getPackageManager();
+        String myPkg = ctx.getPackageName();
+
+        // 依在句子中出現的位置排序，確保操作順序符合使用者口吻
+        List<int[]> posAndIdx = new ArrayList<>();
+        List<TargetApp> found = new ArrayList<>();
+        Set<String> seenPkg = new LinkedHashSet<>();
+
+        // 1. 先比對購物／外賣／訂房別名表（僅收入手機真的有裝的 App）
+        for (String[] pair : SHOPPING_ALIASES) {
+            String alias = pair[0];
+            String pkg = pair[1];
+            int idx = lower.indexOf(alias.toLowerCase(Locale.US));
+            if (idx < 0 || seenPkg.contains(pkg)) continue;
+            if (pm.getLaunchIntentForPackage(pkg) != null) {
+                seenPkg.add(pkg);
+                String label = alias;
+                try {
+                    CharSequence l = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
+                    if (l != null && l.length() > 0) label = l.toString();
+                } catch (Throwable ignored) {}
+                posAndIdx.add(new int[]{idx, found.size()});
+                found.add(new TargetApp(label, pkg, alias));
+            }
+        }
+
+        // 2. 再動態掃描手機桌面所有已安裝 App（涵蓋任意未列在別名表的本地 App！）
+        Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> installed = pm.queryIntentActivities(q, 0);
+        for (ResolveInfo ri : installed) {
+            String pkg = ri.activityInfo.packageName;
+            if (myPkg.equals(pkg) || seenPkg.contains(pkg)) continue;
+            String label = ri.loadLabel(pm).toString().trim();
+            if (label.length() < 2) continue;
+            int idx = lower.indexOf(label.toLowerCase(Locale.US));
+            if (idx >= 0) {
+                seenPkg.add(pkg);
+                posAndIdx.add(new int[]{idx, found.size()});
+                found.add(new TargetApp(label, pkg, label));
+            }
+        }
+
+        if (found.size() < 2) return null;
+
+        posAndIdx.sort((a, b) -> Integer.compare(a[0], b[0]));
+        List<TargetApp> ordered = new ArrayList<>();
+        for (int[] pi : posAndIdx) {
+            ordered.add(found.get(pi[1]));
+            if (ordered.size() >= 4) break;
+        }
+
+        // 3. 抽出乾淨商品關鍵字（移除 App 名稱與比價動詞）
+        String prod = userText;
+        for (TargetApp ta : ordered) {
+            prod = prod.replaceAll("(?i)" + Pattern.quote(ta.matchedAlias), " ");
+            prod = prod.replaceAll("(?i)" + Pattern.quote(ta.displayName), " ");
+        }
+        prod = prod.replaceAll("(幫我|帮我|請|请|打開|打开|對比|对比|比較|比较|比價|比价|格價|格价|一下|看看|看下|買|买|查|搜|搜尋|搜索|哪個便宜|哪个便宜|哪家便宜|邊間平|邊個平|最便宜|的價格|的价格|價格|价格|價錢|价钱|多少錢|多少钱|和|與|与|跟|同|還有|还有|以及|兩個|两个|幾個|几个|app|App|APP|[、，,。！？!?])", " ")
+            .replaceAll("\\s+", " ").trim();
+
+        return new ComparePlan(ordered, prod);
+    }
+
+    /** 判斷文字片段是否包含真實價格線索。 */
+    public static boolean looksLikePriceItem(String s) {
+        if (s == null || s.length() < 4) return false;
+        return PRICE_CUE.matcher(s).find();
+    }
+
+    /** 清洗並篩選每個 App 的商品價格清單（優先含價格符號的卡片，限制長度防超出上下文）。 */
+    public static List<String> selectTopPriceItems(List<String> rawItems, int maxCount) {
+        List<String> priced = new ArrayList<>();
+        List<String> others = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        for (String item : rawItems) {
+            if (item == null) continue;
+            String clean = item.replaceAll("\\s+", " ").trim();
+            if (clean.length() < 4 || !seen.add(clean)) continue;
+            if (clean.length() > 110) clean = clean.substring(0, 110) + "…";
+            if (looksLikePriceItem(clean)) priced.add(clean);
+            else if (clean.length() >= 8) others.add(clean);
+        }
+        List<String> out = new ArrayList<>(priced.subList(0, Math.min(maxCount, priced.size())));
+        int remain = maxCount - out.size();
+        for (int i = 0; i < remain && i < others.size(); i++) {
+            out.add(others.get(i));
+        }
+        return out;
+    }
+
+    public static String buildComparisonPrompt(
+        ComparePlan plan,
+        LinkedHashMap<String, List<String>> appItemsMap,
+        String rawUserText
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("使用者原始要求：").append(rawUserText).append("\n");
+        if (!plan.productQuery.isEmpty()) {
+            sb.append("比價商品：").append(plan.productQuery).append("\n");
+        }
+        sb.append("\n以下是剛才從各平台真實擷取的商品與價格卡片：\n");
+        for (Map.Entry<String, List<String>> e : appItemsMap.entrySet()) {
+            sb.append("\n=== 平台：").append(e.getKey()).append(" ===\n");
+            List<String> top = selectTopPriceItems(e.getValue(), 16);
+            if (top.isEmpty()) {
+                sb.append("（未抓到文字價格，請參考附帶畫面或註明該平台無文字資料）\n");
+            } else {
+                for (int i = 0; i < top.size(); i++) {
+                    sb.append(i + 1).append(". ").append(top.get(i)).append("\n");
+                }
+            }
+        }
+        sb.append("\n請產出完整的跨平台價格對比報告與最划算推薦。");
+        return sb.toString();
+    }
+}

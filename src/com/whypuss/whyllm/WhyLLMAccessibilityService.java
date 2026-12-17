@@ -872,6 +872,148 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         return null;
     }
 
+    /**
+     * 以商品卡片為單位（同一容器內將「商品名稱 | 價格 | 銷量/店鋪」合併成單行），
+     * 避免標題與價格拆散導致模型張冠李戴！
+     */
+    public List<String> dumpPriceOrientedSnippets() {
+        List<String> out = new ArrayList<>();
+        AccessibilityNodeInfo root = getTargetAppRoot();
+        if (root == null) return out;
+        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
+        collectCardGroups(root, seen, 0);
+        // 若該 App 結構極度扁平沒有明顯卡片群組，退回一般文字節錄補齊
+        if (seen.size() < 3) {
+            for (String s : dumpVisibleFeedSnippets(24, 4)) {
+                if (s != null && s.length() >= 4) seen.add(s);
+            }
+        }
+        out.addAll(seen);
+        return out;
+    }
+
+    private void collectCardGroups(AccessibilityNodeInfo node, java.util.Set<String> out, int depth) {
+        if (node == null || depth > 14 || out.size() >= 40) return;
+        int cnt = node.getChildCount();
+        // 偵測中小型商品卡片容器（2~10 個子節點，且內部文字總數適中並含價格線索）
+        if (cnt >= 2 && cnt <= 10 && depth >= 2) {
+            List<String> parts = new ArrayList<>();
+            gatherLeafTexts(node, parts, 0, 8);
+            if (parts.size() >= 2 && parts.size() <= 8) {
+                String joined = String.join(" | ", parts);
+                if (joined.length() >= 6 && joined.length() <= 140 && MultiAppComparePlanner.looksLikePriceItem(joined)) {
+                    out.add(joined);
+                    return; // 已將整張商品卡打包，不再重複拆細
+                }
+            }
+        }
+        for (int i = 0; i < cnt; i++) {
+            collectCardGroups(node.getChild(i), out, depth + 1);
+        }
+    }
+
+    private void gatherLeafTexts(AccessibilityNodeInfo node, List<String> out, int depth, int maxParts) {
+        if (node == null || depth > 5 || out.size() >= maxParts) return;
+        CharSequence t = node.getText();
+        CharSequence cd = node.getContentDescription();
+        String s = (t != null && t.length() > 0) ? t.toString().trim()
+            : (cd != null && cd.length() > 0 ? cd.toString().trim() : "");
+        if (!s.isEmpty() && s.length() <= 60 && !out.contains(s)) {
+            out.add(s);
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt && out.size() < maxParts; i++) {
+            gatherLeafTexts(node.getChild(i), out, depth + 1, maxParts);
+        }
+    }
+
+    /**
+     * 0 毫秒無障礙快搜：在目前前景 App 頂部區域（前 25% 高度）尋找搜尋框，點擊、填入商品關鍵字並送出搜尋。
+     * 成功觸發搜尋回傳 true；若遇到廣告彈窗或自訂繪製圖示回傳 false（自動無縫交棒給 MAI-UI 視覺步驟）。
+     */
+    public boolean tryAutoSearchInCurrentApp(String keyword) {
+        if (keyword == null || keyword.trim().isEmpty()) return false;
+        AccessibilityNodeInfo root = getTargetAppRoot();
+        if (root == null) return false;
+        int[] sz = getRealScreenSize();
+        int topLimitY = (int) (sz[1] * 0.25f);
+
+        AccessibilityNodeInfo searchBox = findTopSearchNode(root, topLimitY, 0);
+        if (searchBox == null) return false;
+
+        Rect r = new Rect();
+        searchBox.getBoundsInScreen(r);
+        if (r.width() < 20 || r.height() < 16) return false;
+        int nx = Math.max(0, Math.min(1000, Math.round(r.exactCenterX() * 1000f / sz[0])));
+        int ny = Math.max(0, Math.min(1000, Math.round(r.exactCenterY() * 1000f / sz[1])));
+        if (!performTapXY(nx, ny)) return false;
+        try { Thread.sleep(850); } catch (InterruptedException ignored) {}
+
+        // 找已聚焦或頁面上第一個可編輯 EditText 填入關鍵字
+        AccessibilityNodeInfo root2 = getTargetAppRoot();
+        if (root2 == null) return false;
+        AccessibilityNodeInfo edit = root2.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        if (edit == null || !edit.isEditable()) {
+            edit = findFirstEditable(root2, 0);
+        }
+        if (edit == null) return false;
+
+        boolean typed = false;
+        Bundle args = new Bundle();
+        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, keyword);
+        if (edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            typed = true;
+        } else {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("whyllm_cmp_q", keyword));
+                typed = edit.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+            }
+        }
+        if (!typed) return false;
+        try { Thread.sleep(450); } catch (InterruptedException ignored) {}
+
+        // 優先點頁面上明確的「搜索 / 搜尋 / Search」送出按鈕，否則觸發 IME Enter
+        String clickedSearch = clickNodeContainingAny("搜索", "搜尋", "Search", "找寶貝", "找商品");
+        if (clickedSearch == null && Build.VERSION.SDK_INT >= 30) {
+            edit.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+        }
+        return true;
+    }
+
+    private AccessibilityNodeInfo findTopSearchNode(AccessibilityNodeInfo node, int maxY, int depth) {
+        if (node == null || depth > 14) return null;
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        if (r.top >= 0 && r.bottom <= maxY && r.width() > 60 && r.height() > 24) {
+            if (node.isEditable()) return node;
+            CharSequence t = node.getText();
+            CharSequence cd = node.getContentDescription();
+            String combined = ((t != null ? t.toString() : "") + " " + (cd != null ? cd.toString() : "")).toLowerCase();
+            if (combined.contains("搜索") || combined.contains("搜尋") || combined.contains("search")
+                || combined.contains("搜商品") || combined.contains("找寶貝") || combined.contains("大家都在搜")) {
+                return node;
+            }
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt; i++) {
+            AccessibilityNodeInfo hit = findTopSearchNode(node.getChild(i), maxY, depth + 1);
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+
+    private AccessibilityNodeInfo findFirstEditable(AccessibilityNodeInfo node, int depth) {
+        if (node == null || depth > 14) return null;
+        if (node.isEditable()) return node;
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt; i++) {
+            AccessibilityNodeInfo hit = findFirstEditable(node.getChild(i), depth + 1);
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+
     /** 點擊座標 (normX, normY) 聚焦輸入框並注入文字。 */
     public boolean performInputXY(int normX, int normY, String text) {
         if (!performTapXY(normX, normY)) return false;

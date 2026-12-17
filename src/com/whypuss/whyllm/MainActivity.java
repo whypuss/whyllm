@@ -3095,6 +3095,277 @@ public class MainActivity extends Activity {
                     }
                 }
 
+                // 🛒 跨 App 雙腦自動比價管線（Collect-All → Handoff Once：MAI-UI 一口氣採集多個 App → 只切一次 Gemma 4 總結比價！）
+                MultiAppComparePlanner.ComparePlan comparePlan = MultiAppComparePlanner.parse(MainActivity.this, text);
+                if (comparePlan != null) {
+                    StringBuilder cLog = new StringBuilder();
+                    java.util.LinkedHashMap<String, List<String>> appPriceMap = new java.util.LinkedHashMap<>();
+                    List<WhyLLMAccessibilityService.ScreenFrame> fallbackFrames = new ArrayList<>();
+                    final boolean[] cmpStopped = {false};
+                    final boolean[] cmpPaused = {false};
+                    activeAgentStopRef = cmpStopped;
+
+                    if (!WhyLLMAccessibilityService.isRunning()) {
+                        String msg = "偵測到跨 App 比價（" + comparePlan.apps.size() + " 個平台），請先點右上角 ⋮ → 開啟「無障礙操作」。";
+                        runOnUiThread(() -> {
+                            targetSession.messages.add(new ChatMsg(false, msg, "跨 App 比價"));
+                            saveChatHistoryToDisk();
+                            if (targetSession == activeSession) {
+                                placeholder[0].setText(msg);
+                                placeholder[1].setText("跨 App 比價");
+                                placeholder[1].setVisibility(View.VISIBLE);
+                                scrollToBottom();
+                            }
+                        });
+                        return;
+                    }
+
+                    PowerManager.WakeLock cmpWake = null;
+                    try {
+                        PowerManager pmSys = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                        if (pmSys != null) {
+                            cmpWake = pmSys.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ON_AFTER_RELEASE, "whyllm:compare");
+                            cmpWake.acquire(8 * 60 * 1000L);
+                        }
+                    } catch (Throwable ignored) {}
+
+                    WhyLLMAccessibilityService cInitSvc = WhyLLMAccessibilityService.getInstance();
+                    if (cInitSvc != null) {
+                        cInitSvc.showHud("🛒 跨 App 比價準備中", new AgentFloatingHud.HudListener() {
+                            @Override public void onStopRequested() { cmpStopped[0] = true; cmpPaused[0] = false; }
+                            @Override public void onSteerMessage(String m) {}
+                            @Override public void onFinishBurstNow() {}
+                            @Override public void onTogglePause(boolean p) { cmpPaused[0] = p; }
+                        });
+                    }
+
+                    try {
+                        GuiProtocolAdapter.Protocol cmpProto = GuiProtocolAdapter.detectProtocol(modelLabel);
+                        boolean cmpUiTars15 = modelLabel != null && modelLabel.toLowerCase().contains("ui-tars-1.5");
+
+                        // ===== 第一階段：全程由目前控手機模型（MAI-UI / UI-TARS）一口氣跑完所有 App，絕不中途反覆切換模型 =====
+                        for (int ai = 0; ai < comparePlan.apps.size() && !cmpStopped[0]; ai++) {
+                            MultiAppComparePlanner.TargetApp app = comparePlan.apps.get(ai);
+                            List<String> itemsForApp = new ArrayList<>();
+                            appPriceMap.put(app.displayName, itemsForApp);
+
+                            WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
+                            if (svc == null) break;
+                            svc.updateHud(
+                                "🛒 採集 " + (ai + 1) + "/" + comparePlan.apps.size() + "：" + app.displayName,
+                                "正在打開「" + app.displayName + "」搜尋「" + comparePlan.productQuery + "」…",
+                                AgentFloatingHud.Mood.ACTING, true
+                            );
+
+                            // 1. 直接啟動該 App
+                            final String pkgToOpen = app.packageName;
+                            runOnUiThread(() -> {
+                                try {
+                                    Intent li = getPackageManager().getLaunchIntentForPackage(pkgToOpen);
+                                    if (li != null) {
+                                        li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                        startActivity(li);
+                                    }
+                                } catch (Throwable ignored) {}
+                            });
+                            for (int w = 0; w < 24 && !cmpStopped[0]; w++) {
+                                while (cmpPaused[0] && !cmpStopped[0]) {
+                                    try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+                                }
+                                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                            }
+                            if (cmpStopped[0]) break;
+
+                            // 2. 先試 0ms 無障礙頂部搜尋框快搜（~1.5秒免等模型！）
+                            boolean searched = false;
+                            if (!comparePlan.productQuery.isEmpty()) {
+                                searched = svc.tryAutoSearchInCurrentApp(comparePlan.productQuery);
+                                if (searched) {
+                                    cLog.append("\n• ").append(app.displayName).append("：已自動填入並搜尋「").append(comparePlan.productQuery).append("」");
+                                    for (int w = 0; w < 22 && !cmpStopped[0]; w++) {
+                                        try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                    }
+                                }
+                            }
+
+                            // 3. 若無障礙快搜未直接進商品列表，交由 MAI-UI / 視覺模型補最多 3 步點搜尋框或關開屏廣告
+                            List<String> firstScan = svc.dumpPriceOrientedSnippets();
+                            int pricedNow = 0;
+                            for (String s : firstScan) if (MultiAppComparePlanner.looksLikePriceItem(s)) pricedNow++;
+
+                            if (!searched || pricedNow < 2) {
+                                if (activeAgentHasVision() && !cmpStopped[0]) {
+                                    GenerationConfig navCfg = cfgCopy.copy();
+                                    navCfg.nPredict = 96;
+                                    navCfg.temperature = 0f;
+                                    String subGoal = "在「" + app.displayName + "」中搜尋商品「" + comparePlan.productQuery + "」並進到價格列表頁（若出現開屏廣告先點跳過/關閉）";
+                                    for (int ns = 1; ns <= 3 && !cmpStopped[0]; ns++) {
+                                        while (cmpPaused[0] && !cmpStopped[0]) {
+                                            try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+                                        }
+                                        List<String> curScan = svc.dumpPriceOrientedSnippets();
+                                        int pCnt = 0;
+                                        for (String s : curScan) if (MultiAppComparePlanner.looksLikePriceItem(s)) pCnt++;
+                                        if (pCnt >= 3) break;
+
+                                        svc.updateHud(
+                                            "🛒 " + app.displayName + "（導航 " + ns + "/3）",
+                                            "由 " + activeAgentBackendName() + " 協助進入商品搜尋結果…",
+                                            AgentFloatingHud.Mood.THINKING, true
+                                        );
+                                        WhyLLMAccessibilityService.ScreenFrame nf = svc.captureScreenRgb(252);
+                                        if (nf == null) break;
+                                        String uiH = svc.dumpCompactUiHints(14);
+                                        String np = "目標：" + subGoal + "\n前景 App：" + app.packageName
+                                            + (uiH.isEmpty() ? "" : ("\n可互動按鈕：" + uiH))
+                                            + "\n請執行下一步動作（到達含價格商品列表後輸出 done）。";
+                                        String nOut = activeAgentInfer(
+                                            GuiProtocolAdapter.buildSystemPrompt(cmpProto, subGoal), np, nf, navCfg, null
+                                        ).trim();
+                                        GuiProtocolAdapter.ParsedDecision pd = GuiProtocolAdapter.parseOutput(
+                                            cmpProto, nOut, nf.width, nf.height, cmpUiTars15);
+                                        if (pd.action == null || pd.action.isEmpty() || pd.action.toLowerCase().startsWith("done(")) break;
+                                        executeVisualAction(svc, pd.action, new StringBuilder());
+                                        for (int w = 0; w < 18 && !cmpStopped[0]; w++) {
+                                            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 4. 在商品列表頁連滑 3 頁（0 毫秒卡片分組抓取「商品標題 | 價格 | 銷量」）
+                            java.util.LinkedHashSet<String> appDedup = new java.util.LinkedHashSet<>();
+                            for (int pg = 0; pg < 3 && !cmpStopped[0]; pg++) {
+                                List<String> cards = svc.dumpPriceOrientedSnippets();
+                                appDedup.addAll(cards);
+                                svc.updateHud(
+                                    "🛒 採集 " + app.displayName + "（第 " + (pg + 1) + "/3 頁）",
+                                    "已收錄 " + appDedup.size() + " 筆商品卡片…",
+                                    AgentFloatingHud.Mood.ACTING, false
+                                );
+                                if (pg == 0) {
+                                    int pCnt = 0;
+                                    for (String s : appDedup) if (MultiAppComparePlanner.looksLikePriceItem(s)) pCnt++;
+                                    if (pCnt < 2 && fallbackFrames.size() < 4) {
+                                        WhyLLMAccessibilityService.ScreenFrame ff = svc.captureScreenRgb(252);
+                                        if (ff != null) fallbackFrames.add(ff);
+                                    }
+                                }
+                                if (pg < 2) {
+                                    svc.performScroll("down");
+                                    for (int w = 0; w < 15 && !cmpStopped[0]; w++) {
+                                        try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                    }
+                                }
+                            }
+                            itemsForApp.addAll(appDedup);
+                            cLog.append(String.format("\n✓ %s：採集 %d 筆商品卡片", app.displayName, itemsForApp.size()));
+                            final String liveProg = "【跨 App 採集中…】" + cLog.toString();
+                            runOnUiThread(() -> {
+                                if (targetSession == activeSession) placeholder[0].setText(liveProg);
+                            });
+                        }
+
+                        // ===== 第二階段：唯一一次雙腦接力（嚴格先卸載 MAI-UI → 載入 Gemma 4 LiteRT → 一次產出完整比價報告 → 切回 MAI-UI）=====
+                        if (!cmpStopped[0]) {
+                            WhyLLMAccessibilityService sumSvc = WhyLLMAccessibilityService.getInstance();
+                            boolean handedOff = false;
+                            File prevGguf = null;
+                            File summaryLitert = (dualBrainHandoff && vlmLoaded) ? findBestSummaryLitertModel() : null;
+                            WhyLLMAccessibilityService.ScreenFrame cmpCollage = fallbackFrames.isEmpty()
+                                ? null : WhyLLMAccessibilityService.ScreenFrame.stitchContactSheet(fallbackFrames);
+
+                            if (summaryLitert != null) {
+                                prevGguf = (currentModelName != null) ? new File(getModelsDir(), currentModelName) : findMainGgufFile();
+                                if (sumSvc != null) {
+                                    sumSvc.updateHud("🧠 雙腦接力比價中",
+                                        "全部 App 採集完成！卸載 " + modelLabel + " → 切換 " + summaryLitert.getName() + " 一次分析…",
+                                        AgentFloatingHud.Mood.LEARNING, true);
+                                }
+                                try {
+                                    VlmNativeEngine.unload();
+                                    boolean lVis = LiteRtEngine.load(getApplicationContext(), summaryLitert, litertBackendPref);
+                                    if (cmpCollage == null || lVis) {
+                                        handedOff = true;
+                                        cLog.append("\n🧠 [雙腦接力] 已切至 ").append(summaryLitert.getName())
+                                            .append("（").append(LiteRtEngine.getBackendName()).append("）進行跨平台總結比價");
+                                    } else {
+                                        LiteRtEngine.unload();
+                                        if (prevGguf != null && prevGguf.exists()) {
+                                            VlmNativeEngine.load(prevGguf, findMmprojFileFor(prevGguf), useVulkanGpu);
+                                        }
+                                    }
+                                } catch (Throwable ht) {
+                                    LiteRtEngine.unload();
+                                    if (prevGguf != null && prevGguf.exists()) {
+                                        try { VlmNativeEngine.load(prevGguf, findMmprojFileFor(prevGguf), useVulkanGpu); } catch (Throwable ignored) {}
+                                    }
+                                }
+                            }
+
+                            try {
+                                String cmpPrompt = MultiAppComparePlanner.buildComparisonPrompt(comparePlan, appPriceMap, text);
+                                GenerationConfig cmpCfg = cfgCopy.copy();
+                                cmpCfg.nPredict = 720;
+                                cmpCfg.temperature = 0.2f;
+
+                                Qwen3NativeEngine.StreamCallback cmpCb = partial -> runOnUiThread(() -> {
+                                    if (targetSession == activeSession && partial != null && !partial.isEmpty()) {
+                                        placeholder[0].setText("【跨 App 價格對比報告（生成中…）】\n" + partial);
+                                        scrollToBottom();
+                                    }
+                                });
+
+                                long tSum0 = System.nanoTime();
+                                String report = (handedOff
+                                    ? LiteRtEngine.infer(MultiAppComparePlanner.COMPARE_SYSTEM_PROMPT, cmpPrompt, cmpCollage, cmpCfg, cmpCb)
+                                    : activeAgentInfer(MultiAppComparePlanner.COMPARE_SYSTEM_PROMPT, cmpPrompt, cmpCollage, cmpCfg, cmpCb)).trim();
+                                double sumSec = (System.nanoTime() - tSum0) / 1e9;
+                                String usedBe = handedOff ? LiteRtEngine.getBackendName() : activeAgentBackendName();
+                                cLog.append(String.format("\n⚡ 跨平台比價分析（%s）：%.1f 秒", usedBe, sumSec));
+                                if (handedOff || litertLoaded) {
+                                    String bi = LiteRtEngine.getLastBenchmarkSummary();
+                                    if (!bi.isEmpty()) cLog.append("\n⚡ LiteRT 效能：").append(bi);
+                                }
+                                if (!report.isEmpty()) {
+                                    cLog.insert(0, "【跨 App 價格對比報告】\n" + report + "\n\n--- 採集紀錄 ---");
+                                }
+                            } finally {
+                                if (handedOff) {
+                                    LiteRtEngine.unload();
+                                    if (prevGguf != null && prevGguf.exists()) {
+                                        try {
+                                            VlmNativeEngine.load(prevGguf, findMmprojFileFor(prevGguf), useVulkanGpu);
+                                            cLog.append("\n🧠 [接力完成] 已自動載回控手機模型：").append(prevGguf.getName());
+                                        } catch (Throwable ignored) {}
+                                    }
+                                }
+                            }
+                        } else {
+                            cLog.append("\n[使用者已手動停止比價]");
+                        }
+                    } finally {
+                        WhyLLMAccessibilityService endS = WhyLLMAccessibilityService.getInstance();
+                        if (endS != null) endS.dismissHud();
+                        try { if (cmpWake != null && cmpWake.isHeld()) cmpWake.release(); } catch (Throwable ignored) {}
+                    }
+
+                    double totalSec = (System.nanoTime() - t0) / 1e9;
+                    String finalText = cLog.toString().trim();
+                    String finalMeta = String.format("🛒 跨 App 雙腦比價（%d平台）· %.1f 秒", comparePlan.apps.size(), totalSec);
+                    runOnUiThread(() -> {
+                        targetSession.messages.add(new ChatMsg(false, finalText, finalMeta));
+                        saveChatHistoryToDisk();
+                        if (targetSession == activeSession) {
+                            placeholder[0].setText(finalText);
+                            placeholder[1].setText(finalMeta);
+                            placeholder[1].setVisibility(View.VISIBLE);
+                            scrollToBottom();
+                        }
+                    });
+                    return;
+                }
+
                 String autoKnowledgeTool = KnowledgeTools.detectAutoTool(MainActivity.this, text);
                 boolean wantsKnowledgeRag = (autoKnowledgeTool != null);
                 boolean wantsVisualAgent = !wantsKnowledgeRag && (text.contains("打開") || text.contains("打开") || text.contains("刷")
