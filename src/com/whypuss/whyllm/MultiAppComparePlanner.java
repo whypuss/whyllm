@@ -93,12 +93,26 @@ public class MultiAppComparePlanner {
     public static boolean isCompareIntent(String text) {
         if (text == null) return false;
         String lower = text.toLowerCase(Locale.US);
-        return lower.contains("對比") || lower.contains("对比")
+        if (lower.contains("對比") || lower.contains("对比")
             || lower.contains("比價") || lower.contains("比价")
             || lower.contains("比較") || lower.contains("比较")
             || lower.contains("哪個便宜") || lower.contains("哪个便宜")
             || lower.contains("哪家便宜") || lower.contains("邊間平") || lower.contains("邊個平")
-            || lower.contains("格價") || lower.contains("格价");
+            || lower.contains("最便宜") || lower.contains("最平") || lower.contains("最划算")
+            || lower.contains("最低價") || lower.contains("最低价") || lower.contains("便宜")
+            || lower.contains("性價比") || lower.contains("性价比")
+            || lower.contains("格價") || lower.contains("格价")) {
+            return true;
+        }
+        // 若同一句同時提到 2 個以上購物／外賣／訂房別名（如「淘寶和拼多多」），自動視為跨 App 比價！
+        Set<String> hitPkgs = new LinkedHashSet<>();
+        for (String[] pair : SHOPPING_ALIASES) {
+            if (lower.contains(pair[0].toLowerCase(Locale.US))) {
+                hitPkgs.add(pair[1]);
+                if (hitPkgs.size() >= 2) return true;
+            }
+        }
+        return false;
     }
 
     // 記憶體快取已安裝 App 清單，避免每次比價重複掃描 200 個 APK 資源造成啟動卡頓！
@@ -201,7 +215,7 @@ public class MultiAppComparePlanner {
             prod = prod.replaceAll("(?i)" + Pattern.quote(ta.matchedAlias), " ");
             prod = prod.replaceAll("(?i)" + Pattern.quote(ta.displayName), " ");
         }
-        return prod.replaceAll("(幫我|帮我|請|请|打開|打开|對比|对比|比較|比较|比價|比价|格價|格价|一下|看看|看下|買|买|查|搜|搜尋|搜索|哪個便宜|哪个便宜|哪家便宜|邊間平|邊個平|最便宜|最划算|最平|找一個|找一个|挑一個|挑一个|選一個|选一个|給我|给我|的價格|的价格|價格|价格|價錢|价钱|多少錢|多少钱|的|和|與|与|跟|同|還有|还有|以及|兩個|两个|幾個|几个|哪個|哪个|哪家|app|App|APP|[、，,。！？!?])", " ")
+        return prod.replaceAll("(幫我|帮我|請|请|去|在|打開|打开|對比|对比|比較|比较|比價|比价|格價|格价|一下|看看|看下|買|买|查|找|搵|搜|搜尋|搜索|哪個便宜|哪个便宜|哪家便宜|邊間平|邊個平|最便宜|最划算|最平|最低價|最低价|便宜|找一個|找一个|挑一個|挑一个|選一個|选一个|給我|给我|的價格|的价格|價格|价格|價錢|价钱|多少錢|多少钱|的|和|與|与|跟|同|還有|还有|以及|兩個|两个|幾個|几个|哪個|哪个|哪家|app|App|APP|[、，,。！？!?])", " ")
             .replaceAll("\\s+", " ").trim();
     }
 

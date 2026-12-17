@@ -104,12 +104,14 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
 
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = 4096;
-        // 關鍵防卡：n_ubatch=128 把 Vulkan 計算拆成 ~25ms 短切片，避免獨佔 GPU 佇列卡死 Android SurfaceFlinger！
-        cparams.n_batch = 256;
-        cparams.n_ubatch = 128;
-        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        cparams.type_k = GGML_TYPE_Q8_0;
-        cparams.type_v = GGML_TYPE_Q8_0;
+        // 關鍵效能修復（天璣 9400 Immortalis-G925 Vulkan）：
+        // 1. n_ubatch=256 對齊 image_max_tokens=192，讓整張截圖單次通過 Vulkan 不拆碎；
+        // 2. flash_attn 用 AUTO ＋ KV 用原生硬體 FP16（2B 僅 ~70MB），徹底避開 Mali 強制 FA+Q8_0 觸發 30 秒慢速標量退路！
+        cparams.n_batch = 512;
+        cparams.n_ubatch = 256;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cparams.type_k = GGML_TYPE_F16;
+        cparams.type_v = GGML_TYPE_F16;
         cparams.n_threads = decode_threads;
         cparams.n_threads_batch = batch_threads;
 
@@ -127,8 +129,9 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
             // 搭配 n_ubatch=128 切片與標準優先權保持系統流暢；若 GPU 不相容自動退回 CPU。
             vparams.use_gpu = gpu_now;
             vparams.n_threads = vision_threads;
-            vparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-            vparams.image_max_tokens = 256;
+            // 視覺編碼器切回 AUTO，避免在 ARM Mali/Immortalis Vulkan 強制開啟 FA 導致編譯/執行卡死 30 秒！
+            vparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+            vparams.image_max_tokens = 192;
             vparams.print_timings = false;
             vparams.warmup = false;
             g_mtmd = mtmd_init_from_file(mmproj_path.c_str(), g_model, vparams);
@@ -261,8 +264,8 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
             return env->NewStringUTF("");
         }
 
-        // 對齊 n_ubatch=128，讓 Vulkan Prefill 切片化不卡螢幕
-        int32_t eval_rc = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, 128, true, &n_past);
+        // 對齊 n_ubatch=256，讓單張 224px 截圖（<=192 visual tokens）一次送進 Vulkan 評估，避免拆批卡頓
+        int32_t eval_rc = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, 256, true, &n_past);
         mtmd_input_chunks_free(chunks);
         if (eval_rc != 0) {
             g_err = "mtmd_helper_eval_chunks 失敗 (" + std::to_string(eval_rc) + ")";
