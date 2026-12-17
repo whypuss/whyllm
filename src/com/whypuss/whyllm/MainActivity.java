@@ -3190,6 +3190,30 @@ public class MainActivity extends Activity {
                                     try { Thread.sleep(100); } catch (InterruptedException ignored) {}
                                 }
                             }
+                            if (cmpStopped[0]) break;
+
+                            // 1.5 強制確保回到該 App「主頁頂部」（避免上次背景停在商品頁／購物車／消息／店鋪頁搜錯地方！）
+                            svc.updateHud(
+                                "🛒 " + app.displayName + "：回到首頁",
+                                "確認位於主頁頂部搜尋欄…",
+                                AgentFloatingHud.Mood.ACTING, true
+                            );
+                            if (!svc.ensureOnAppHomeTab(pkgToOpen) && !cmpStopped[0]) {
+                                // 若連按返回鍵不小心退回桌面，立刻把目標 App 重新拉回前景（此時必定落在首頁！）
+                                runOnUiThread(() -> {
+                                    try {
+                                        Intent li = getPackageManager().getLaunchIntentForPackage(pkgToOpen);
+                                        if (li != null) {
+                                            li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                            startActivity(li);
+                                        }
+                                    } catch (Throwable ignored) {}
+                                });
+                                for (int w = 0; w < 14 && !cmpStopped[0]; w++) {
+                                    try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                }
+                            }
+                            if (cmpStopped[0]) break;
 
                             // 2. 先試通用無障礙頂部搜尋框快搜（三層定位：viewId → 文字 → 頂部寬膠囊搜尋欄）
                             boolean searched = false;

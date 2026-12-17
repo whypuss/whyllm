@@ -1140,6 +1140,140 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         return hit != null;
     }
 
+    private static final String[] MAIN_TAB_MARKERS = {
+        "首頁", "首页", "主頁", "主页", "消息", "我的", "個人中心", "个人中心",
+        "分類", "分类", "聊天", "多多視頻", "多多视频", "home", "profile"
+    };
+
+    private static final String[] HOME_TAB_LABELS = {
+        "首頁", "首页", "主頁", "主页", "淘寶", "淘宝", "淘", "home", "推薦", "推荐"
+    };
+
+    /**
+     * 確保目標 App 回到「真正的首頁頂部」（解決背景恢復時停在商品詳情頁、購物車、消息、我的、直播間或舊搜尋頁的問題）：
+     *   1) 若目前不在主框架（底部沒有主分頁列，例如在商品頁／舊搜尋頁／直播間），自動連續按返回鍵退回主框架（最多 4 次，絕不退出 App）；
+     *   2) 點擊左下角「首頁 / 首页 / 淘 / Home」主分頁切回主頁；
+     *   3) 若主頁原本往下滑過導致頂部搜尋欄被收起，補點一次首頁鍵自動滾回最頂端，讓主搜尋欄 100% 露出！
+     * 回傳 false 僅代表途中意外退出了目標 App（呼叫端可順手拉回）。
+     */
+    public boolean ensureOnAppHomeTab(String expectedPkg) {
+        if (expectedPkg == null || expectedPkg.isEmpty()) return true;
+        int[] sz = getRealScreenSize();
+        int bottomStartY = (int) (sz[1] * 0.86f);
+
+        // 1. 先從深層子頁（商品詳情／店鋪頁／舊搜尋結果／直播間）按返回鍵退回有底部主分頁列的畫面
+        for (int b = 0; b < 4; b++) {
+            if (!expectedPkg.equals(getCurrentPackageName())) return false;
+            if (hasMainBottomTabBar(bottomStartY)) break;
+            // 若在子頁剛好有彈窗擋路先關掉
+            dismissCommonSplashOrPopup();
+            performBack();
+            try { Thread.sleep(680); } catch (InterruptedException ignored) {}
+        }
+        if (!expectedPkg.equals(getCurrentPackageName())) return false;
+
+        // 2. 點擊底部左下角「首頁」分頁（若本來在購物車／消息／我的／分類，會立刻切回首頁）
+        boolean tappedHome = tapBottomLeftHomeTab(sz[0], bottomStartY);
+        if (tappedHome) {
+            try { Thread.sleep(750); } catch (InterruptedException ignored) {}
+        }
+
+        // 3. 檢查頂部搜尋欄是否已露出；若首頁原本往下滑過而隱藏了搜尋欄，再輕點一次左下角首頁鍵自動滾回最頂部！
+        AccessibilityNodeInfo root = getTargetAppRoot();
+        if (root != null) {
+            AccessibilityNodeInfo[] box = new AccessibilityNodeInfo[1];
+            int[] score = {0};
+            findBestTopSearchNode(root, sz[0], (int) (sz[1] * 0.03f), (int) (sz[1] * 0.28f), 0, new int[]{0}, box, score);
+            if (box[0] == null && hasMainBottomTabBar(bottomStartY)) {
+                tapBottomLeftHomeTab(sz[0], bottomStartY);
+                try { Thread.sleep(650); } catch (InterruptedException ignored) {}
+            }
+        }
+        return expectedPkg.equals(getCurrentPackageName());
+    }
+
+    private boolean hasMainBottomTabBar(int bottomStartY) {
+        AccessibilityNodeInfo root = getTargetAppRoot();
+        if (root == null) return false;
+        int[] hits = {0};
+        int[] visited = {0};
+        scanBottomTabMarkers(root, bottomStartY, 0, visited, hits);
+        return hits[0] >= 2;
+    }
+
+    private void scanBottomTabMarkers(AccessibilityNodeInfo node, int minY, int depth, int[] visited, int[] hits) {
+        if (node == null || depth > 18 || visited[0] >= 420 || hits[0] >= 2) return;
+        if (!node.isVisibleToUser()) return;
+        visited[0]++;
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        if (r.top >= minY && r.height() > 10) {
+            CharSequence t = node.getText();
+            CharSequence cd = node.getContentDescription();
+            String combined = ((t != null ? t.toString() : "") + " " + (cd != null ? cd.toString() : "")).trim().toLowerCase();
+            if (!combined.isEmpty() && combined.length() <= 14) {
+                for (String m : MAIN_TAB_MARKERS) {
+                    if (combined.contains(m)) {
+                        hits[0]++;
+                        break;
+                    }
+                }
+            }
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt && visited[0] < 420 && hits[0] < 2; i++) {
+            scanBottomTabMarkers(node.getChild(i), minY, depth + 1, visited, hits);
+        }
+    }
+
+    private boolean tapBottomLeftHomeTab(int screenW, int bottomStartY) {
+        AccessibilityNodeInfo root = getTargetAppRoot();
+        int[] sz = getRealScreenSize();
+        if (root != null) {
+            int maxLeftX = (int) (screenW * 0.36f);
+            AccessibilityNodeInfo[] found = new AccessibilityNodeInfo[1];
+            findHomeTabNode(root, maxLeftX, bottomStartY, 0, new int[]{0}, found);
+            if (found[0] != null) {
+                Rect r = new Rect();
+                found[0].getBoundsInScreen(r);
+                if (r.width() > 12 && r.height() > 12) {
+                    int nx = Math.max(20, Math.min(350, Math.round(r.exactCenterX() * 1000f / sz[0])));
+                    int ny = Math.max(880, Math.min(985, Math.round(r.exactCenterY() * 1000f / sz[1])));
+                    return performTapXY(nx, ny);
+                }
+            }
+        }
+        // 淘寶等首頁圖示為純橘色「淘」圖案無文字標籤時，直接點底部主分頁最左格 (100, 950)
+        if (hasMainBottomTabBar(bottomStartY)) {
+            return performTapXY(100, 950);
+        }
+        return false;
+    }
+
+    private void findHomeTabNode(AccessibilityNodeInfo node, int maxX, int minY, int depth, int[] visited, AccessibilityNodeInfo[] out) {
+        if (node == null || depth > 18 || visited[0] >= 420 || out[0] != null) return;
+        if (!node.isVisibleToUser()) return;
+        visited[0]++;
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        if (r.top >= minY && r.centerX() <= maxX && r.width() > 12 && r.height() > 12) {
+            CharSequence t = node.getText();
+            CharSequence cd = node.getContentDescription();
+            String ts = (t != null) ? t.toString().trim().toLowerCase() : "";
+            String cds = (cd != null) ? cd.toString().trim().toLowerCase() : "";
+            for (String kw : HOME_TAB_LABELS) {
+                if (ts.equals(kw) || cds.equals(kw) || cds.contains(kw)) {
+                    out[0] = node;
+                    return;
+                }
+            }
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt && visited[0] < 420 && out[0] == null; i++) {
+            findHomeTabNode(node.getChild(i), maxX, minY, depth + 1, visited, out);
+        }
+    }
+
     /**
      * 通用電商／全 App 無障礙快搜（支援淘寶、拼多多、京東、小紅書、蝦皮、美團等）：
      *   1) 先關掉可能擋路的開屏／紅包彈窗；
@@ -1263,7 +1397,9 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
             } else if ((combined.contains("搜索") || combined.contains("搜尋") || combined.contains("search")
                 || combined.contains("搜商品") || combined.contains("找寶貝") || combined.contains("大家都在搜")
                 || combined.contains("搜一搜") || combined.contains("拍立淘"))
-                && !combined.contains("歷史") && !combined.contains("历史") && !combined.contains("掃一掃") && !combined.contains("扫一扫")) {
+                && !combined.contains("歷史") && !combined.contains("历史")
+                && !combined.contains("店內") && !combined.contains("店内") && !combined.contains("本店")
+                && !combined.contains("掃一掃") && !combined.contains("扫一扫")) {
                 score = (r.width() >= screenW * 0.35f) ? 85 : 68;
             } else if (node.isClickable()
                 && r.width() >= screenW * 0.42f && r.width() <= screenW * 0.92f
