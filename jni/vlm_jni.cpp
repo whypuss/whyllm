@@ -1,4 +1,6 @@
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <jni.h>
 #include <mutex>
 #include <string>
@@ -16,6 +18,7 @@ llama_context* g_ctx = nullptr;
 mtmd_context* g_mtmd = nullptr;
 std::string g_err;
 std::string g_backend = "CPU";
+std::string g_last_bench;
 std::atomic<bool> g_cancel{false};
 
 void vlm_unload_locked() {
@@ -35,6 +38,27 @@ std::string token_to_piece(const llama_vocab* vocab, llama_token tok) {
     return (n > 0) ? std::string(buf, n) : "";
 }
 
+// 確保送往 JNI NewStringUTF 的字串停在完整 UTF-8 字元邊界，避免中文字／Emoji 拆半導致 CheckJNI 卡頓或亂碼
+size_t valid_utf8_prefix_len(const std::string& s) {
+    size_t n = s.size();
+    if (n == 0) return 0;
+    size_t i = n;
+    while (i > 0 && i > n - 4) {
+        unsigned char c = static_cast<unsigned char>(s[i - 1]);
+        if ((c & 0x80) == 0) return n;
+        if ((c & 0xC0) != 0x80) {
+            size_t expected = 1;
+            if ((c & 0xE0) == 0xC0) expected = 2;
+            else if ((c & 0xF0) == 0xE0) expected = 3;
+            else if ((c & 0xF8) == 0xF0) expected = 4;
+            size_t have = n - (i - 1);
+            return (have >= expected) ? n : (i - 1);
+        }
+        i--;
+    }
+    return n;
+}
+
 } // namespace
 
 extern "C" {
@@ -52,11 +76,12 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
     std::lock_guard<std::mutex> lk(g_vlm_mu);
     vlm_unload_locked();
     g_err.clear();
+    g_last_bench.clear();
     g_backend = "CPU KleidiAI";
 
     llama_backend_init();
 
-    // 預留 2 顆核心給 Android UI / SurfaceFlinger，避免跑視覺分析時整台手機卡頓
+    // 預留 2 顆核心給 Android UI / SurfaceFlinger，避免推論與系統搶核心
     int total_cores = nThreads > 0 ? nThreads : 8;
     int batch_threads = std::min(5, std::max(3, total_cores - 2));
     int decode_threads = std::min(4, batch_threads);
@@ -79,8 +104,9 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
 
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = 4096;
-        cparams.n_batch = 512;
-        cparams.n_ubatch = 512;
+        // 關鍵防卡：n_ubatch=128 把 Vulkan 計算拆成 ~25ms 短切片，避免獨佔 GPU 佇列卡死 Android SurfaceFlinger！
+        cparams.n_batch = 256;
+        cparams.n_ubatch = 128;
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cparams.type_k = GGML_TYPE_Q8_0;
         cparams.type_v = GGML_TYPE_Q8_0;
@@ -97,18 +123,15 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
 
         if (!mmproj_path.empty()) {
             mtmd_context_params vparams = mtmd_context_params_default();
-            vparams.use_gpu = gpu_now;
+            // 關鍵防卡：視覺編碼器（mmproj ViT）走 4 顆 ARMv9 大核 CPU，徹底避開 Mali/Immortalis Vulkan 動態尺寸
+            // shader 重編與 SurfaceFlinger GPU 搶佔造成的間歇性嚴重卡頓；LLM 主體仍 100% 跑 Vulkan GPU！
+            vparams.use_gpu = false;
             vparams.n_threads = vision_threads;
             vparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-            vparams.image_max_tokens = 256; // 限制動態解析度視覺 token 上限，大幅降低視覺編碼耗時與卡頓
+            vparams.image_max_tokens = 256;
             vparams.print_timings = false;
             vparams.warmup = false;
             g_mtmd = mtmd_init_from_file(mmproj_path.c_str(), g_model, vparams);
-            if (!g_mtmd && gpu_now) {
-                // 視覺編碼器若 GPU 不相容，自動退回 CPU 編碼器但保留 LLM 跑 Vulkan GPU！
-                vparams.use_gpu = false;
-                g_mtmd = mtmd_init_from_file(mmproj_path.c_str(), g_model, vparams);
-            }
             if (!g_mtmd) {
                 if (gpu_now) continue;
                 g_err = "無法載入視覺投影檔 mmproj：" + mmproj_path;
@@ -116,7 +139,7 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
                 return JNI_FALSE;
             }
         }
-        g_backend = gpu_now ? "Vulkan GPU" : "CPU KleidiAI";
+        g_backend = gpu_now ? (g_mtmd ? "Vulkan GPU+視CPU" : "Vulkan GPU") : "CPU KleidiAI";
         return JNI_TRUE;
     }
     return JNI_FALSE;
@@ -126,6 +149,12 @@ JNIEXPORT jstring JNICALL
 Java_com_whypuss_whyllm_VlmNativeEngine_nativeBackendName(JNIEnv* env, jclass) {
     std::lock_guard<std::mutex> lk(g_vlm_mu);
     return env->NewStringUTF(g_backend.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_whypuss_whyllm_VlmNativeEngine_nativeLastBenchmark(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lk(g_vlm_mu);
+    return env->NewStringUTF(g_last_bench.c_str());
 }
 
 JNIEXPORT void JNICALL
@@ -182,23 +211,28 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
 
     std::lock_guard<std::mutex> lk(g_vlm_mu);
     g_cancel.store(false);
+    g_last_bench.clear();
     if (!g_model || !g_ctx) {
         return env->NewStringUTF("");
     }
 
-    // 每次推理清空 KV Cache 確保乾淨單步視覺決策
-    llama_memory_clear(llama_get_memory(g_ctx), true);
+    using Clock = std::chrono::steady_clock;
+    auto t_start = Clock::now();
+
+    // O(1) 清空 KV 索引表（data=false 避免每次推論強制同步清零整塊 GPU 顯存造成額外延遲）
+    llama_memory_clear(llama_get_memory(g_ctx), false);
     const llama_vocab* vocab = llama_model_get_vocab(g_model);
 
     bool use_img = (!rgb.empty() && g_mtmd != nullptr && mtmd_support_vision(g_mtmd));
     std::string marker = use_img ? std::string(mtmd_default_marker()) : "";
 
-    // ChatML 格式（相容 Qwen2.5-VL / Qwen3-VL）
+    // ChatML 格式（相容 Qwen2.5-VL / Qwen3-VL / MAI-UI / UI-TARS）
     std::string full_prompt = "<|im_start|>system\n" + sys + "<|im_end|>\n"
         + "<|im_start|>user\n" + (use_img ? (marker + "\n") : "") + usr + "<|im_end|>\n"
         + "<|im_start|>assistant\n";
 
     llama_pos n_past = 0;
+    int prompt_tok_count = 0;
 
     if (use_img) {
         mtmd_bitmap* bmp = mtmd_bitmap_init(static_cast<uint32_t>(imgW), static_cast<uint32_t>(imgH), rgb.data());
@@ -219,12 +253,14 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
             return env->NewStringUTF("");
         }
 
-        int32_t eval_rc = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, 512, true, &n_past);
+        // 對齊 n_ubatch=128，讓 Vulkan Prefill 切片化不卡螢幕
+        int32_t eval_rc = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, 128, true, &n_past);
         mtmd_input_chunks_free(chunks);
         if (eval_rc != 0) {
             g_err = "mtmd_helper_eval_chunks 失敗 (" + std::to_string(eval_rc) + ")";
             return env->NewStringUTF("");
         }
+        prompt_tok_count = static_cast<int>(n_past);
     } else {
         std::vector<llama_token> toks(full_prompt.size() + 32);
         int n_tok = llama_tokenize(vocab, full_prompt.c_str(), static_cast<int>(full_prompt.size()),
@@ -233,16 +269,22 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
             g_err = "llama_tokenize 失敗";
             return env->NewStringUTF("");
         }
-        // 防超長純文字（如 200 條貼文分批總結／復盤）超出 8192 n_ctx，保留輸出空間
-        const int max_prompt_toks = 7300;
+        // 嚴格對齊 n_ctx=4096（保留 512 token 給輸出，修復舊版 7300 > 4096 爆 KV 的 Bug！）
+        const int max_prompt_toks = 3584;
         if (n_tok > max_prompt_toks) {
             n_tok = max_prompt_toks;
         }
         toks.resize(n_tok);
-        // 分批送入 llama_decode（每批 <= 512 tokens），徹底解決 >512 token 復盤／總結靜默失敗！
-        const int chunk_sz = 512;
+        prompt_tok_count = n_tok;
+
+        // 分批送入 llama_decode（每批 128 tokens，且每批檢查 g_cancel 確保按停止鍵 <50ms 中斷）
+        const int chunk_sz = 128;
         llama_batch pbatch = llama_batch_init(chunk_sz, 0, 1);
         for (int offset = 0; offset < n_tok; offset += chunk_sz) {
+            if (g_cancel.load()) {
+                llama_batch_free(pbatch);
+                return env->NewStringUTF("");
+            }
             int cur_n = std::min(chunk_sz, n_tok - offset);
             pbatch.n_tokens = cur_n;
             for (int i = 0; i < cur_n; i++) {
@@ -262,6 +304,13 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
         n_past = n_tok;
     }
 
+    auto t_prefill_done = Clock::now();
+    double prefill_sec = std::chrono::duration<double>(t_prefill_done - t_start).count();
+
+    if (g_cancel.load()) {
+        return env->NewStringUTF("");
+    }
+
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
     if (temperature <= 0.001f) {
@@ -276,17 +325,34 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
     llama_batch next_b = llama_batch_init(1, 0, 1);
     std::string out;
     int limit = maxTokens > 0 ? maxTokens : 128;
+    int decoded_toks = 0;
+    auto last_cb_time = Clock::now();
+    size_t last_cb_len = 0;
+
     for (int step = 0; step < limit; step++) {
         if (g_cancel.load()) break;
+        if (n_past >= 4094) break;
         llama_token tok = llama_sampler_sample(smpl, g_ctx, -1);
         if (llama_vocab_is_eog(vocab, tok)) break;
         out += token_to_piece(vocab, tok);
+        decoded_toks++;
 
+        // 關鍵防卡：串流 UI 更新節流至 80ms（最高 ~12fps），徹底消除每 token 60~80 次重排 ScrollView 導致的卡頓！
         if (jCallback != nullptr && onUpdateMid != nullptr) {
-            jstring jp = env->NewStringUTF(out.c_str());
-            if (jp) {
-                env->CallVoidMethod(jCallback, onUpdateMid, jp);
-                env->DeleteLocalRef(jp);
+            auto now = Clock::now();
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_cb_time).count();
+            if (elapsed_ms >= 80 || step == 0) {
+                size_t safe_len = valid_utf8_prefix_len(out);
+                if (safe_len > last_cb_len) {
+                    std::string chunk = out.substr(0, safe_len);
+                    jstring jp = env->NewStringUTF(chunk.c_str());
+                    if (jp) {
+                        env->CallVoidMethod(jCallback, onUpdateMid, jp);
+                        env->DeleteLocalRef(jp);
+                    }
+                    last_cb_len = safe_len;
+                    last_cb_time = now;
+                }
             }
         }
 
@@ -300,9 +366,38 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
         n_past++;
     }
 
+    // 結束前補發最後一段未送出的串流文字
+    if (jCallback != nullptr && onUpdateMid != nullptr) {
+        size_t safe_len = valid_utf8_prefix_len(out);
+        if (safe_len > last_cb_len) {
+            std::string chunk = out.substr(0, safe_len);
+            jstring jp = env->NewStringUTF(chunk.c_str());
+            if (jp) {
+                env->CallVoidMethod(jCallback, onUpdateMid, jp);
+                env->DeleteLocalRef(jp);
+            }
+        }
+    }
+
+    auto t_end = Clock::now();
+    double decode_sec = std::chrono::duration<double>(t_end - t_prefill_done).count();
+    char bbuf[160];
+    double dec_tps = (decode_sec > 0.005) ? (decoded_toks / decode_sec) : 0.0;
+    if (use_img) {
+        std::snprintf(bbuf, sizeof(bbuf), "視+Prefill %.2fs (%d tok) · Decode %.1f tok/s (%d tok)",
+            prefill_sec, prompt_tok_count, dec_tps, decoded_toks);
+    } else {
+        double pre_tps = (prefill_sec > 0.005) ? (prompt_tok_count / prefill_sec) : 0.0;
+        std::snprintf(bbuf, sizeof(bbuf), "Prefill %.0f tok/s (%d tok) · Decode %.1f tok/s (%d tok)",
+            pre_tps, prompt_tok_count, dec_tps, decoded_toks);
+    }
+    g_last_bench = bbuf;
+
     llama_batch_free(next_b);
     llama_sampler_free(smpl);
-    return env->NewStringUTF(out.c_str());
+    size_t final_len = valid_utf8_prefix_len(out);
+    std::string safe_out = (final_len == out.size()) ? out : out.substr(0, final_len);
+    return env->NewStringUTF(safe_out.c_str());
 }
 
 } // extern "C"

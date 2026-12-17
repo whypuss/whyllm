@@ -74,6 +74,7 @@ public class VlmNativeEngine {
     private static native boolean nativeHasVision();
     private static native String nativeLastError();
     private static native String nativeBackendName();
+    private static native String nativeLastBenchmark();
     private static native String nativeInfer(
         String systemPrompt, String userPrompt,
         byte[] rgbBytes, int imgW, int imgH,
@@ -96,6 +97,10 @@ public class VlmNativeEngine {
 
     public static String getBackendName() {
         return libLoaded ? nativeBackendName() : "N/A";
+    }
+
+    public static String getLastBenchmarkSummary() {
+        return libLoaded ? nativeLastBenchmark() : "";
     }
 
     public static void cancel() {

@@ -3068,9 +3068,9 @@ public class MainActivity extends Activity {
             setGeneratingState(true);
 
             worker.execute(() -> {
-                // 降低推論背景執行緒排程優先權，讓 Android 120Hz 介面與觸控保持絲滑不卡頓
+                // 維持標準優先權（nice=0，低於 UI 的 -4 但不會被 OriginOS/EAS 當背景程序丟去小核限頻！）
                 try {
-                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);
                 } catch (Throwable ignored) {}
                 try {
                 long t0 = System.nanoTime();
@@ -4196,8 +4196,10 @@ public class MainActivity extends Activity {
                             if (thought != null && !thought.isEmpty()) {
                                 log.append(String.format("\n步驟 %d [思考]：%s", step, thought));
                             }
-                            String stepBench = (litertLoaded && !LiteRtEngine.getLastBenchmarkSummary().isEmpty())
-                                ? (" · " + LiteRtEngine.getLastBenchmarkSummary()) : "";
+                            String rawBench = litertLoaded
+                                ? LiteRtEngine.getLastBenchmarkSummary()
+                                : VlmNativeEngine.getLastBenchmarkSummary();
+                            String stepBench = (rawBench != null && !rawBench.isEmpty()) ? (" · " + rawBench) : "";
                             log.append(String.format("\n步驟 %d [執行]：%s（%.1f秒 · 變化%.0f%%%s）", step, stepSummary, stepSec, diffPct, stepBench));
 
                             svc.updateHud("第 " + curStep + " 步 · 完成",
@@ -4515,9 +4517,10 @@ public class MainActivity extends Activity {
                 } else {
                     shown = rawOut.isEmpty() ? ("（無輸出：" + activeAgentLastError() + "）") : rawOut;
                 }
-                String benchTag = (litertLoaded && !LiteRtEngine.getLastBenchmarkSummary().isEmpty())
-                    ? (" · " + LiteRtEngine.getLastBenchmarkSummary())
-                    : "";
+                String rawBench = litertLoaded
+                    ? LiteRtEngine.getLastBenchmarkSummary()
+                    : VlmNativeEngine.getLastBenchmarkSummary();
+                String benchTag = (rawBench != null && !rawBench.isEmpty()) ? (" · " + rawBench) : "";
                 String meta = String.format("%s%s · %.0f 毫秒%s · %s", webRagMetaTag, activeAgentBackendName(), ms, benchTag, modelLabel);
                 runOnUiThread(() -> {
                     targetSession.messages.add(new ChatMsg(false, shown, meta));
@@ -4558,9 +4561,9 @@ public class MainActivity extends Activity {
             setGeneratingState(true);
 
             worker.execute(() -> {
-                // 降低推論背景執行緒排程優先權，讓 Android 120Hz 介面與觸控保持絲滑不卡頓
+                // 維持標準優先權（nice=0，低於 UI 的 -4 但不會被 OriginOS/EAS 當背景程序丟去小核限頻！）
                 try {
-                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);
                 } catch (Throwable ignored) {}
                 try {
                 long t0 = System.nanoTime();
@@ -4677,9 +4680,9 @@ public class MainActivity extends Activity {
             setGeneratingState(true);
 
             worker.execute(() -> {
-                // 降低推論背景執行緒排程優先權，讓 Android 120Hz 介面與觸控保持絲滑不卡頓
+                // 維持標準優先權（nice=0，低於 UI 的 -4 但不會被 OriginOS/EAS 當背景程序丟去小核限頻！）
                 try {
-                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);
                 } catch (Throwable ignored) {}
                 try {
                 long t0 = System.nanoTime();
@@ -4749,9 +4752,9 @@ public class MainActivity extends Activity {
             setGeneratingState(true);
 
             worker.execute(() -> {
-                // 降低推論背景執行緒排程優先權，讓 Android 120Hz 介面與觸控保持絲滑不卡頓
+                // 維持標準優先權（nice=0，低於 UI 的 -4 但不會被 OriginOS/EAS 當背景程序丟去小核限頻！）
                 try {
-                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);
                 } catch (Throwable ignored) {}
                 try {
                 long t0 = System.nanoTime();
