@@ -1345,17 +1345,12 @@ public class MainActivity extends Activity {
             }
         ));
         card.addView(makePopupRow(
-            new ChatNavIconDrawable(dpF(1.7f), Color.parseColor(webSearchEnabled ? "#047857" : "#6B7280")),
-            webSearchEnabled ? "即時聯網搜尋（自動開啟）" : "即時聯網搜尋（已關閉）",
+            new ChatNavIconDrawable(dpF(1.7f), Color.parseColor("#047857")),
+            "工具與 MCP",
             false,
             () -> {
                 popup.dismiss();
-                webSearchEnabled = !webSearchEnabled;
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    .edit().putBoolean("web_search_enabled", webSearchEnabled).apply();
-                Toast.makeText(this,
-                    webSearchEnabled ? "已開啟即時聯網搜尋（新聞／天氣／時事自動查）" : "已關閉聯網搜尋（純離線模式）",
-                    Toast.LENGTH_SHORT).show();
+                showToolsAndMcpSheet();
             }
         ));
         card.addView(makePopupRow(
@@ -2227,6 +2222,253 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 工具箱與 MCP 伺服器管理面板（內建美食／地理／歷史百科／新聞開關 ＋ 遠端 MCP JSON-RPC Server）。 */
+    private void showToolsAndMcpSheet() {
+        android.app.Dialog dialog = new android.app.Dialog(this, android.R.style.Theme_DeviceDefault_Light_Dialog_NoActionBar);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(18), dp(16), dp(18), dp(18));
+        GradientDrawable rootBg = new GradientDrawable();
+        rootBg.setColor(Color.WHITE);
+        rootBg.setCornerRadius(dp(18));
+        root.setBackground(rootBg);
+
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("工具箱與 MCP 擴充");
+        title.setTextColor(Color.parseColor("#111827"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hdr.addView(title);
+
+        TextView closeBtn = new TextView(this);
+        closeBtn.setText("✕");
+        closeBtn.setTextColor(Color.parseColor("#6B7280"));
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        closeBtn.setPadding(dp(10), dp(4), dp(4), dp(4));
+        closeBtn.setOnClickListener(v -> dialog.dismiss());
+        hdr.addView(closeBtn);
+        root.addView(hdr);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(0, dp(10), 0, dp(6));
+        scroll.addView(body);
+        root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+
+        // 區塊 1：內建知識與生活工具
+        TextView sec1 = new TextView(this);
+        sec1.setText("內建自動工具（問到相關問題自動檢索真實資料）");
+        sec1.setTextColor(Color.parseColor("#4B5563"));
+        sec1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        sec1.setPadding(0, dp(2), 0, dp(8));
+        body.addView(sec1);
+
+        String[][] builtinDefs = new String[][]{
+            {KnowledgeTools.KEY_TOOL_FOOD, "🍽️ 美食與探店", "查詢當地必吃美食、OSM 真實餐廳地址與飲食文化"},
+            {KnowledgeTools.KEY_TOOL_GEO,  "🗺️ 地理與距離", "地點座標、國家/城市地理百科、兩地公里數精確計算"},
+            {KnowledgeTools.KEY_TOOL_WIKI, "📚 歷史與百科", "中文維基百科（朝代、歷史事件、人物、科普名詞）"},
+            {KnowledgeTools.KEY_TOOL_NEWS, "🌐 即時新聞與天氣", "港台 Google/Bing News 頭條、即時天氣與時事搜尋"}
+        };
+        for (String[] def : builtinDefs) {
+            final String prefKey = def[0];
+            boolean on = prefs.getBoolean(prefKey, true);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rLp.bottomMargin = dp(8);
+            row.setLayoutParams(rLp);
+            GradientDrawable rBg = new GradientDrawable();
+            rBg.setColor(Color.parseColor("#F9FAFB"));
+            rBg.setCornerRadius(dp(12));
+            row.setBackground(rBg);
+
+            LinearLayout txtCol = new LinearLayout(this);
+            txtCol.setOrientation(LinearLayout.VERTICAL);
+            txtCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView t1 = new TextView(this);
+            t1.setText(def[1]);
+            t1.setTextColor(Color.parseColor("#111827"));
+            t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            t1.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            TextView t2 = new TextView(this);
+            t2.setText(def[2]);
+            t2.setTextColor(Color.parseColor("#6B7280"));
+            t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            txtCol.addView(t1);
+            txtCol.addView(t2);
+            row.addView(txtCol);
+
+            android.widget.Switch sw = new android.widget.Switch(this);
+            sw.setChecked(on);
+            sw.setOnCheckedChangeListener((b, isChecked) -> {
+                prefs.edit().putBoolean(prefKey, isChecked).apply();
+                if (KnowledgeTools.KEY_TOOL_NEWS.equals(prefKey)) {
+                    webSearchEnabled = isChecked;
+                }
+            });
+            row.addView(sw);
+            body.addView(row);
+        }
+
+        // 區塊 2：遠端 MCP Server（Streamable HTTP / JSON-RPC 2.0）
+        LinearLayout mcpHdr = new LinearLayout(this);
+        mcpHdr.setOrientation(LinearLayout.HORIZONTAL);
+        mcpHdr.setGravity(Gravity.CENTER_VERTICAL);
+        mcpHdr.setPadding(0, dp(10), 0, dp(8));
+        TextView sec2 = new TextView(this);
+        sec2.setText("外部 MCP 伺服器（HTTP JSON-RPC）");
+        sec2.setTextColor(Color.parseColor("#4B5563"));
+        sec2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        sec2.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        mcpHdr.addView(sec2);
+
+        TextView addMcpBtn = new TextView(this);
+        addMcpBtn.setText("+ 新增 MCP");
+        addMcpBtn.setTextColor(Color.WHITE);
+        addMcpBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        addMcpBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        addMcpBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        GradientDrawable amBg = new GradientDrawable();
+        amBg.setColor(Color.parseColor("#111827"));
+        amBg.setCornerRadius(dp(14));
+        addMcpBtn.setBackground(amBg);
+        addMcpBtn.setOnClickListener(v -> {
+            dialog.dismiss();
+            showAddMcpServerDialog();
+        });
+        mcpHdr.addView(addMcpBtn);
+        body.addView(mcpHdr);
+
+        List<McpClient.ServerConfig> servers = McpClient.loadServers(this);
+        if (servers.isEmpty()) {
+            TextView emptyMcp = new TextView(this);
+            emptyMcp.setText("尚未掛載外部 MCP Server。\n可點「+ 新增 MCP」填入任意支援 Streamable HTTP / JSON-RPC 2.0 的遠端 MCP 網址（例如高德地圖 MCP、自架工具 MCP），會自動探索全部遠端工具。");
+            emptyMcp.setTextColor(Color.parseColor("#9CA3AF"));
+            emptyMcp.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            emptyMcp.setPadding(dp(4), dp(4), dp(4), dp(8));
+            body.addView(emptyMcp);
+        } else {
+            for (int i = 0; i < servers.size(); i++) {
+                final int idx = i;
+                McpClient.ServerConfig sc = servers.get(i);
+                LinearLayout mc = new LinearLayout(this);
+                mc.setOrientation(LinearLayout.VERTICAL);
+                mc.setPadding(dp(12), dp(10), dp(12), dp(10));
+                LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                mLp.bottomMargin = dp(8);
+                mc.setLayoutParams(mLp);
+                GradientDrawable mBg = new GradientDrawable();
+                mBg.setColor(Color.parseColor("#F5F3FF"));
+                mBg.setCornerRadius(dp(12));
+                mc.setBackground(mBg);
+
+                TextView mn = new TextView(this);
+                mn.setText(sc.name + "（" + sc.tools.size() + " 個工具）");
+                mn.setTextColor(Color.parseColor("#4C1D95"));
+                mn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+                mn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                mc.addView(mn);
+
+                TextView mu = new TextView(this);
+                mu.setText(sc.url);
+                mu.setTextColor(Color.parseColor("#6B7280"));
+                mu.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                mu.setSingleLine(true);
+                mu.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                mc.addView(mu);
+
+                LinearLayout mr = new LinearLayout(this);
+                mr.setOrientation(LinearLayout.HORIZONTAL);
+                mr.setGravity(Gravity.CENTER_VERTICAL);
+                mr.setPadding(0, dp(6), 0, 0);
+
+                TextView del = new TextView(this);
+                del.setText("刪除");
+                del.setTextColor(Color.parseColor("#DC2626"));
+                del.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                del.setOnClickListener(v -> {
+                    servers.remove(idx);
+                    McpClient.saveServers(this, servers);
+                    dialog.dismiss();
+                    showToolsAndMcpSheet();
+                });
+                mr.addView(del);
+                mc.addView(mr);
+                body.addView(mc);
+            }
+        }
+
+        dialog.setContentView(root);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            dialog.getWindow().setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.92f), ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dialog.show();
+    }
+
+    private void showAddMcpServerDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(12), dp(18), dp(4));
+
+        EditText nameIn = new EditText(this);
+        nameIn.setHint("名稱（例如：地圖 MCP / 我的工具）");
+        box.addView(nameIn);
+
+        EditText urlIn = new EditText(this);
+        urlIn.setHint("MCP HTTP 網址（https://.../mcp）");
+        box.addView(urlIn);
+
+        EditText tokenIn = new EditText(this);
+        tokenIn.setHint("Bearer Token（選填，免驗證可留空）");
+        box.addView(tokenIn);
+
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("新增遠端 MCP 伺服器")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("連線並探索工具", (d, w) -> {
+                String nm = nameIn.getText().toString().trim();
+                String url = urlIn.getText().toString().trim();
+                String tok = tokenIn.getText().toString().trim();
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    Toast.makeText(this, "請填入有效的 http/https MCP 網址", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (nm.isEmpty()) nm = "自訂 MCP";
+                McpClient.ServerConfig sc = new McpClient.ServerConfig(nm, url, tok, true);
+                Toast.makeText(this, "正在連線 MCP Server 探索工具…", Toast.LENGTH_SHORT).show();
+                downloadExecutor.execute(() -> {
+                    try {
+                        List<McpClient.RemoteTool> found = McpClient.discoverTools(sc);
+                        List<McpClient.ServerConfig> all = McpClient.loadServers(MainActivity.this);
+                        all.add(sc);
+                        McpClient.saveServers(MainActivity.this, all);
+                        runOnUiThread(() -> {
+                            Toast.makeText(MainActivity.this,
+                                "連線成功！已掛載 " + found.size() + " 個 MCP 工具", Toast.LENGTH_LONG).show();
+                            showToolsAndMcpSheet();
+                        });
+                    } catch (Throwable t) {
+                        String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this, "MCP 連線失敗：" + msg, Toast.LENGTH_LONG).show());
+                    }
+                });
+            })
+            .show();
+    }
+
     /** 四層記憶與自寫 Skill 檢視／管理面板（Skills / 長期記憶 / 情節日誌）。 */
     private void showAgentMemorySheet() {
         final Dialog dlg = new Dialog(this);
@@ -2690,8 +2932,9 @@ public class MainActivity extends Activity {
                     }
                 }
 
-                boolean wantsWebRag = webSearchEnabled && WebSearchEngine.needsWebSearch(text);
-                boolean wantsVisualAgent = !wantsWebRag && (text.contains("打開") || text.contains("打开") || text.contains("刷")
+                String autoKnowledgeTool = KnowledgeTools.detectAutoTool(MainActivity.this, text);
+                boolean wantsKnowledgeRag = (autoKnowledgeTool != null);
+                boolean wantsVisualAgent = !wantsKnowledgeRag && (text.contains("打開") || text.contains("打开") || text.contains("刷")
                     || text.contains("下載") || text.contains("下载") || text.contains("保存")
                     || text.contains("蒐集") || text.contains("收集") || text.contains("幫我") || text.contains("帮我")
                     || text.contains("搜尋") || text.contains("搜索") || text.contains("找") || text.contains("點") || text.contains("点")
@@ -3468,6 +3711,10 @@ public class MainActivity extends Activity {
                     }
                     sys = sys + skList.toString();
                 }
+                String mcpSnippet = McpClient.buildMcpPromptSnippet(MainActivity.this);
+                if (!mcpSnippet.isEmpty()) {
+                    sys = sys + mcpSnippet;
+                }
                 // 擷取目前聊天室最近 8 則歷史訊息作為真實多輪上下文（排除剛剛加入的本輪使用者訊息）
                 List<String[]> chatHistory = new ArrayList<>();
                 int msgCount = targetSession.messages.size();
@@ -3481,30 +3728,54 @@ public class MainActivity extends Activity {
                     chatHistory.add(new String[]{cm.isUser ? "user" : "model", snippet});
                 }
 
-                // 即時聯網搜尋 RAG（新聞／天氣／即時資訊自動抓真實網路資料餵給本地模型）
+                // 內建知識與生活工具箱自動檢索（美食探店／地理距離／歷史維基百科／即時新聞天氣）
                 String userPromptForModel = text;
                 String webRagMetaTag = "";
-                if (wantsWebRag) {
+                if (wantsKnowledgeRag) {
+                    final String runHint = KnowledgeTools.getRunningHint(autoKnowledgeTool);
                     runOnUiThread(() -> {
                         if (targetSession == activeSession) {
-                            placeholder[0].setText("🌐 正在即時聯網搜尋最新新聞／資料…");
+                            placeholder[0].setText(runHint);
                         }
                     });
-                    WebSearchEngine.SearchResult sr = WebSearchEngine.searchLive(text);
-                    if (sr != null && sr.itemCount > 0 && !sr.contextText.isEmpty()) {
-                        final String statusTxt = String.format("🌐 已抓到 %d 條即時資料（%s · %dms），正在整理回覆…",
-                            sr.itemCount, sr.sourceLabel, sr.elapsedMs);
+                    KnowledgeTools.ToolHit hit = KnowledgeTools.runTool(autoKnowledgeTool, text);
+                    if (hit != null && !hit.contextText.isEmpty()) {
+                        final String statusTxt = hit.iconLabel + "（" + hit.elapsedMs + "ms）· " + hit.statusHint + "，正在整理回覆…";
                         runOnUiThread(() -> {
                             if (targetSession == activeSession) placeholder[0].setText(statusTxt);
                         });
-                        userPromptForModel = "以下是剛才透過即時聯網抓到的最新真實新聞／資料，請嚴格根據這些資料用清晰條列式繁體中文直接回覆使用者（列出重點標題與簡短說明，禁止說「我無法提供即時新聞」或編造資料中沒有的內容）：\n\n"
-                            + sr.contextText + "\n\n使用者提問：" + text;
-                        webRagMetaTag = String.format("🌐 %s %d條(%dms) · ", sr.sourceLabel, sr.itemCount, sr.elapsedMs);
+                        userPromptForModel = "以下是系統工具剛才即時檢索到的真實參考資料（日期：" + KnowledgeTools.todayBanner()
+                            + "）。請嚴格根據這些真實資料，用自然、清楚的條列式繁體中文回覆使用者（具體列出店名／菜色／地點／歷史年份與重點，禁止說「我無法提供」或憑空編造）：\n\n"
+                            + hit.contextText + "\n\n使用者提問：" + text;
+                        webRagMetaTag = String.format("%s(%dms) · ", hit.iconLabel, hit.elapsedMs);
                         cfgCopy.nPredict = Math.max(cfgCopy.nPredict, 512);
                     }
                 }
 
                 String rawOut = activeAgentInferChatWithHistory(sys, chatHistory, userPromptForModel, cfgCopy, cb).trim();
+
+                // 若模型主動呼叫遠端 MCP 工具（<mcp_tool>{"name":"...","args":{...}}</mcp_tool>），即時執行並整理結果
+                String mcpCallRaw = extractXmlTag(rawOut, "mcp_tool");
+                if (mcpCallRaw != null && !mcpCallRaw.isEmpty()) {
+                    try {
+                        org.json.JSONObject callObj = new org.json.JSONObject(mcpCallRaw);
+                        String mName = callObj.optString("name", "");
+                        org.json.JSONObject mArgs = callObj.optJSONObject("args");
+                        if (mArgs == null) mArgs = callObj.optJSONObject("arguments");
+                        if (!mName.isEmpty()) {
+                            runOnUiThread(() -> {
+                                if (targetSession == activeSession) placeholder[0].setText("🔌 正在呼叫遠端 MCP 工具：" + mName + "…");
+                            });
+                            String mcpRes = McpClient.callTool(MainActivity.this, mName, mArgs);
+                            if (mcpRes != null && !mcpRes.isEmpty()) {
+                                String synthPrompt = "使用者提問：" + text + "\n\n遠端 MCP 工具「" + mName + "」回傳結果：\n" + mcpRes
+                                    + "\n\n請根據上述 MCP 回傳結果，用清晰繁體中文回答使用者：";
+                                webRagMetaTag = "🔌 MCP:" + mName + " · ";
+                                rawOut = activeAgentInferChatWithHistory(sys, chatHistory, synthPrompt, cfgCopy, cb).trim();
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
                 double ms = (System.nanoTime() - t0) / 1e6;
 
                 String toolCall = extractXmlTag(rawOut, "tool");
