@@ -817,6 +817,169 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         return dispatchGestureSync(gd, 2200);
     }
 
+    /**
+     * 精準按鈕點擊（專解 Chrome「要再次下載檔案嗎？ → 再次下載」這類標題與按鈕字詞重疊的彈窗！）：
+     *   Pass 1：優先找文字「完全相等」的節點（例如精準命中右下角「再次下載」，絕不誤點標題「要再次下載檔案嗎？」）
+     *   Pass 2：找可點擊（clickable / Button）且包含關鍵字的節點
+     *   Pass 3：才退回一般子字串比對
+     */
+    public String clickButtonExactOrContainingAny(String... keywords) {
+        if (keywords == null || keywords.length == 0) return null;
+        List<AccessibilityNodeInfo> roots = collectNonSelfWindowRoots();
+        if (roots.isEmpty()) return null;
+        int[] sz = getRealScreenSize();
+
+        // Pass 1: 精準文字相等
+        for (AccessibilityNodeInfo root : roots) {
+            AccessibilityNodeInfo hit = findNodeByKeywordsMode(root, keywords, 0, 1);
+            String res = tapFoundNode(hit, keywords[0], sz);
+            if (res != null) return res;
+        }
+        // Pass 2: 可點擊按鈕包含關鍵字
+        for (AccessibilityNodeInfo root : roots) {
+            AccessibilityNodeInfo hit = findNodeByKeywordsMode(root, keywords, 0, 2);
+            String res = tapFoundNode(hit, keywords[0], sz);
+            if (res != null) return res;
+        }
+        // Pass 3: 一般子字串退路
+        for (AccessibilityNodeInfo root : roots) {
+            AccessibilityNodeInfo hit = findNodeByKeywordsMode(root, keywords, 0, 0);
+            String res = tapFoundNode(hit, keywords[0], sz);
+            if (res != null) return res;
+        }
+        return null;
+    }
+
+    /**
+     * 檢查目前前景瀏覽器（Chrome）的網址列是否仍在指定網域（例如 "google."）。
+     * 若網址列被自動收起無法讀取，回傳 true（避免誤判）；僅在明確讀到外部網址（如 pinterest.com / youtube.com）時回傳 false。
+     */
+    public boolean isBrowserOnUrlContaining(String domainPart) {
+        if (domainPart == null || domainPart.isEmpty()) return true;
+        AccessibilityNodeInfo root = getTargetAppRoot();
+        if (root == null) return true;
+        int[] sz = getRealScreenSize();
+        int topBandY = (int) (sz[1] * 0.16f);
+        String urlText = findUrlBarText(root, topBandY, 0);
+        if (urlText == null || urlText.isEmpty()) return true;
+        return urlText.toLowerCase().contains(domainPart.toLowerCase());
+    }
+
+    private String findUrlBarText(AccessibilityNodeInfo node, int maxY, int depth) {
+        if (node == null || depth > 14) return null;
+        String viewId = node.getViewIdResourceName();
+        CharSequence t = node.getText();
+        String s = (t != null) ? t.toString().trim() : "";
+        if (viewId != null && viewId.toLowerCase().contains("url_bar") && !s.isEmpty()) {
+            return s;
+        }
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        if (r.top >= 0 && r.bottom <= maxY && !s.isEmpty() && s.length() <= 180) {
+            String low = s.toLowerCase();
+            if (low.contains("http://") || low.contains("https://")
+                || (low.contains(".") && !low.contains(" ") && low.length() >= 4)) {
+                return s;
+            }
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt; i++) {
+            String hit = findUrlBarText(node.getChild(i), maxY, depth + 1);
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+
+    private List<AccessibilityNodeInfo> collectNonSelfWindowRoots() {
+        List<AccessibilityNodeInfo> roots = new ArrayList<>();
+        try {
+            List<AccessibilityWindowInfo> wins = getWindows();
+            if (wins != null) {
+                for (AccessibilityWindowInfo w : wins) {
+                    if (w == null) continue;
+                    AccessibilityNodeInfo r = w.getRoot();
+                    if (r == null) continue;
+                    CharSequence pkg = r.getPackageName();
+                    if (pkg != null && getPackageName().equals(pkg.toString())) continue;
+                    roots.add(r);
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (roots.isEmpty()) {
+            AccessibilityNodeInfo r = getRootInActiveWindow();
+            if (r != null) roots.add(r);
+        }
+        if (roots.size() > 1) {
+            java.util.Collections.reverse(roots);
+        }
+        return roots;
+    }
+
+    private String tapFoundNode(AccessibilityNodeInfo hit, String fallbackLabel, int[] sz) {
+        if (hit == null) return null;
+        String label = hit.getText() != null && hit.getText().length() > 0
+            ? hit.getText().toString().trim()
+            : (hit.getContentDescription() != null ? hit.getContentDescription().toString().trim() : fallbackLabel);
+        Rect rect = new Rect();
+        hit.getBoundsInScreen(rect);
+        if (rect.width() > 4 && rect.height() > 4 && rect.centerY() > 0 && rect.centerY() < sz[1]) {
+            int nx = Math.max(0, Math.min(1000, Math.round(rect.exactCenterX() * 1000f / sz[0])));
+            int ny = Math.max(0, Math.min(1000, Math.round(rect.exactCenterY() * 1000f / sz[1])));
+            if (performTapXY(nx, ny)) return label;
+        }
+        AccessibilityNodeInfo cur = hit;
+        for (int up = 0; up < 4 && cur != null; up++) {
+            if (cur.isClickable() && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return label;
+            }
+            cur = cur.getParent();
+        }
+        return null;
+    }
+
+    /** mode: 1=精準相等, 2=可點擊按鈕包含, 0=任意包含 */
+    private AccessibilityNodeInfo findNodeByKeywordsMode(AccessibilityNodeInfo node, String[] keywords, int depth, int mode) {
+        if (node == null || depth > 18) return null;
+        CharSequence t = node.getText();
+        CharSequence cd = node.getContentDescription();
+        String ts = (t != null) ? t.toString().trim() : "";
+        String cds = (cd != null) ? cd.toString().trim() : "";
+        String combined = (ts + " " + cds).trim().toLowerCase();
+        if (!combined.isEmpty()) {
+            if (mode == 1) {
+                for (String kw : keywords) {
+                    if (kw != null && !kw.isEmpty()
+                        && (ts.equalsIgnoreCase(kw) || cds.equalsIgnoreCase(kw))) {
+                        return node;
+                    }
+                }
+            } else if (mode == 2) {
+                CharSequence cls = node.getClassName();
+                boolean isBtn = node.isClickable()
+                    || (cls != null && cls.toString().toLowerCase().contains("button"));
+                if (isBtn) {
+                    for (String kw : keywords) {
+                        if (kw != null && !kw.isEmpty() && combined.contains(kw.toLowerCase())) {
+                            return node;
+                        }
+                    }
+                }
+            } else {
+                for (String kw : keywords) {
+                    if (kw != null && !kw.isEmpty() && combined.contains(kw.toLowerCase())) {
+                        return node;
+                    }
+                }
+            }
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt; i++) {
+            AccessibilityNodeInfo found = findNodeByKeywordsMode(node.getChild(i), keywords, depth + 1, mode);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
     /** 掃描所有非 whyllm 視窗（含 Chrome 長按彈窗），直接點擊包含任一關鍵字的真實按鈕，成功回傳命中的文字。 */
     public String clickNodeContainingAny(String... keywords) {
         if (keywords == null || keywords.length == 0) return null;

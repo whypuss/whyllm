@@ -3734,6 +3734,8 @@ public class MainActivity extends Activity {
                                 final int maxImgAttempts = (targetImgCount <= 1)
                                     ? 1
                                     : (targetImgCount + Math.min(40, Math.max(3, targetImgCount / 4)));
+                                final String expectedBrowserPkg = (launchRes[0].launchedPackage != null && !launchRes[0].launchedPackage.isEmpty())
+                                    ? launchRes[0].launchedPackage : "com.android.chrome";
 
                                 fastSvc.updateHud(
                                     targetImgCount > 1
@@ -3753,11 +3755,19 @@ public class MainActivity extends Activity {
                                     for (int w = 0; w < 13 && !userStopped[0]; w++) {
                                         try { Thread.sleep(100); } catch (InterruptedException ignored) {}
                                     }
+                                    // 防止點首圖就誤跳其他 App 或外部網頁
+                                    if (ensureBackInChrome(fastSvc, expectedBrowserPkg, userStopped)) {
+                                        fastSvc.performTapXY(740, 420);
+                                        for (int w = 0; w < 12 && !userStopped[0]; w++) {
+                                            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                        }
+                                    }
                                 }
 
                                 int downloadedCount = 0;
                                 int attempts = 0;
                                 int consecutiveMisses = 0;
+                                int recoveredAppJumps = 0;
                                 int gridSlot = 0; // slot 0 = (260, 420) 已點開
                                 boolean useGridMode = false;
                                 boolean inPreview = true;
@@ -3771,10 +3781,28 @@ public class MainActivity extends Activity {
                                         try { Thread.sleep(150); } catch (InterruptedException ignored) {}
                                     }
                                     if (userStopped[0]) break;
+
+                                    // 🛡️ 迴圈開頭雙重守護：
+                                    // 1) 若上一步延遲彈出「要再次下載檔案嗎？ → 再次下載」先自動點掉
+                                    String pendingConfirm = dismissChromeDownloadConfirm(fastSvc);
+                                    if (pendingConfirm != null) {
+                                        lastConfirmNote = " → 已確認「" + pendingConfirm + "」";
+                                        for (int w = 0; w < 6 && !userStopped[0]; w++) {
+                                            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                        }
+                                    }
+                                    // 2) 若在 Chrome 按錯跳去其他 App 或外部網頁，自動切回 Chrome 搜圖頁繼續下載！
+                                    if (ensureBackInChrome(fastSvc, expectedBrowserPkg, userStopped)) {
+                                        recoveredAppJumps++;
+                                        useGridMode = true;
+                                        inPreview = false;
+                                    }
+                                    if (userStopped[0]) break;
+
                                     attempts++;
 
                                     // 第 2 張起：優先在預覽介面左滑換下一張；若畫面變化 < 3.5% 自動切換「退回網格選下一張」模式
-                                    if (attempts > 1) {
+                                    if (attempts > 1 || (useGridMode && !inPreview)) {
                                         if (!useGridMode) {
                                             fastSvc.updateHud(
                                                 "📥 批次下載圖片 (" + downloadedCount + "/" + targetImgCount + ")",
@@ -3809,6 +3837,10 @@ public class MainActivity extends Activity {
                                                 }
                                                 inPreview = false;
                                             }
+                                            if (ensureBackInChrome(fastSvc, expectedBrowserPkg, userStopped)) {
+                                                recoveredAppJumps++;
+                                                inPreview = false;
+                                            }
                                             gridSlot++;
                                             int colX = (gridSlot % 2 == 0) ? 260 : 740;
                                             int rowY;
@@ -3819,7 +3851,7 @@ public class MainActivity extends Activity {
                                             } else {
                                                 if (gridSlot % 2 == 0) {
                                                     // 大量連抓（如 50~200 張）滑深時若出現「更多結果」按鈕自動順手點開載入下一批
-                                                    String moreBtn = fastSvc.clickNodeContainingAny(
+                                                    String moreBtn = fastSvc.clickButtonExactOrContainingAny(
                                                         "更多結果", "更多结果", "顯示更多結果", "显示更多结果", "More results"
                                                     );
                                                     if (moreBtn != null) {
@@ -3843,6 +3875,12 @@ public class MainActivity extends Activity {
                                             for (int w = 0; w < 13 && !userStopped[0]; w++) {
                                                 try { Thread.sleep(100); } catch (InterruptedException ignored) {}
                                             }
+                                            // 若這張卡片是外部 App 連結（誤跳 IG / YouTube / Pinterest / 小紅書），立刻自動拉回 Chrome 並跳下一張！
+                                            if (ensureBackInChrome(fastSvc, expectedBrowserPkg, userStopped)) {
+                                                recoveredAppJumps++;
+                                                inPreview = false;
+                                                continue;
+                                            }
                                             inPreview = true;
                                         }
                                     }
@@ -3857,12 +3895,20 @@ public class MainActivity extends Activity {
 
                                     String clickedMenu = null;
                                     for (int pi = 0; pi < pressPoints.length && clickedMenu == null && !userStopped[0]; pi++) {
+                                        // 每次長按前再確認一次沒被「再次下載」彈窗擋住
+                                        String preConfirm = dismissChromeDownloadConfirm(fastSvc);
+                                        if (preConfirm != null) {
+                                            lastConfirmNote = " → 已確認「" + preConfirm + "」";
+                                            for (int w = 0; w < 5 && !userStopped[0]; w++) {
+                                                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                            }
+                                        }
                                         fastSvc.performLongPressXY(pressPoints[pi][0], pressPoints[pi][1]);
                                         for (int w = 0; w < 7 && !userStopped[0]; w++) {
                                             try { Thread.sleep(100); } catch (InterruptedException ignored) {}
                                         }
                                         if (userStopped[0]) break;
-                                        clickedMenu = fastSvc.clickNodeContainingAny(
+                                        clickedMenu = fastSvc.clickButtonExactOrContainingAny(
                                             "下載圖片", "下载图片", "儲存圖片", "保存图片", "Download image"
                                         );
                                     }
@@ -3871,19 +3917,21 @@ public class MainActivity extends Activity {
                                         downloadedCount++;
                                         consecutiveMisses = 0;
                                         lastClickedMenu = clickedMenu;
-                                        for (int w = 0; w < 8 && !userStopped[0]; w++) {
-                                            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                        // 兩段輪詢（650ms × 2 = 1.3s），確保抓到 Chrome 延遲彈出的「要再次下載檔案嗎？ → 再次下載」按鈕！
+                                        String confirmBtn = null;
+                                        for (int cw = 0; cw < 2 && confirmBtn == null && !userStopped[0]; cw++) {
+                                            for (int w = 0; w < 7 && !userStopped[0]; w++) {
+                                                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                            }
+                                            confirmBtn = dismissChromeDownloadConfirm(fastSvc);
                                         }
-                                        String confirmBtn = fastSvc.clickNodeContainingAny(
-                                            "再下載一次", "重新下載", "重新下载", "仍然下載", "仍然下载", "Download again", "允許", "允许"
-                                        );
                                         if (confirmBtn != null) {
                                             lastConfirmNote = " → 已確認「" + confirmBtn + "」";
                                             for (int w = 0; w < 5 && !userStopped[0]; w++) {
                                                 try { Thread.sleep(100); } catch (InterruptedException ignored) {}
                                             }
                                         }
-                                        int settleTicks = (targetImgCount <= 1) ? 12 : 4;
+                                        int settleTicks = (targetImgCount <= 1) ? 10 : 3;
                                         for (int w = 0; w < settleTicks && !userStopped[0]; w++) {
                                             try { Thread.sleep(100); } catch (InterruptedException ignored) {}
                                         }
@@ -3902,9 +3950,19 @@ public class MainActivity extends Activity {
                                         }
                                     } else if (targetImgCount > 1 && !userStopped[0]) {
                                         consecutiveMisses++;
-                                        // 若誤點到影片或連結彈窗，輕點左上空白遮罩收掉選單再換下一張
-                                        fastSvc.performTapXY(20, 260);
-                                        try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+                                        // 先檢查是不是被外部 App / 外部網頁或「再次下載」彈窗卡住
+                                        if (dismissChromeDownloadConfirm(fastSvc) != null) {
+                                            consecutiveMisses = Math.max(0, consecutiveMisses - 1);
+                                        } else if (ensureBackInChrome(fastSvc, expectedBrowserPkg, userStopped)) {
+                                            recoveredAppJumps++;
+                                            useGridMode = true;
+                                            inPreview = false;
+                                            consecutiveMisses = Math.max(0, consecutiveMisses - 1);
+                                        } else {
+                                            // 若誤點到影片或連結彈窗，輕點左上空白遮罩收掉選單再換下一張
+                                            fastSvc.performTapXY(20, 260);
+                                            try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+                                        }
                                         // 連續 8 張都找不到下載選單（可能已滑到頁面最底或網路斷線）則自動收手，不空轉
                                         if (consecutiveMisses >= 8) break;
                                     }
@@ -3927,10 +3985,11 @@ public class MainActivity extends Activity {
                                             ? "⏹ [已中途停止批次下載]"
                                             : (downloadedCount >= targetImgCount ? "⚡ [批次下載完成]" : "⚠️ [批次下載部分完成]");
                                         String modeTag = useGridMode ? "網格逐張點開" : "預覽橫滑連抓";
+                                        String recoverTag = recoveredAppJumps > 0 ? (" · 自動救回誤跳 " + recoveredAppJumps + " 次") : "";
                                         log.append("\n").append(statusTitle).append("：共觸發下載 ")
                                            .append(downloadedCount).append("/").append(targetImgCount)
                                            .append(" 張圖片（共掃描 ").append(attempts).append(" 張 · 模式：")
-                                           .append(modeTag).append(" · 點擊「").append(lastClickedMenu).append("」")
+                                           .append(modeTag).append(recoverTag).append(" · 點擊「").append(lastClickedMenu).append("」")
                                            .append(lastConfirmNote).append("）");
                                         if (!lastToast.isEmpty()) {
                                             log.append("\n系統提示：").append(lastToast);
@@ -5222,6 +5281,98 @@ public class MainActivity extends Activity {
                 c.drawLine(cx + cos * rOut, cy + sin * rOut, cx + cos * rTip, cy + sin * rTip, paint);
             }
         }
+    }
+
+    /**
+     * 精準處理 Chrome 重複檔名確認彈窗（「要再次下載檔案嗎？ → 再次下載」）與權限彈窗，
+     * 使用精準按鈕比對（絕不誤點標題文字「要再次下載檔案嗎？」）。
+     */
+    private String dismissChromeDownloadConfirm(WhyLLMAccessibilityService svc) {
+        if (svc == null) return null;
+        return svc.clickButtonExactOrContainingAny(
+            "再次下載", "再次下载", "再下載一次", "重新下載", "重新下载",
+            "仍然下載", "仍然下载", "Download again", "允許", "允许", "Allow"
+        );
+    }
+
+    /**
+     * 瀏覽器防誤跳守護：
+     *   1) 若在 Chrome 點到外部連結意外跳進其他 App（如 IG / 小紅書 / YouTube / Pinterest / 相冊），
+     *      立刻按返回鍵並強制將 Chrome 拉回前景（保留原本搜圖分頁不重載）；
+     *   2) 若仍在 Chrome 內但誤點進第三方網站（網址列不再含 google.），自動按返回鍵回到 Google 搜圖頁！
+     * 回傳 true 表示剛剛觸發過「自動救回」，呼叫端應重新回到網格選下一張圖。
+     */
+    private boolean ensureBackInChrome(WhyLLMAccessibilityService svc, String expectedBrowserPkg, boolean[] userStopped) {
+        if (svc == null || (userStopped != null && userStopped[0])) return false;
+        String targetPkg = (expectedBrowserPkg != null && !expectedBrowserPkg.isEmpty())
+            ? expectedBrowserPkg : "com.android.chrome";
+        String curPkg = svc.getCurrentPackageName();
+        if (curPkg == null) curPkg = "";
+
+        // 系統權限視窗：直接幫點「允許」，不算誤跳外部 App
+        if (curPkg.toLowerCase().contains("permissioncontroller")) {
+            dismissChromeDownloadConfirm(svc);
+            for (int w = 0; w < 6 && (userStopped == null || !userStopped[0]); w++) {
+                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+            }
+            curPkg = svc.getCurrentPackageName();
+            if (curPkg == null) curPkg = "";
+        }
+
+        boolean jumpedExternalApp = !curPkg.isEmpty()
+            && !"unknown".equals(curPkg)
+            && !curPkg.equals(targetPkg)
+            && !curPkg.equals(getPackageName())
+            && !curPkg.toLowerCase().contains("systemui");
+
+        if (jumpedExternalApp) {
+            svc.updateHud("🔄 誤跳其他 App，自動返回 Chrome",
+                "偵測到跳至外部 App，正自動切回 Chrome 繼續下載…",
+                AgentFloatingHud.Mood.ACTING, true);
+            // 1. 先按一次系統返回鍵
+            svc.performBack();
+            for (int w = 0; w < 8 && (userStopped == null || !userStopped[0]); w++) {
+                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+            }
+            String afterBackPkg = svc.getCurrentPackageName();
+            // 2. 若仍未回到 Chrome（例如跳進深層頁面），直接透過 Launcher Intent 把 Chrome 拉回前景！
+            if (afterBackPkg == null || !afterBackPkg.equals(targetPkg)) {
+                try {
+                    Intent bringBack = getPackageManager().getLaunchIntentForPackage(targetPkg);
+                    if (bringBack != null) {
+                        bringBack.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                        startActivity(bringBack);
+                    }
+                } catch (Throwable ignored) {}
+                for (int w = 0; w < 12 && (userStopped == null || !userStopped[0]); w++) {
+                    try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                }
+            }
+            // 回到 Chrome 後順手確認是否落在外部網頁而非 Google 搜圖頁
+            if (!svc.isBrowserOnUrlContaining("google.")) {
+                svc.performBack();
+                for (int w = 0; w < 9 && (userStopped == null || !userStopped[0]); w++) {
+                    try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                }
+            }
+            return true;
+        }
+
+        // 仍在 Chrome 內，但點錯跳去第三方網站（例如 pinterest / pixiv / 部落格）→ 自動按返回回到 Google 圖片搜尋！
+        if (curPkg.equals(targetPkg) && !svc.isBrowserOnUrlContaining("google.")) {
+            svc.updateHud("🔄 誤點外部網頁，返回搜圖頁",
+                "已離開 Google 圖片，正自動返回繼續下載…",
+                AgentFloatingHud.Mood.ACTING, true);
+            for (int b = 0; b < 2 && (userStopped == null || !userStopped[0]); b++) {
+                svc.performBack();
+                for (int w = 0; w < 10 && (userStopped == null || !userStopped[0]); w++) {
+                    try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                }
+                if (svc.isBrowserOnUrlContaining("google.")) break;
+            }
+            return true;
+        }
+        return false;
     }
 
     private static class CopyIconDrawable extends StrokeIconDrawable {
