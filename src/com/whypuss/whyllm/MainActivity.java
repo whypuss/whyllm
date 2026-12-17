@@ -123,6 +123,7 @@ public class MainActivity extends Activity {
     private volatile String activeDownloadStage = "";
     private boolean useHfMirror = false;
     private boolean webSearchEnabled = true;
+    private boolean dualBrainHandoff = true;
     private volatile boolean isGenerating = false;
     private volatile boolean userCancelledGen = false;
     private volatile boolean[] activeAgentStopRef = null;
@@ -211,6 +212,7 @@ public class MainActivity extends Activity {
             litertBackendPref = prefs.getInt("litert_backend_pref", LiteRtEngine.BACKEND_AUTO);
             useHfMirror = prefs.getBoolean("use_hf_mirror", false);
             webSearchEnabled = prefs.getBoolean("web_search_enabled", true);
+            dualBrainHandoff = prefs.getBoolean("dual_brain_handoff", true);
             activeModeIndex = prefs.getInt("active_mode_index", 0);
             if (activeModeIndex < 0 || activeModeIndex >= Gemma3NativeEngine.MODE_NAMES.length) activeModeIndex = 0;
             buildUI();
@@ -1420,6 +1422,22 @@ public class MainActivity extends Activity {
             ));
         }
         card.addView(makePopupRow(
+            new GearIconDrawable(dpF(1.7f), Color.parseColor(dualBrainHandoff ? "#7C3AED" : "#6B7280")),
+            dualBrainHandoff ? "雙腦接力（總結自動換 Gemma 4）" : "雙腦接力（已關閉）",
+            false,
+            () -> {
+                popup.dismiss();
+                dualBrainHandoff = !dualBrainHandoff;
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit().putBoolean("dual_brain_handoff", dualBrainHandoff).apply();
+                Toast.makeText(this,
+                    dualBrainHandoff
+                        ? "已開啟雙腦接力：MAI-UI / UI-TARS 控手機，大量總結自動卸載後切 Gemma 4 LiteRT 跑完再切回"
+                        : "已關閉雙腦接力（全程使用目前模型）",
+                    Toast.LENGTH_LONG).show();
+            }
+        ));
+        card.addView(makePopupRow(
             new ChatNavIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
             "記憶與技能",
             false,
@@ -1997,6 +2015,30 @@ public class MainActivity extends Activity {
             }
         }
         return mmprojs.get(0);
+    }
+
+    /** 尋找手機內最適合做大量視覺／文字總結的 LiteRT 模型（優先 Gemma 4 GPU 版 → 旗艦版 → Qwen3.5 → 其他 .litertlm）。 */
+    private File findBestSummaryLitertModel() {
+        File[] files = listModelFiles();
+        File best = null;
+        int bestScore = -1;
+        for (File f : files) {
+            String n = f.getName().toLowerCase();
+            if (!n.endsWith(".litertlm") && !n.endsWith(".task")) continue;
+            int score = 10;
+            if (n.equals("gemma-4-e2b-it.litertlm")) score = 100;
+            else if (n.equals("gemma-4-e2b-it-gpu.litertlm")) score = 95;
+            else if (n.contains("gemma-4-e4b")) score = 90;
+            else if (n.contains("qwen3.5-4b")) score = 85;
+            else if (n.contains("gemma-4") && !n.contains("uncompiled")) score = 80;
+            else if (n.contains("qwen3.5-2b-vl")) score = 75;
+            else if (n.contains("gemma-4") && n.contains("uncompiled")) score = 60;
+            if (score > bestScore) {
+                bestScore = score;
+                best = f;
+            }
+        }
+        return best;
     }
 
     private File findMainGgufFile() {
@@ -3026,6 +3068,10 @@ public class MainActivity extends Activity {
             setGeneratingState(true);
 
             worker.execute(() -> {
+                // 降低推論背景執行緒排程優先權，讓 Android 120Hz 介面與觸控保持絲滑不卡頓
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {}
                 try {
                 long t0 = System.nanoTime();
                 // 支援直接對 Agent 下達「記住：...」指令寫入 Layer 3 長期記憶
@@ -3248,6 +3294,42 @@ public class MainActivity extends Activity {
                                 boolean runVisualCollage = activeAgentHasVision() && !burstFrames.isEmpty()
                                     && (wantsVisualBatch || wm.capturedFeedTexts.size() < 5);
 
+                                // 🧠 雙腦自動接力：若目前是 MAI-UI / UI-TARS 等輕量控手機 GGUF，且手機已下載 Gemma 4 / Qwen3.5 .litertlm，
+                                // 嚴格先卸載 GGUF → 載入 Gemma 4 LiteRT 跑大量分析 → 跑完立刻卸載 LiteRT 並載回原 GGUF（零雙引擎 OOM！）
+                                boolean handedOffToLitert = false;
+                                File prevGgufFile = null;
+                                File summaryLitert = (dualBrainHandoff && vlmLoaded) ? findBestSummaryLitertModel() : null;
+                                if (summaryLitert != null && (runVisualCollage || !wm.capturedFeedTexts.isEmpty())) {
+                                    prevGgufFile = (currentModelName != null) ? new File(getModelsDir(), currentModelName) : findMainGgufFile();
+                                    if (sumSvc != null) {
+                                        sumSvc.updateHud("🧠 雙腦接力切換中",
+                                            "釋放控手機模型 → 切換 " + summaryLitert.getName() + " 加速分析…",
+                                            AgentFloatingHud.Mood.LEARNING, true);
+                                    }
+                                    try {
+                                        VlmNativeEngine.unload();
+                                        boolean lVis = LiteRtEngine.load(getApplicationContext(), summaryLitert, litertBackendPref);
+                                        if (!runVisualCollage || lVis) {
+                                            handedOffToLitert = true;
+                                            log.append("\n🧠 [雙腦接力] 已暫時卸載 ").append(modelLabel)
+                                               .append(" → 交由 ").append(summaryLitert.getName())
+                                               .append("（").append(LiteRtEngine.getBackendName()).append("）加速總結");
+                                        } else {
+                                            // 視覺拼圖需要視覺支援；若該 LiteRT 無視覺則切回原模型
+                                            LiteRtEngine.unload();
+                                            if (prevGgufFile != null && prevGgufFile.exists()) {
+                                                VlmNativeEngine.load(prevGgufFile, findMmprojFileFor(prevGgufFile), useVulkanGpu);
+                                            }
+                                        }
+                                    } catch (Throwable ht) {
+                                        LiteRtEngine.unload();
+                                        if (prevGgufFile != null && prevGgufFile.exists()) {
+                                            try { VlmNativeEngine.load(prevGgufFile, findMmprojFileFor(prevGgufFile), useVulkanGpu); } catch (Throwable ignored) {}
+                                        }
+                                    }
+                                }
+
+                                try {
                                 if (runVisualCollage) {
                                     // 分批 2x2 拼接圖一次分析 4 頁（提速 4×，0 硬碟寫入）
                                     StringBuilder batchResults = new StringBuilder();
@@ -3260,7 +3342,7 @@ public class MainActivity extends Activity {
                                             WhyLLMAccessibilityService.ScreenFrame.stitchContactSheet(sub);
                                         if (sumSvc != null) {
                                             sumSvc.updateHud("🧠 批次看圖 " + (bi + 1) + "/" + totalBatches,
-                                                "2×2 拼圖一次分析第 " + (from + 1) + "~" + to + " 頁…",
+                                                (handedOffToLitert ? "Gemma 4 LiteRT 接力分析第 " : "2×2 拼圖分析第 ") + (from + 1) + "~" + to + " 頁…",
                                                 AgentFloatingHud.Mood.LEARNING, true);
                                         }
                                         String textHint = wm.renderCapturedFeedForSummary(1400);
@@ -3270,15 +3352,17 @@ public class MainActivity extends Activity {
                                         vCfg.nPredict = 380;
                                         vCfg.temperature = 0.2f;
                                         long ta0 = System.nanoTime();
-                                        String bOut = activeAgentInfer(
-                                            VlmNativeEngine.BATCH_COLLAGE_ANALYSIS_SYSTEM_PROMPT, vp, collage, vCfg, null).trim();
+                                        String bOut = (handedOffToLitert
+                                            ? LiteRtEngine.infer(VlmNativeEngine.BATCH_COLLAGE_ANALYSIS_SYSTEM_PROMPT, vp, collage, vCfg, null)
+                                            : activeAgentInfer(VlmNativeEngine.BATCH_COLLAGE_ANALYSIS_SYSTEM_PROMPT, vp, collage, vCfg, null)).trim();
                                         double aSec = (System.nanoTime() - ta0) / 1e9;
                                         if (!bOut.isEmpty()) {
                                             if (totalBatches > 1) {
                                                 batchResults.append("【第 ").append(from + 1).append("～").append(to).append(" 頁】\n");
                                             }
                                             batchResults.append(bOut).append("\n\n");
-                                            log.append(String.format("\n批次 %d/%d（%d頁拼圖分析）：%.1f 秒", bi + 1, totalBatches, sub.size(), aSec));
+                                            log.append(String.format("\n批次 %d/%d（%d頁拼圖 · %s）：%.1f 秒", bi + 1, totalBatches, sub.size(),
+                                                handedOffToLitert ? LiteRtEngine.getBackendName() : activeAgentBackendName(), aSec));
                                         }
                                     }
                                     burstFrames.clear();
@@ -3297,8 +3381,9 @@ public class MainActivity extends Activity {
 
                                     if (sumSvc != null) {
                                         sumSvc.updateHud("🧠 單輪極速總結 " + totalItems + " 條",
-                                            String.format("已聚類 %d 個熱門群（去重 %d 條 · %.0fms），串流生成中…",
-                                                comp.clusterCount, comp.dedupCount, compMs),
+                                            String.format("已聚類 %d 個熱門群（去重 %d 條 · %.0fms），%s串流中…",
+                                                comp.clusterCount, comp.dedupCount, compMs,
+                                                handedOffToLitert ? "Gemma 4 接力" : ""),
                                             AgentFloatingHud.Mood.LEARNING, true);
                                     }
 
@@ -3317,13 +3402,15 @@ public class MainActivity extends Activity {
                                     });
 
                                     long ts1 = System.nanoTime();
-                                    String finalSummary = activeAgentInfer(
-                                        VlmNativeEngine.SUMMARY_SYNTHESIS_SYSTEM_PROMPT, sumPrompt, null, sumCfg, sumCb).trim();
+                                    String finalSummary = (handedOffToLitert
+                                        ? LiteRtEngine.infer(VlmNativeEngine.SUMMARY_SYNTHESIS_SYSTEM_PROMPT, sumPrompt, null, sumCfg, sumCb)
+                                        : activeAgentInfer(VlmNativeEngine.SUMMARY_SYNTHESIS_SYSTEM_PROMPT, sumPrompt, null, sumCfg, sumCb)).trim();
                                     double sumSec = (System.nanoTime() - ts1) / 1e9;
-                                    String benchInfo = litertLoaded ? LiteRtEngine.getLastBenchmarkSummary() : "";
+                                    String usedBackend = handedOffToLitert ? LiteRtEngine.getBackendName() : activeAgentBackendName();
+                                    String benchInfo = (handedOffToLitert || litertLoaded) ? LiteRtEngine.getLastBenchmarkSummary() : "";
                                     log.append(String.format("\n聚類壓縮（%.1fms：%d→%d條/%d群）＋單輪總結（%s）：%.1f 秒",
                                         compMs, comp.rawCount, comp.dedupCount, comp.clusterCount,
-                                        activeAgentBackendName(), sumSec));
+                                        usedBackend, sumSec));
                                     if (!benchInfo.isEmpty()) {
                                         log.append("\n⚡ LiteRT 效能：").append(benchInfo);
                                     }
@@ -3332,6 +3419,17 @@ public class MainActivity extends Activity {
                                             + finalSummary + "\n\n--- 執行紀錄 ---\n");
                                         taskSucceeded = true;
                                         finalDoneMsg = "連刷 " + pagesScanned + " 頁並單輪總結 " + totalItems + " 條真實貼文";
+                                    }
+                                }
+                                } finally {
+                                    if (handedOffToLitert) {
+                                        LiteRtEngine.unload();
+                                        if (prevGgufFile != null && prevGgufFile.exists()) {
+                                            try {
+                                                VlmNativeEngine.load(prevGgufFile, findMmprojFileFor(prevGgufFile), useVulkanGpu);
+                                                log.append("\n🧠 [雙腦接力完成] 已自動切回原控手機模型：").append(prevGgufFile.getName());
+                                            } catch (Throwable ignored) {}
+                                        }
                                     }
                                 }
                             }
@@ -4014,6 +4112,10 @@ public class MainActivity extends Activity {
             setGeneratingState(true);
 
             worker.execute(() -> {
+                // 降低推論背景執行緒排程優先權，讓 Android 120Hz 介面與觸控保持絲滑不卡頓
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {}
                 try {
                 long t0 = System.nanoTime();
                 Qwen3NativeEngine.StreamCallback streamCb = partial -> runOnUiThread(() -> {
@@ -4129,6 +4231,10 @@ public class MainActivity extends Activity {
             setGeneratingState(true);
 
             worker.execute(() -> {
+                // 降低推論背景執行緒排程優先權，讓 Android 120Hz 介面與觸控保持絲滑不卡頓
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {}
                 try {
                 long t0 = System.nanoTime();
                 String rawOut = Gemma3NativeEngine.chatMultiTurn(sysPrompt, roles, contents, cfgCopy).trim();
@@ -4197,6 +4303,10 @@ public class MainActivity extends Activity {
             setGeneratingState(true);
 
             worker.execute(() -> {
+                // 降低推論背景執行緒排程優先權，讓 Android 120Hz 介面與觸控保持絲滑不卡頓
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {}
                 try {
                 long t0 = System.nanoTime();
                 WhyLLMMath5MEngine.SolveResult res = active5M.solve(text, genConfig.copy());

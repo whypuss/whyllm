@@ -56,8 +56,11 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
 
     llama_backend_init();
 
-    int batch_threads = nThreads > 0 ? nThreads : 8;
-    int decode_threads = std::min(4, batch_threads); // 4 大核吐字防搶頻寬與過熱降頻，8 核預填充吃滿算力
+    // 預留 2 顆核心給 Android UI / SurfaceFlinger，避免跑視覺分析時整台手機卡頓
+    int total_cores = nThreads > 0 ? nThreads : 8;
+    int batch_threads = std::min(5, std::max(3, total_cores - 2));
+    int decode_threads = std::min(4, batch_threads);
+    int vision_threads = std::min(4, batch_threads);
 
     bool try_gpu = (useGpu == JNI_TRUE);
     for (int pass = 0; pass < (try_gpu ? 2 : 1); pass++) {
@@ -75,7 +78,7 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
         }
 
         llama_context_params cparams = llama_context_default_params();
-        cparams.n_ctx = 8192;
+        cparams.n_ctx = 4096;
         cparams.n_batch = 512;
         cparams.n_ubatch = 512;
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -95,7 +98,9 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
         if (!mmproj_path.empty()) {
             mtmd_context_params vparams = mtmd_context_params_default();
             vparams.use_gpu = gpu_now;
-            vparams.n_threads = batch_threads;
+            vparams.n_threads = vision_threads;
+            vparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            vparams.image_max_tokens = 256; // 限制動態解析度視覺 token 上限，大幅降低視覺編碼耗時與卡頓
             vparams.print_timings = false;
             vparams.warmup = false;
             g_mtmd = mtmd_init_from_file(mmproj_path.c_str(), g_model, vparams);
