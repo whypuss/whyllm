@@ -1,3 +1,4 @@
+#include <atomic>
 #include <jni.h>
 #include <mutex>
 #include <string>
@@ -15,6 +16,7 @@ llama_context* g_ctx = nullptr;
 mtmd_context* g_mtmd = nullptr;
 std::string g_err;
 std::string g_backend = "CPU";
+std::atomic<bool> g_cancel{false};
 
 void vlm_unload_locked() {
     if (g_mtmd) { mtmd_free(g_mtmd); g_mtmd = nullptr; }
@@ -139,6 +141,11 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLastError(JNIEnv* env, jclass) {
     return env->NewStringUTF(g_err.c_str());
 }
 
+JNIEXPORT void JNICALL
+Java_com_whypuss_whyllm_VlmNativeEngine_nativeCancel(JNIEnv*, jclass) {
+    g_cancel.store(true);
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
     JNIEnv* env, jclass, jstring jSystem, jstring jUser,
@@ -169,6 +176,7 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
     }
 
     std::lock_guard<std::mutex> lk(g_vlm_mu);
+    g_cancel.store(false);
     if (!g_model || !g_ctx) {
         return env->NewStringUTF("");
     }
@@ -264,6 +272,7 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeInfer(
     std::string out;
     int limit = maxTokens > 0 ? maxTokens : 128;
     for (int step = 0; step < limit; step++) {
+        if (g_cancel.load()) break;
         llama_token tok = llama_sampler_sample(smpl, g_ctx, -1);
         if (llama_vocab_is_eog(vocab, tok)) break;
         out += token_to_piece(vocab, tok);

@@ -122,6 +122,11 @@ public class MainActivity extends Activity {
     private volatile String activeDownloadStage = "";
     private boolean useHfMirror = false;
     private boolean webSearchEnabled = true;
+    private volatile boolean isGenerating = false;
+    private volatile boolean userCancelledGen = false;
+    private volatile boolean[] activeAgentStopRef = null;
+    private FrameLayout sendActionBtn;
+    private View sendActionIcon;
     private final Map<String, android.widget.ProgressBar> catalogProgressBars = new java.util.HashMap<>();
     private final Map<String, TextView> catalogStatusViews = new java.util.HashMap<>();
     private GenerationConfig genConfig = GenerationConfig.defaults();
@@ -387,9 +392,20 @@ public class MainActivity extends Activity {
         View spacer = new View(this);
         actionRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
-        View sendBtn = makeIconButton(new PaperPlaneIconDrawable(dpF(1.7f), Color.parseColor("#6B7280")), dp(40));
-        sendBtn.setOnClickListener(v -> handleSend(inputEdit.getText().toString()));
-        actionRow.addView(sendBtn);
+        sendActionBtn = new FrameLayout(this);
+        sendActionBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
+        sendActionIcon = new View(this);
+        sendActionIcon.setLayoutParams(new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+        sendActionIcon.setBackground(new PaperPlaneIconDrawable(dpF(1.7f), Color.parseColor("#6B7280")));
+        sendActionBtn.addView(sendActionIcon);
+        sendActionBtn.setOnClickListener(v -> {
+            if (isGenerating) {
+                cancelActiveGeneration();
+            } else {
+                handleSend(inputEdit.getText().toString());
+            }
+        });
+        actionRow.addView(sendActionBtn);
 
         dock.addView(actionRow);
         page.addView(dock);
@@ -2857,7 +2873,37 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void setGeneratingState(boolean generating) {
+        isGenerating = generating;
+        if (sendActionBtn == null || sendActionIcon == null) return;
+        if (generating) {
+            GradientDrawable stopBg = new GradientDrawable();
+            stopBg.setColor(Color.parseColor("#DC2626"));
+            stopBg.setShape(GradientDrawable.OVAL);
+            sendActionBtn.setBackground(stopBg);
+            sendActionIcon.setBackground(new StopSquareIconDrawable(Color.WHITE));
+        } else {
+            sendActionBtn.setBackground(null);
+            sendActionIcon.setBackground(new PaperPlaneIconDrawable(dpF(1.7f), Color.parseColor("#6B7280")));
+        }
+    }
+
+    private void cancelActiveGeneration() {
+        userCancelledGen = true;
+        boolean[] stopArr = activeAgentStopRef;
+        if (stopArr != null && stopArr.length > 0) {
+            stopArr[0] = true;
+        }
+        LiteRtEngine.cancelActive();
+        VlmNativeEngine.cancel();
+        Toast.makeText(this, "正在停止模型工作…", Toast.LENGTH_SHORT).show();
+    }
+
     private void handleSend(String rawText) {
+        if (isGenerating) {
+            Toast.makeText(this, "模型正在工作中，可點右下角紅色按鈕停止", Toast.LENGTH_SHORT).show();
+            return;
+        }
         String text = rawText.trim();
         if (text.isEmpty()) return;
         inputEdit.setText("");
@@ -2908,8 +2954,11 @@ public class MainActivity extends Activity {
             final ChatSession targetSession = activeSession;
             final GenerationConfig cfgCopy = genConfig.copy();
             final TextView[] placeholder = renderAssistantBubble("思考中…", null);
+            userCancelledGen = false;
+            setGeneratingState(true);
 
             worker.execute(() -> {
+                try {
                 long t0 = System.nanoTime();
                 // 支援直接對 Agent 下達「記住：...」指令寫入 Layer 3 長期記憶
                 if ((text.startsWith("記住") || text.startsWith("记住")) && text.length() > 3) {
@@ -2974,6 +3023,7 @@ public class MainActivity extends Activity {
                         log.append("\n尚未開啟「無障礙操作」，請點右上角 ⋮ → 開啟無障礙操作，才能自動看圖點擊下一步。");
                     } else {
                         final boolean[] userStopped = {false};
+                        activeAgentStopRef = userStopped;
                         final boolean[] userPaused = {false};
                         final boolean[] finishBurstEarly = {false};
                         final String[] pendingSteer = {null};
@@ -3698,7 +3748,9 @@ public class MainActivity extends Activity {
                         scrollToBottom();
                     }
                 });
-                String sys = Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex];
+                String sys = (activeModeIndex == 0)
+                    ? "你是 whyllm 本地智慧助理。請用自然、直接、清晰的繁體中文（或跟隨使用者語言）回答問題，切勿輸出任何 <calc> 或無意義的 XML 標籤。"
+                    : Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex];
                 String umChat = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
                 if (!umChat.isEmpty()) {
                     sys = sys + "\n\n【使用者長期記憶】\n" + umChat;
@@ -3724,6 +3776,8 @@ public class MainActivity extends Activity {
                     ChatMsg cm = targetSession.messages.get(hi);
                     if (cm == null || cm.text == null || cm.text.trim().isEmpty()) continue;
                     String snippet = cm.text.trim();
+                    // 過濾舊版誤產生的 <calc> 污染記錄，避免多輪歷史把後續回答也帶偏
+                    if (!cm.isUser && snippet.startsWith("<calc>") && snippet.endsWith("</calc>")) continue;
                     if (snippet.length() > 360) snippet = snippet.substring(0, 360) + "…";
                     chatHistory.add(new String[]{cm.isUser ? "user" : "model", snippet});
                 }
@@ -3805,7 +3859,12 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                String shown = rawOut.isEmpty() ? ("（無輸出：" + activeAgentLastError() + "）") : rawOut;
+                String shown;
+                if (userCancelledGen) {
+                    shown = rawOut.isEmpty() ? "（已手動停止）" : (rawOut + "\n\n（已手動停止）");
+                } else {
+                    shown = rawOut.isEmpty() ? ("（無輸出：" + activeAgentLastError() + "）") : rawOut;
+                }
                 String benchTag = (litertLoaded && !LiteRtEngine.getLastBenchmarkSummary().isEmpty())
                     ? (" · " + LiteRtEngine.getLastBenchmarkSummary())
                     : "";
@@ -3820,6 +3879,10 @@ public class MainActivity extends Activity {
                         scrollToBottom();
                     }
                 });
+                } finally {
+                    activeAgentStopRef = null;
+                    runOnUiThread(() -> setGeneratingState(false));
+                }
             });
             return;
         }
@@ -3841,8 +3904,11 @@ public class MainActivity extends Activity {
             }
 
             final TextView[] placeholder = renderAssistantBubble("思考中…", null);
+            userCancelledGen = false;
+            setGeneratingState(true);
 
             worker.execute(() -> {
+                try {
                 long t0 = System.nanoTime();
                 Qwen3NativeEngine.StreamCallback streamCb = partial -> runOnUiThread(() -> {
                     if (targetSession == activeSession && partial != null && !partial.isEmpty()) {
@@ -3931,6 +3997,9 @@ public class MainActivity extends Activity {
                         scrollToBottom();
                     }
                 });
+                } finally {
+                    runOnUiThread(() -> setGeneratingState(false));
+                }
             });
             return;
         }
@@ -3950,8 +4019,11 @@ public class MainActivity extends Activity {
             }
 
             final TextView[] placeholder = renderAssistantBubble("思考中…", null);
+            userCancelledGen = false;
+            setGeneratingState(true);
 
             worker.execute(() -> {
+                try {
                 long t0 = System.nanoTime();
                 String rawOut = Gemma3NativeEngine.chatMultiTurn(sysPrompt, roles, contents, cfgCopy).trim();
                 double ms = (System.nanoTime() - t0) / 1e6;
@@ -4002,6 +4074,9 @@ public class MainActivity extends Activity {
                         scrollToBottom();
                     }
                 });
+                } finally {
+                    runOnUiThread(() -> setGeneratingState(false));
+                }
             });
             return;
         }
@@ -4012,8 +4087,11 @@ public class MainActivity extends Activity {
             final String modelLabel = currentModelName;
             final ChatSession targetSession = activeSession;
             final TextView[] placeholder = renderAssistantBubble("思考中…", null);
+            userCancelledGen = false;
+            setGeneratingState(true);
 
             worker.execute(() -> {
+                try {
                 long t0 = System.nanoTime();
                 WhyLLMMath5MEngine.SolveResult res = active5M.solve(text, genConfig.copy());
                 double ms = (System.nanoTime() - t0) / 1e6;
@@ -4034,6 +4112,9 @@ public class MainActivity extends Activity {
                         scrollToBottom();
                     }
                 });
+                } finally {
+                    runOnUiThread(() -> setGeneratingState(false));
+                }
             });
             return;
         }
@@ -4397,6 +4478,22 @@ public class MainActivity extends Activity {
         @Override public void setAlpha(int a) { paint.setAlpha(a); }
         @Override public void setColorFilter(android.graphics.ColorFilter cf) { paint.setColorFilter(cf); }
         @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+    }
+
+    private static class StopSquareIconDrawable extends StrokeIconDrawable {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        StopSquareIconDrawable(int color) {
+            super(0f, color);
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(color);
+        }
+        @Override public void draw(Canvas c) {
+            android.graphics.Rect b = getBounds();
+            float w = b.width(), h = b.height();
+            float m = Math.min(w, h) * 0.22f;
+            float r = Math.min(w, h) * 0.14f;
+            c.drawRoundRect(new RectF(b.left + m, b.top + m, b.right - m, b.bottom - m), r, r, fill);
+        }
     }
 
     private static class PaperPlaneIconDrawable extends StrokeIconDrawable {

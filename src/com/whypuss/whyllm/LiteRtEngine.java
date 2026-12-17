@@ -48,6 +48,8 @@ public class LiteRtEngine {
 
     private static final Object LOCK = new Object();
     private static Engine engine = null;
+    private static volatile Conversation activeConversation = null;
+    private static volatile boolean cancelRequested = false;
     private static boolean visionEnabled = false;
     private static boolean supportsThinking = false;
     private static boolean speculativeEnabled = false;
@@ -93,6 +95,16 @@ public class LiteRtEngine {
         if (pref == BACKEND_GPU) return "LiteRT GPU（ML Drift）";
         if (pref == BACKEND_CPU) return "LiteRT CPU（XNNPACK）";
         return "自動優先（NPU → GPU → CPU）";
+    }
+
+    public static void cancelActive() {
+        cancelRequested = true;
+        Conversation c = activeConversation;
+        if (c != null) {
+            try {
+                c.cancelProcess();
+            } catch (Throwable ignored) {}
+        }
     }
 
     public static void unload() {
@@ -426,8 +438,11 @@ public class LiteRtEngine {
         );
 
         Conversation conv = null;
+        cancelRequested = false;
         try {
             conv = eng.createConversation(convCfg);
+            activeConversation = conv;
+            if (cancelRequested) return "";
 
             List<Content> parts = new ArrayList<>();
             if (frame != null && frame.rgb != null && hasVis) {
@@ -450,6 +465,10 @@ public class LiteRtEngine {
                     @Override
                     public void onMessage(Message message) {
                         if (message == null) return;
+                        if (cancelRequested) {
+                            try { activeConv.cancelProcess(); } catch (Throwable ignored) {}
+                            return;
+                        }
                         String piece = extractText(message);
                         if (piece.isEmpty()) return;
                         full.append(piece);
@@ -508,6 +527,7 @@ public class LiteRtEngine {
             lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
             return "";
         } finally {
+            activeConversation = null;
             if (conv != null) {
                 try { conv.close(); } catch (Throwable ignored) {}
             }

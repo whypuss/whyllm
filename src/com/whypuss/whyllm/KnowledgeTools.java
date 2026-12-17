@@ -69,7 +69,7 @@ public class KnowledgeTools {
     };
 
     private static final String[] HISTORY_WIKI_KWS = {
-        "歷史", "历史", "朝代", "哪一年", "什麼時候發生", "什么时候发生", "誰發明", "谁发明",
+        "歷史", "历史", "朝代", "哪一年", "發生過", "发生过", "什麼時候發生", "什么时候发生", "誰發明", "谁发明",
         "誰是", "谁是", "是什麼意思", "是什么意思", "介紹一下", "介绍一下", "起源", "由來", "由来",
         "典故", "成語", "成语", "人物", "戰爭", "战争", "革命", "條約", "条约", "帝國", "帝国",
         "唐朝", "宋朝", "明朝", "清朝", "漢朝", "汉朝", "秦朝", "三國", "三国", "二戰", "二战", "一戰", "一战",
@@ -78,6 +78,7 @@ public class KnowledgeTools {
         "原理", "定義", "定义", "維基", "维基", "百科"
     };
 
+    private static final Pattern YEAR_PATTERN = Pattern.compile("(?:1[0-9]{3}|20[0-2][0-9])\\s*年");
     private static final Pattern DIST_PATTERN = Pattern.compile("([\\u4e00-\\u9fa5A-Za-z]{2,12})(?:到|至|離|离|與|与|和)([\\u4e00-\\u9fa5A-Za-z]{2,12})(?:有)?(?:多遠|多远|距離|距离|幾公里|几公里)");
     private static final Pattern RSS_ITEM = Pattern.compile("<item>(.*?)</item>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
     private static final Pattern RSS_TITLE = Pattern.compile("<title>(.*?)</title>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
@@ -121,6 +122,7 @@ public class KnowledgeTools {
             return "web_news";
         }
         if (enWiki) {
+            if (YEAR_PATTERN.matcher(userText).find()) return "wiki_search";
             for (String kw : HISTORY_WIKI_KWS) {
                 if (lower.contains(kw)) return "wiki_search";
             }

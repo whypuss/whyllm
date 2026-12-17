@@ -70,6 +70,7 @@ public class VlmNativeEngine {
 
     private static native boolean nativeLoad(String modelPath, String mmprojPath, int nThreads, boolean useGpu);
     private static native void nativeUnload();
+    private static native void nativeCancel();
     private static native boolean nativeHasVision();
     private static native String nativeLastError();
     private static native String nativeBackendName();
@@ -95,6 +96,10 @@ public class VlmNativeEngine {
 
     public static String getBackendName() {
         return libLoaded ? nativeBackendName() : "N/A";
+    }
+
+    public static void cancel() {
+        if (libLoaded) nativeCancel();
     }
 
     public static void unload() {
