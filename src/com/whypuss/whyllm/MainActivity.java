@@ -121,6 +121,7 @@ public class MainActivity extends Activity {
     private volatile double activeDownloadSpeed = 0;
     private volatile String activeDownloadStage = "";
     private boolean useHfMirror = false;
+    private boolean webSearchEnabled = true;
     private final Map<String, android.widget.ProgressBar> catalogProgressBars = new java.util.HashMap<>();
     private final Map<String, TextView> catalogStatusViews = new java.util.HashMap<>();
     private GenerationConfig genConfig = GenerationConfig.defaults();
@@ -203,6 +204,7 @@ public class MainActivity extends Activity {
             useVulkanGpu = prefs.getBoolean("use_vulkan_gpu", true);
             litertBackendPref = prefs.getInt("litert_backend_pref", LiteRtEngine.BACKEND_AUTO);
             useHfMirror = prefs.getBoolean("use_hf_mirror", false);
+            webSearchEnabled = prefs.getBoolean("web_search_enabled", true);
             activeModeIndex = prefs.getInt("active_mode_index", 0);
             if (activeModeIndex < 0 || activeModeIndex >= Gemma3NativeEngine.MODE_NAMES.length) activeModeIndex = 0;
             buildUI();
@@ -1340,6 +1342,20 @@ public class MainActivity extends Activity {
             () -> {
                 popup.dismiss();
                 showModePickerDialog();
+            }
+        ));
+        card.addView(makePopupRow(
+            new ChatNavIconDrawable(dpF(1.7f), Color.parseColor(webSearchEnabled ? "#047857" : "#6B7280")),
+            webSearchEnabled ? "即時聯網搜尋（自動開啟）" : "即時聯網搜尋（已關閉）",
+            false,
+            () -> {
+                popup.dismiss();
+                webSearchEnabled = !webSearchEnabled;
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit().putBoolean("web_search_enabled", webSearchEnabled).apply();
+                Toast.makeText(this,
+                    webSearchEnabled ? "已開啟即時聯網搜尋（新聞／天氣／時事自動查）" : "已關閉聯網搜尋（純離線模式）",
+                    Toast.LENGTH_SHORT).show();
             }
         ));
         card.addView(makePopupRow(
@@ -2674,11 +2690,12 @@ public class MainActivity extends Activity {
                     }
                 }
 
-                boolean wantsVisualAgent = text.contains("打開") || text.contains("打开") || text.contains("刷")
+                boolean wantsWebRag = webSearchEnabled && WebSearchEngine.needsWebSearch(text);
+                boolean wantsVisualAgent = !wantsWebRag && (text.contains("打開") || text.contains("打开") || text.contains("刷")
                     || text.contains("下載") || text.contains("下载") || text.contains("保存")
                     || text.contains("蒐集") || text.contains("收集") || text.contains("幫我") || text.contains("帮我")
                     || text.contains("搜尋") || text.contains("搜索") || text.contains("找") || text.contains("點") || text.contains("点")
-                    || text.contains("總結") || text.contains("总结") || text.contains("整理") || text.contains("摘要");
+                    || text.contains("總結") || text.contains("总结") || text.contains("整理") || text.contains("摘要"));
 
                 boolean isActionTask = text.contains("下載") || text.contains("下载") || text.contains("保存")
                     || text.contains("點") || text.contains("点") || text.contains("發送") || text.contains("发送")
@@ -3464,7 +3481,30 @@ public class MainActivity extends Activity {
                     chatHistory.add(new String[]{cm.isUser ? "user" : "model", snippet});
                 }
 
-                String rawOut = activeAgentInferChatWithHistory(sys, chatHistory, text, cfgCopy, cb).trim();
+                // 即時聯網搜尋 RAG（新聞／天氣／即時資訊自動抓真實網路資料餵給本地模型）
+                String userPromptForModel = text;
+                String webRagMetaTag = "";
+                if (wantsWebRag) {
+                    runOnUiThread(() -> {
+                        if (targetSession == activeSession) {
+                            placeholder[0].setText("🌐 正在即時聯網搜尋最新新聞／資料…");
+                        }
+                    });
+                    WebSearchEngine.SearchResult sr = WebSearchEngine.searchLive(text);
+                    if (sr != null && sr.itemCount > 0 && !sr.contextText.isEmpty()) {
+                        final String statusTxt = String.format("🌐 已抓到 %d 條即時資料（%s · %dms），正在整理回覆…",
+                            sr.itemCount, sr.sourceLabel, sr.elapsedMs);
+                        runOnUiThread(() -> {
+                            if (targetSession == activeSession) placeholder[0].setText(statusTxt);
+                        });
+                        userPromptForModel = "以下是剛才透過即時聯網抓到的最新真實新聞／資料，請嚴格根據這些資料用清晰條列式繁體中文直接回覆使用者（列出重點標題與簡短說明，禁止說「我無法提供即時新聞」或編造資料中沒有的內容）：\n\n"
+                            + sr.contextText + "\n\n使用者提問：" + text;
+                        webRagMetaTag = String.format("🌐 %s %d條(%dms) · ", sr.sourceLabel, sr.itemCount, sr.elapsedMs);
+                        cfgCopy.nPredict = Math.max(cfgCopy.nPredict, 512);
+                    }
+                }
+
+                String rawOut = activeAgentInferChatWithHistory(sys, chatHistory, userPromptForModel, cfgCopy, cb).trim();
                 double ms = (System.nanoTime() - t0) / 1e6;
 
                 String toolCall = extractXmlTag(rawOut, "tool");
@@ -3498,7 +3538,7 @@ public class MainActivity extends Activity {
                 String benchTag = (litertLoaded && !LiteRtEngine.getLastBenchmarkSummary().isEmpty())
                     ? (" · " + LiteRtEngine.getLastBenchmarkSummary())
                     : "";
-                String meta = String.format("%s · %.0f 毫秒%s · %s", activeAgentBackendName(), ms, benchTag, modelLabel);
+                String meta = String.format("%s%s · %.0f 毫秒%s · %s", webRagMetaTag, activeAgentBackendName(), ms, benchTag, modelLabel);
                 runOnUiThread(() -> {
                     targetSession.messages.add(new ChatMsg(false, shown, meta));
                     saveChatHistoryToDisk();
