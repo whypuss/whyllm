@@ -531,22 +531,23 @@ public class PhoneTools {
             }
         }
 
-        // 3. 若未指名具體 App，但要求「網上搵 / 上網找 / 搜尋」，直接用瀏覽器打開圖片或網頁搜尋（省下 2~3 步！）
+        // 3. 若未指名具體 App，但要求「網上搵 / 上網找 / 搜尋 / 下載圖片」，直接用瀏覽器打開圖片或網頁搜尋（省下 2~3 步！）
+        boolean wantsImage = lowerText.contains("圖") || lowerText.contains("图")
+            || lowerText.contains("照片") || lowerText.contains("相片") || lowerText.contains("壁紙") || lowerText.contains("壁纸")
+            || lowerText.contains("頭像") || lowerText.contains("头像");
         boolean wantsWeb = lowerText.contains("網上") || lowerText.contains("网上")
             || lowerText.contains("上網") || lowerText.contains("上网")
             || lowerText.contains("網頁") || lowerText.contains("网页")
             || lowerText.contains("瀏覽器") || lowerText.contains("浏览器")
             || lowerText.contains("搵") || lowerText.contains("找一張") || lowerText.contains("找一张")
             || lowerText.contains("搜圖") || lowerText.contains("搜图")
-            || lowerText.contains("搜尋") || lowerText.contains("搜索");
+            || lowerText.contains("搜尋") || lowerText.contains("搜索")
+            || (wantsImage && (lowerText.contains("找") || lowerText.contains("下載") || lowerText.contains("下载")
+                || lowerText.contains("保存") || lowerText.contains("搜")));
         if (wantsWeb) {
-            boolean wantsImage = lowerText.contains("圖") || lowerText.contains("图")
-                || lowerText.contains("照片") || lowerText.contains("相片") || lowerText.contains("壁紙") || lowerText.contains("壁纸");
             // 只取第一句（避開後面「，我教過你了，但你還是不會」等吐槽污染搜尋關鍵字）
             String firstClause = userText.split("[，,。！？!?\\n]")[0];
-            String kw = firstClause
-                .replaceAll("(幫我|帮我|請|请|去|在|從|从|網上|网上|上網|上网|打開|打开|瀏覽器|浏览器|搵|找|搜尋|搜索|一下|一張|一张|個|个|下載|下载|保存|存|到|去相冊|去相册|相冊|相册|圖片|图片)", " ")
-                .replaceAll("\\s+", " ").trim();
+            String kw = cleanImageSearchKeyword(firstClause);
             if (kw.isEmpty()) kw = wantsImage ? "高清圖片" : firstClause.trim();
             try {
                 String encoded = Uri.encode(kw);
@@ -554,8 +555,10 @@ public class PhoneTools {
                     ? ("https://www.google.com/search?tbm=isch&q=" + encoded)
                     : ("https://www.google.com/search?q=" + encoded);
                 String browserPkg = launchInChromeOrBrowser(ctx, url);
+                int reqN = wantsImage ? parseRequestedImageCount(userText) : 1;
+                String countHint = (wantsImage && reqN > 1) ? (" · 目標 " + reqN + " 張") : "";
                 return new ToolResult(
-                    "已用 Chrome 打開 Google 搜尋「" + kw + "」" + (wantsImage ? "（圖片）" : ""),
+                    "已用 Chrome 打開 Google 搜尋「" + kw + "」" + (wantsImage ? ("（圖片" + countHint + "）") : ""),
                     "開啟網頁搜尋",
                     browserPkg
                 );
@@ -563,6 +566,88 @@ public class PhoneTools {
             }
         }
         return null;
+    }
+
+    /**
+     * 清理搜圖關鍵字：先移除「頭10張 / 前5張 / 十張 / 幾張 / 5 pics」等數量詞（保留「貓頭鷹 / 街頭」中的頭字），
+     * 再移除動作贅字，確保「幫我網上找小貓圖片下載頭10張」乾淨搜出「小貓」。
+     */
+    public static String cleanImageSearchKeyword(String rawClause) {
+        if (rawClause == null) return "";
+        return rawClause
+            .replaceAll("(?:頭|头|前|首|最新|隨機|随机|一共|總共|总共|最多|大約|大概|約|约)?\\s*(?:\\d{1,3}|[一二兩两三四五六七八九十百]{1,4}|幾|几|多)\\s*(?:張圖|张图|張|张|幅|枚|個|个|pics?|photos?|images?)", " ")
+            .replaceAll("(幫我|帮我|請|请|去|在|從|从|網上|网上|上網|上网|打開|打开|瀏覽器|浏览器|搵|找|搜尋|搜索|一下|下載|下载|保存|存|到|去相冊|去相册|相冊|相册|圖片|图片|照片|相片|壁紙|壁纸|個|个)", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+    }
+
+    /**
+     * 解析使用者要求下載的圖片張數（支援阿拉伯數字「頭10張 / 下載5張 / 8 pics」與中文數字「兩張 / 十張 / 十五張 / 二十張 / 幾張」）。
+     * 預設回傳 1，上限鎖定 30 張避免無限循環。
+     */
+    public static int parseRequestedImageCount(String userText) {
+        if (userText == null || userText.trim().isEmpty()) return 1;
+        String s = userText.trim();
+
+        // 1. 優先抓「數字 + 張/幅/枚/pics」
+        Matcher mNum = Pattern.compile(
+            "(?:頭|头|前|首|最新|隨機|随机|一共|總共|总共|下載|下载|保存|存|找|搵)?\\s*(\\d{1,3})\\s*(?:張圖|张图|張|张|幅|枚|個|个|pics?|photos?|images?)",
+            Pattern.CASE_INSENSITIVE
+        ).matcher(s);
+        if (mNum.find()) {
+            try {
+                int v = Integer.parseInt(mNum.group(1));
+                if (v >= 1) return Math.min(30, v);
+            } catch (Exception ignored) {}
+        }
+
+        // 2. 次抓中文數字 + 張/幅/枚（例如「兩張」「五張」「十張」「十二張」「二十張」）
+        Matcher mCn = Pattern.compile(
+            "(?:頭|头|前|首|最新|隨機|随机|一共|總共|总共|下載|下载|保存|存|找|搵)?\\s*([一二兩两三四五六七八九十百]{1,4})\\s*(?:張圖|张图|張|张|幅|枚)"
+        ).matcher(s);
+        if (mCn.find()) {
+            int v = parseChineseNumber(mCn.group(1));
+            if (v >= 1) return Math.min(30, v);
+        }
+
+        // 3. 模糊數量（「幾張 / 多張 / 一批」）→ 預設抓 5 張
+        if (s.contains("幾張") || s.contains("几张") || s.contains("多張") || s.contains("多张") || s.contains("一批")) {
+            return 5;
+        }
+        return 1;
+    }
+
+    private static int parseChineseNumber(String cn) {
+        if (cn == null || cn.isEmpty()) return 0;
+        int total = 0;
+        int cur = 0;
+        for (int i = 0; i < cn.length(); i++) {
+            char c = cn.charAt(i);
+            int d = -1;
+            switch (c) {
+                case '一': d = 1; break;
+                case '二': case '兩': case '两': d = 2; break;
+                case '三': d = 3; break;
+                case '四': d = 4; break;
+                case '五': d = 5; break;
+                case '六': d = 6; break;
+                case '七': d = 7; break;
+                case '八': d = 8; break;
+                case '九': d = 9; break;
+                case '十':
+                    total += (cur == 0 ? 1 : cur) * 10;
+                    cur = 0;
+                    continue;
+                case '百':
+                    total += (cur == 0 ? 1 : cur) * 100;
+                    cur = 0;
+                    continue;
+                default:
+                    break;
+            }
+            if (d > 0) cur = d;
+        }
+        return total + cur;
     }
 
     private static ToolResult openAppByName(Context ctx, String target, boolean reportNotFound) {

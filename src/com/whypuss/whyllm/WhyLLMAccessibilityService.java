@@ -783,6 +783,24 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         return dispatchGestureSync(gd, 800);
     }
 
+    /** 座標範圍 0~1000 精準滑動手勢（用於圖片預覽橫滑換下一張或網格半頁滾動），同步等待手勢完成。 */
+    public boolean performSwipeXY(int normX1, int normY1, int normX2, int normY2, long durationMs) {
+        int[] sz = getRealScreenSize();
+        int w = sz[0], h = sz[1];
+        float x1 = Math.max(1f, Math.min(w - 1f, normX1 * w / 1000f));
+        float y1 = Math.max(1f, Math.min(h - 1f, normY1 * h / 1000f));
+        float x2 = Math.max(1f, Math.min(w - 1f, normX2 * w / 1000f));
+        float y2 = Math.max(1f, Math.min(h - 1f, normY2 * h / 1000f));
+        Path p = new Path();
+        p.moveTo(x1, y1);
+        p.lineTo(x2, y2);
+        long dur = Math.max(80L, Math.min(1200L, durationMs));
+        GestureDescription gd = new GestureDescription.Builder()
+            .addStroke(new GestureDescription.StrokeDescription(p, 0, dur))
+            .build();
+        return dispatchGestureSync(gd, dur + 900L);
+    }
+
     /** 座標範圍 0~1000 轉實體全螢幕像素並同步等待長按 1100ms 完成（同時在目標點閃現紅色光環）。 */
     public boolean performLongPressXY(int normX, int normY) {
         int[] sz = getRealScreenSize();

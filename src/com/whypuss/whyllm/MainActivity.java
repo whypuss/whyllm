@@ -3371,7 +3371,7 @@ public class MainActivity extends Activity {
                 boolean wantsVisualAgent = !wantsKnowledgeRag && (text.contains("打開") || text.contains("打开") || text.contains("刷")
                     || text.contains("下載") || text.contains("下载") || text.contains("保存")
                     || text.contains("蒐集") || text.contains("收集") || text.contains("幫我") || text.contains("帮我")
-                    || text.contains("搜尋") || text.contains("搜索") || text.contains("找") || text.contains("點") || text.contains("点")
+                    || text.contains("搜尋") || text.contains("搜索") || text.contains("找") || text.contains("搵") || text.contains("點") || text.contains("点")
                     || text.contains("總結") || text.contains("总结") || text.contains("整理") || text.contains("摘要"));
 
                 boolean isActionTask = text.contains("下載") || text.contains("下载") || text.contains("保存")
@@ -3719,65 +3719,226 @@ public class MainActivity extends Activity {
                             log.append("\n[已啟用原廠協議]：").append(GuiProtocolAdapter.getProtocolBadge(activeProto));
                         }
 
-                        // ⚡ 確定性快路徑：若剛剛自動用 Chrome 開啟了 Google 圖片搜尋且任務要「下載/保存圖片」，直接用 5 秒手勢＋無障礙文字點擊完成，完全不必等模型慢吞吞猜座標！
+                        // ⚡ 確定性快路徑：若剛剛自動用 Chrome 開啟了 Google 圖片搜尋且任務要「下載/保存圖片」，
+                        // 動態依使用者指定的張數 N（1~30 張）自動循環選圖、長按、點擊「下載圖片」並橫滑／網格切換下一張！
                         boolean launchedGoogleImage = launchRes[0] != null
                             && "開啟網頁搜尋".equals(launchRes[0].tag)
-                            && (text.contains("圖") || text.contains("图") || text.contains("照片") || text.contains("相片"))
-                            && (text.contains("下載") || text.contains("下载") || text.contains("保存") || text.contains("相冊") || text.contains("相册"));
+                            && (text.contains("圖") || text.contains("图") || text.contains("照片") || text.contains("相片")
+                                || text.contains("壁紙") || text.contains("壁纸") || text.contains("頭像") || text.contains("头像"))
+                            && (text.contains("下載") || text.contains("下载") || text.contains("保存")
+                                || text.contains("存") || text.contains("相冊") || text.contains("相册"));
                         if (launchedGoogleImage && !userStopped[0]) {
                             WhyLLMAccessibilityService fastSvc = WhyLLMAccessibilityService.getInstance();
                             if (fastSvc != null) {
-                                fastSvc.updateHud("⚡ 極速下載圖片中",
-                                    "正在 Chrome 圖片搜尋頁選圖並長按保存（約 5 秒）…",
+                                final int targetImgCount = PhoneTools.parseRequestedImageCount(text);
+                                final int maxImgAttempts = (targetImgCount <= 1)
+                                    ? 1
+                                    : (targetImgCount + Math.min(8, Math.max(3, targetImgCount / 2)));
+
+                                fastSvc.updateHud(
+                                    targetImgCount > 1
+                                        ? ("📥 批次下載圖片 (0/" + targetImgCount + ")")
+                                        : "⚡ 極速下載圖片中",
+                                    targetImgCount > 1
+                                        ? ("正在 Chrome 圖片搜尋頁準備連續下載 " + targetImgCount + " 張（隨時可點停止）…")
+                                        : "正在 Chrome 圖片搜尋頁選圖並長按保存（約 5 秒）…",
                                     AgentFloatingHud.Mood.ACTING, true);
-                                try { Thread.sleep(1600); } catch (InterruptedException ignored) {}
+
+                                for (int w = 0; w < 16 && !userStopped[0]; w++) {
+                                    try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                }
                                 if (!userStopped[0]) {
                                     // 1. 點第一張縮圖進預覽
                                     fastSvc.performTapXY(260, 420);
-                                    try { Thread.sleep(1200); } catch (InterruptedException ignored) {}
-                                }
-                                String clickedMenu = null;
-                                int[][] pressPoints = new int[][]{{500, 360}, {500, 480}};
-                                for (int pi = 0; pi < pressPoints.length && clickedMenu == null && !userStopped[0]; pi++) {
-                                    // 2. 長按預覽大圖叫出 Chrome 選單
-                                    fastSvc.performLongPressXY(pressPoints[pi][0], pressPoints[pi][1]);
-                                    try { Thread.sleep(700); } catch (InterruptedException ignored) {}
-                                    // 3. 精準真實手指點擊 Chrome 選單「下載圖片 / Download image」（移除寬鬆單字避免誤點網頁）
-                                    clickedMenu = fastSvc.clickNodeContainingAny(
-                                        "下載圖片", "下载图片", "儲存圖片", "保存图片", "Download image"
-                                    );
-                                }
-                                if (clickedMenu != null) {
-                                    // 4. 處理 Chrome 可能的二次確認彈窗（「再下載一次」/「仍然下載」/「允許」/「下載」）
-                                    try { Thread.sleep(900); } catch (InterruptedException ignored) {}
-                                    String confirmBtn = fastSvc.clickNodeContainingAny(
-                                        "再下載一次", "重新下載", "重新下载", "仍然下載", "仍然下载", "Download again", "允許", "允许"
-                                    );
-                                    try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
-                                    String dlToast = fastSvc.consumeRecentToast(4500);
-                                    String confirmNote = confirmBtn != null ? (" → 已確認「" + confirmBtn + "」") : "";
-                                    if (dlToast != null && !dlToast.isEmpty()) {
-                                        log.append("\n⚡ [極速下載已確認]：點開首圖 → 長按 → 點擊「")
-                                           .append(clickedMenu).append("」").append(confirmNote)
-                                           .append("\n系統提示：").append(dlToast)
-                                           .append("（請在相冊「所有照片 / Download」或檔案管理 Download 查看）");
-                                    } else {
-                                        log.append("\n⚡ [已執行下載動作]：點開首圖 → 長按 → 真實點擊「")
-                                           .append(clickedMenu).append("」").append(confirmNote)
-                                           .append("\n（Chrome 下載會存入系統 Download 資料夾；請下拉通知欄或到相冊「所有照片 / 其他相簿 → Download」確認，若沒有代表 Chrome 彈出了權限或來源網站擋下載）");
+                                    for (int w = 0; w < 13 && !userStopped[0]; w++) {
+                                        try { Thread.sleep(100); } catch (InterruptedException ignored) {}
                                     }
-                                    wm.recordStep(1, "Chrome圖片極速下載", "tap(260,420) -> long_press(500,360) -> click(" + clickedMenu + ")", "已點擊下載", 100.0);
+                                }
+
+                                int downloadedCount = 0;
+                                int attempts = 0;
+                                int gridSlot = 0; // slot 0 = (260, 420) 已點開
+                                boolean useGridMode = false;
+                                boolean inPreview = true;
+                                String lastClickedMenu = null;
+                                String lastConfirmNote = "";
+                                String lastToast = "";
+                                int[][] pressPoints = new int[][]{{500, 360}, {500, 480}};
+
+                                while (downloadedCount < targetImgCount && attempts < maxImgAttempts && !userStopped[0]) {
+                                    while (userPaused[0] && !userStopped[0]) {
+                                        try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+                                    }
+                                    if (userStopped[0]) break;
+                                    attempts++;
+
+                                    // 第 2 張起：優先在預覽介面左滑換下一張；若畫面變化 < 3.5% 自動切換「退回網格選下一張」模式
+                                    if (attempts > 1) {
+                                        if (!useGridMode) {
+                                            fastSvc.updateHud(
+                                                "📥 批次下載圖片 (" + downloadedCount + "/" + targetImgCount + ")",
+                                                "正在切換下一張圖片（第 " + (downloadedCount + 1) + "/" + targetImgCount + " 張）…",
+                                                AgentFloatingHud.Mood.ACTING, true);
+                                            WhyLLMAccessibilityService.ScreenFrame beforeSwipe = fastSvc.captureScreenRgb(140);
+                                            fastSvc.performSwipeXY(860, 360, 140, 360, 320);
+                                            for (int w = 0; w < 13 && !userStopped[0]; w++) {
+                                                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                            }
+                                            if (userStopped[0]) break;
+                                            WhyLLMAccessibilityService.ScreenFrame afterSwipe = fastSvc.captureScreenRgb(140);
+                                            double swipeDiff = (beforeSwipe != null && afterSwipe != null)
+                                                ? WhyLLMAccessibilityService.ScreenFrame.diffPercent(beforeSwipe.thumb, afterSwipe.thumb)
+                                                : 100.0;
+                                            if (swipeDiff < 3.5) {
+                                                // 該版面不支援橫滑預覽（或滑到底）→ 切到雙欄縮圖網格逐張點開
+                                                useGridMode = true;
+                                                fastSvc.performBack();
+                                                for (int w = 0; w < 10 && !userStopped[0]; w++) {
+                                                    try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                                }
+                                                inPreview = false;
+                                            }
+                                        }
+
+                                        if (useGridMode && !userStopped[0]) {
+                                            if (inPreview) {
+                                                fastSvc.performBack();
+                                                for (int w = 0; w < 9 && !userStopped[0]; w++) {
+                                                    try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                                }
+                                                inPreview = false;
+                                            }
+                                            gridSlot++;
+                                            int colX = (gridSlot % 2 == 0) ? 260 : 740;
+                                            int rowY;
+                                            if (gridSlot == 1) {
+                                                rowY = 420;
+                                            } else if (gridSlot == 2 || gridSlot == 3) {
+                                                rowY = 700;
+                                            } else {
+                                                if (gridSlot % 2 == 0) {
+                                                    fastSvc.performSwipeXY(500, 780, 500, 320, 360);
+                                                    for (int w = 0; w < 11 && !userStopped[0]; w++) {
+                                                        try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                                    }
+                                                }
+                                                rowY = 560;
+                                            }
+                                            if (userStopped[0]) break;
+                                            fastSvc.updateHud(
+                                                "📥 批次下載圖片 (" + downloadedCount + "/" + targetImgCount + ")",
+                                                "網格選圖：點開第 " + (gridSlot + 1) + " 張縮圖…",
+                                                AgentFloatingHud.Mood.ACTING, true);
+                                            fastSvc.performTapXY(colX, rowY);
+                                            for (int w = 0; w < 13 && !userStopped[0]; w++) {
+                                                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                            }
+                                            inPreview = true;
+                                        }
+                                    }
+
+                                    if (userStopped[0]) break;
+                                    if (targetImgCount > 1) {
+                                        fastSvc.updateHud(
+                                            "📥 批次下載圖片 (" + downloadedCount + "/" + targetImgCount + ")",
+                                            "正在下載第 " + (downloadedCount + 1) + "/" + targetImgCount + " 張（長按 → 下載圖片）…",
+                                            AgentFloatingHud.Mood.ACTING, true);
+                                    }
+
+                                    String clickedMenu = null;
+                                    for (int pi = 0; pi < pressPoints.length && clickedMenu == null && !userStopped[0]; pi++) {
+                                        fastSvc.performLongPressXY(pressPoints[pi][0], pressPoints[pi][1]);
+                                        for (int w = 0; w < 7 && !userStopped[0]; w++) {
+                                            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                        }
+                                        if (userStopped[0]) break;
+                                        clickedMenu = fastSvc.clickNodeContainingAny(
+                                            "下載圖片", "下载图片", "儲存圖片", "保存图片", "Download image"
+                                        );
+                                    }
+
+                                    if (clickedMenu != null) {
+                                        downloadedCount++;
+                                        lastClickedMenu = clickedMenu;
+                                        for (int w = 0; w < 8 && !userStopped[0]; w++) {
+                                            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                        }
+                                        String confirmBtn = fastSvc.clickNodeContainingAny(
+                                            "再下載一次", "重新下載", "重新下载", "仍然下載", "仍然下载", "Download again", "允許", "允许"
+                                        );
+                                        if (confirmBtn != null) {
+                                            lastConfirmNote = " → 已確認「" + confirmBtn + "」";
+                                            for (int w = 0; w < 5 && !userStopped[0]; w++) {
+                                                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                            }
+                                        }
+                                        int settleTicks = (targetImgCount <= 1) ? 12 : 4;
+                                        for (int w = 0; w < settleTicks && !userStopped[0]; w++) {
+                                            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                        }
+                                        String t = fastSvc.consumeRecentToast(4000);
+                                        if (t != null && !t.isEmpty()) lastToast = t;
+
+                                        if (targetImgCount > 1) {
+                                            final int doneNow = downloadedCount;
+                                            final String liveProgress = log + "\n📥 批次下載進行中：已觸發下載 " + doneNow + "/" + targetImgCount + " 張…";
+                                            runOnUiThread(() -> {
+                                                if (targetSession == activeSession) {
+                                                    placeholder[0].setText(liveProgress.trim());
+                                                    scrollToBottom();
+                                                }
+                                            });
+                                        }
+                                    } else if (targetImgCount > 1 && !userStopped[0]) {
+                                        // 若誤點到影片或連結彈窗，輕點左上空白遮罩收掉選單再換下一張
+                                        fastSvc.performTapXY(20, 260);
+                                        try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+                                    }
+                                }
+
+                                if (downloadedCount > 0) {
+                                    if (targetImgCount <= 1) {
+                                        if (!lastToast.isEmpty()) {
+                                            log.append("\n⚡ [極速下載已確認]：點開首圖 → 長按 → 點擊「")
+                                               .append(lastClickedMenu).append("」").append(lastConfirmNote)
+                                               .append("\n系統提示：").append(lastToast)
+                                               .append("（請在相冊「所有照片 / Download」或檔案管理 Download 查看）");
+                                        } else {
+                                            log.append("\n⚡ [已執行下載動作]：點開首圖 → 長按 → 真實點擊「")
+                                               .append(lastClickedMenu).append("」").append(lastConfirmNote)
+                                               .append("\n（Chrome 下載會存入系統 Download 資料夾；請下拉通知欄或到相冊「所有照片 / 其他相簿 → Download」確認，若沒有代表 Chrome 彈出了權限或來源網站擋下載）");
+                                        }
+                                    } else {
+                                        String statusTitle = userStopped[0]
+                                            ? "⏹ [已中途停止批次下載]"
+                                            : (downloadedCount >= targetImgCount ? "⚡ [批次下載完成]" : "⚠️ [批次下載部分完成]");
+                                        String modeTag = useGridMode ? "網格逐張點開" : "預覽橫滑連抓";
+                                        log.append("\n").append(statusTitle).append("：共觸發下載 ")
+                                           .append(downloadedCount).append("/").append(targetImgCount)
+                                           .append(" 張圖片（共掃描 ").append(attempts).append(" 張 · 模式：")
+                                           .append(modeTag).append(" · 點擊「").append(lastClickedMenu).append("」")
+                                           .append(lastConfirmNote).append("）");
+                                        if (!lastToast.isEmpty()) {
+                                            log.append("\n系統提示：").append(lastToast);
+                                        }
+                                        log.append("\n（Chrome 下載會存入系統 Download 資料夾；請下拉通知欄或到相冊「所有照片 / 其他相簿 → Download」查看）");
+                                    }
+                                    wm.recordStep(1, "Chrome圖片批次下載",
+                                        "download_images(" + downloadedCount + "/" + targetImgCount + ")",
+                                        "已觸發下載 " + downloadedCount + "/" + targetImgCount + " 張", 100.0);
                                     taskSucceeded = true;
-                                    finalDoneMsg = "已透過 Chrome Google 圖片搜尋並點擊「" + clickedMenu + "」";
+                                    finalDoneMsg = "已透過 Chrome Google 圖片搜尋並觸發下載 " + downloadedCount + "/" + targetImgCount + " 張圖片";
                                     AgentMemoryManager.upsertSkill(
                                         MainActivity.this,
                                         wm.activePackage.isEmpty() ? "com.android.chrome" : wm.activePackage,
-                                        "Chrome 搜圖下載",
-                                        "網上找圖片,下載圖片,Chrome,Google搜圖",
-                                        "1. Chrome 打開 Google 圖片搜尋\n2. 點第一張縮圖進預覽\n3. 長按大圖 → 真實點擊「" + clickedMenu + "」並確認彈窗",
+                                        targetImgCount > 1 ? "Chrome 批次搜圖下載" : "Chrome 搜圖下載",
+                                        "網上找圖片,下載圖片,批次下載,Chrome,Google搜圖",
+                                        "1. Chrome 打開 Google 圖片搜尋（自動清理數量詞）\n2. 點首圖進預覽 → 長按 → 真實點擊「" + lastClickedMenu + "」\n3. 依指定張數 N 連續左滑換圖（若無法橫滑則退回網格逐張點開）",
                                         "Chrome 檔案存在 Download 資料夾；若二次彈窗需補點「再下載一次 / 允許」",
                                         true
                                     );
+                                } else if (userStopped[0]) {
+                                    log.append("\n[使用者已中途停止批次下載]");
                                 } else {
                                     log.append("\n（極速下載未偵測到「下載圖片」彈窗，切回視覺代理繼續操作）");
                                 }
