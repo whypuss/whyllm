@@ -153,14 +153,7 @@ public class UniversalReActAgent {
             JSONArray messages = new JSONArray();
             JSONObject sysMsg = new JSONObject();
             sysMsg.put("role", "system");
-            String composedSys = HarnessPluginManager.composeSystemPrompt(
-                ctx,
-                buildSystemPrompt(hasA11y, hasShizuku, cloudCfg.visionEnabled),
-                cloudCfg.model,
-                true,
-                true
-            );
-            sysMsg.put("content", composedSys);
+            sysMsg.put("content", buildSystemPrompt(hasA11y, hasShizuku, cloudCfg.visionEnabled));
             messages.put(sysMsg);
 
             JSONObject initUser = new JSONObject();
@@ -194,16 +187,7 @@ public class UniversalReActAgent {
                 // 僅保留最新一輪截圖（舊輪截圖轉成純文字，避免多輪累積多張圖片拖慢請求與浪費 Token）
                 stripOldImagesExceptLast(messages);
 
-                GenerationConfig baseAgentCfg = new GenerationConfig();
-                baseAgentCfg.nPredict = 4096;
-                baseAgentCfg.temperature = 0.2f;
-                GenerationConfig tunedAgentCfg = HarnessPluginManager.applyTuning(ctx, baseAgentCfg, cloudCfg.model, true);
-                float agentTopP = HarnessPluginManager.getEffectiveTopPForCloud(ctx, cloudCfg.model);
-                int agentTimeout = HarnessPluginManager.getEffectiveCloudReadTimeoutMs(ctx);
-                int agentCont = HarnessPluginManager.getEffectiveAutoContinueMax(ctx, cloudCfg.model, true);
-                String raw = CloudApiEngine.chatWithOptions(
-                    cloudCfg, messages, tunedAgentCfg.nPredict, tunedAgentCfg.temperature, agentTopP, agentTimeout, agentCont, false, null
-                ).trim();
+                String raw = CloudApiEngine.chat(cloudCfg, messages, 4096, 0.2f, false, null).trim();
                 if (userStopped[0]) break;
                 if (raw.isEmpty()) {
                     String err = CloudApiEngine.getLastError();

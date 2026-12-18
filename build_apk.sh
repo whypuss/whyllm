@@ -153,8 +153,6 @@ javac --release 11 -cp "$ANDROID_JAR:$LITERT_CP" -d "$BUILD_DIR/classes" \
   "$APP_DIR/src/com/whypuss/whyllm/ShizukuBridge.java" \
   "$APP_DIR/src/com/whypuss/whyllm/TermuxController.java" \
   "$APP_DIR/src/com/whypuss/whyllm/CloudApiEngine.java" \
-  "$APP_DIR/src/com/whypuss/whyllm/HarnessPluginManager.java" \
-  "$APP_DIR/src/com/whypuss/whyllm/DshPluginRegistry.java" \
   "$APP_DIR/src/com/whypuss/whyllm/UniversalReActAgent.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MainActivity.java"
 
