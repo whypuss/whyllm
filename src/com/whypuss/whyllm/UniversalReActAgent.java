@@ -74,6 +74,8 @@ public class UniversalReActAgent {
             + "  → 執行 Android Shell 指令並立即回傳真實 stdout/stderr（已授權 Shizuku 時為 ADB uid=2000 權限）。\n"
             + "- write_local_file: {\"tool\":\"write_local_file\",\"filename\":\"site.html\",\"content\":\"...\"}\n"
             + "  → 直接寫檔到手機 Download/whyllm/ 資料夾。\n"
+            + "- open_settings: {\"tool\":\"open_settings\",\"section\":\"developer|wifi|bluetooth|accessibility|main\"}\n"
+            + "  → 一步直達 Android 系統設定子頁（例如 section:\"developer\" 直接跳進「開發人員選項」看無線偵錯，省去翻找設定 10 步！）。\n"
             + "- open_app: {\"tool\":\"open_app\",\"name\":\"淘寶\"}\n"
             + "  → 打開手機上任意已安裝 App（中英文名或包名皆可）。\n"
             + "- open_url: {\"tool\":\"open_url\",\"url\":\"http://127.0.0.1:8080\"}\n"
@@ -447,6 +449,27 @@ public class UniversalReActAgent {
                     }
                 }
             }
+            case "open_settings": {
+                String sec = call.optString("section", "main").trim().toLowerCase(Locale.US);
+                String action = android.provider.Settings.ACTION_SETTINGS;
+                if ("developer".equals(sec) || "dev".equals(sec) || "wireless".equals(sec)) {
+                    action = android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS;
+                } else if ("wifi".equals(sec)) {
+                    action = android.provider.Settings.ACTION_WIFI_SETTINGS;
+                } else if ("bluetooth".equals(sec)) {
+                    action = android.provider.Settings.ACTION_BLUETOOTH_SETTINGS;
+                } else if ("accessibility".equals(sec)) {
+                    action = android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS;
+                }
+                try {
+                    Intent si = new Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(si);
+                    sleepInterruptible(1400, userStopped);
+                    return buildScreenObservation(svc, "已一步直達系統設定（" + sec + "）");
+                } catch (Throwable t) {
+                    return new ToolExecOutcome("開啟設定頁失敗：" + t.getMessage(), null);
+                }
+            }
             case "open_app": {
                 String name = call.optString("name", "").trim();
                 if (name.isEmpty()) return new ToolExecOutcome("錯誤：name 不能為空。", null);
@@ -509,14 +532,17 @@ public class UniversalReActAgent {
                 boolean enter = call.optBoolean("enter", true);
                 boolean ok = svc.performInputXY(x, y, txt);
                 if (ok && enter) {
-                    sleepInterruptible(400, userStopped);
-                    String btn = svc.clickButtonExactOrContainingAny("搜索", "搜尋", "Search", "發送", "发送", "送出");
-                    if (btn == null && ShizukuBridge.isReady()) {
-                        ShizukuBridge.execShell("input keyevent 66", 3000);
+                    sleepInterruptible(450, userStopped);
+                    // 優先用原生 IME_ENTER 或已展開鍵盤的真實 Enter 鍵（絕不誤點搜尋框旁的 ✕ 清除鍵！）
+                    if (!svc.submitFocusedInputOrKeyboardEnter()) {
+                        String btn = svc.clickButtonExactOrContainingAny("搜索", "搜尋", "Search", "發送", "发送", "送出");
+                        if (btn == null && ShizukuBridge.isReady()) {
+                            ShizukuBridge.execShell("input keyevent 66", 3000);
+                        }
                     }
                 }
-                sleepInterruptible(1200, userStopped);
-                return buildScreenObservation(svc, (ok ? ("已輸入「" + txt + "」") : "輸入失敗（該元件可能非標準 EditText，若為 Termux 請改用 termux_run / termux_write_file）"));
+                sleepInterruptible(1100, userStopped);
+                return buildScreenObservation(svc, (ok ? ("已輸入「" + txt + "」") : "輸入失敗（請確認座標是否在輸入框內；若為 Termux 請改用 termux_run / termux_write_file）"));
             }
             case "scroll": {
                 if (svc == null) return new ToolExecOutcome("失敗：無障礙控制未開啟。", null);

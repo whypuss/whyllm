@@ -1557,23 +1557,149 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         }
     }
 
-    /** 點擊座標 (normX, normY) 聚焦輸入框並注入文字。 */
+    /**
+     * 通用高可靠文字輸入（徹底修復系統設定搜尋框、OriginOS 搜尋欄與各 App 輸入框寫不進字的問題！）：
+     *   1) 點擊目標座標聚焦後，掃描所有 TYPE_APPLICATION 目標視窗（不再誤用 getRootInActiveWindow 被浮窗/鍵盤干擾）；
+     *   2) 三層定位輸入框：FOCUS_INPUT → 最接近點擊座標的 EditText → 頁面上第一個可見 EditText；
+     *   3) 三層注入文字：ACTION_SET_TEXT → 主執行緒剪貼簿 ACTION_PASTE → 長按輸入框點擊「貼上 / Paste」。
+     */
     public boolean performInputXY(int normX, int normY, String text) {
+        if (text == null) return false;
         if (!performTapXY(normX, normY)) return false;
-        try { Thread.sleep(280); } catch (InterruptedException ignored) {}
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) return false;
-        AccessibilityNodeInfo focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-        if (focused != null) {
+        try { Thread.sleep(380); } catch (InterruptedException ignored) {}
+
+        int[] sz = getRealScreenSize();
+        int px = Math.round(normX * sz[0] / 1000f);
+        int py = Math.round(normY * sz[1] / 1000f);
+
+        AccessibilityNodeInfo targetEdit = findTargetEditableAcrossWindows(px, py);
+        if (targetEdit != null) {
+            try { targetEdit.performAction(AccessibilityNodeInfo.ACTION_FOCUS); } catch (Throwable ignored) {}
             Bundle args = new Bundle();
             args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
-            if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true;
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText("whyllm_vlm_in", text));
-                return focused.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+            if (targetEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                return true;
+            }
+            // 備援 1：在主執行緒寫入剪貼簿並觸發 ACTION_PASTE
+            if (copyTextOnMainThread(text) && targetEdit.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                return true;
             }
         }
+
+        // 備援 2：長按輸入框本身彈出系統「貼上 / 粘贴 / Paste」並點擊
+        if (copyTextOnMainThread(text)) {
+            performLongPressXY(normX, normY);
+            try { Thread.sleep(550); } catch (InterruptedException ignored) {}
+            String pasted = clickButtonExactOrContainingAny("貼上", "粘贴", "粘貼", "Paste", "PASTE");
+            if (pasted != null) return true;
+        }
         return false;
+    }
+
+    /** 觸發目前聚焦輸入框的原生 IME Enter（不誤點搜尋框旁的 ✕ 清除鍵），無效時才點擊已展開的鍵盤 Enter 鍵。 */
+    public boolean submitFocusedInputOrKeyboardEnter() {
+        List<AccessibilityNodeInfo> roots = collectNonSelfWindowRoots();
+        if (Build.VERSION.SDK_INT >= 30) {
+            for (AccessibilityNodeInfo root : roots) {
+                AccessibilityNodeInfo f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                if (f == null || !f.isEditable()) {
+                    f = findFirstEditable(root, 0, new int[]{0});
+                }
+                if (f != null && f.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId())) {
+                    return true;
+                }
+            }
+        }
+        // 僅在真的有鍵盤視窗展開時才點鍵盤右下角 Enter（避免鍵盤未開時誤點到底部 ✕ 清除按鈕！）
+        if (isImeKeyboardVisible()) {
+            return tapKeyboardEnterKey();
+        }
+        return false;
+    }
+
+    public boolean isImeKeyboardVisible() {
+        try {
+            List<AccessibilityWindowInfo> wins = getWindows();
+            if (wins != null) {
+                for (AccessibilityWindowInfo w : wins) {
+                    if (w != null && w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                        Rect r = new Rect();
+                        w.getBoundsInScreen(r);
+                        if (r.height() > 120) return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private AccessibilityNodeInfo findTargetEditableAcrossWindows(int px, int py) {
+        List<AccessibilityNodeInfo> roots = collectNonSelfWindowRoots();
+        // Pass 1: 已取得輸入焦點的可編輯節點
+        for (AccessibilityNodeInfo root : roots) {
+            AccessibilityNodeInfo f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (f != null && f.isEditable() && f.isVisibleToUser()) return f;
+        }
+        // Pass 2: 座標命中的可見 EditText（或距離點擊點最近者）
+        AccessibilityNodeInfo[] best = new AccessibilityNodeInfo[1];
+        long[] bestDist = {Long.MAX_VALUE};
+        for (AccessibilityNodeInfo root : roots) {
+            findNearestEditable(root, px, py, 0, new int[]{0}, best, bestDist);
+        }
+        if (best[0] != null) return best[0];
+        // Pass 3: 任一可見 EditText
+        for (AccessibilityNodeInfo root : roots) {
+            AccessibilityNodeInfo first = findFirstEditable(root, 0, new int[]{0});
+            if (first != null) return first;
+        }
+        return null;
+    }
+
+    private void findNearestEditable(
+        AccessibilityNodeInfo node, int px, int py, int depth, int[] visited,
+        AccessibilityNodeInfo[] bestOut, long[] bestDistOut
+    ) {
+        if (node == null || depth > 22 || visited[0] >= 420) return;
+        if (!node.isVisibleToUser()) return;
+        visited[0]++;
+        if (node.isEditable()) {
+            Rect r = new Rect();
+            node.getBoundsInScreen(r);
+            if (r.contains(px, py)) {
+                bestOut[0] = node;
+                bestDistOut[0] = 0;
+                return;
+            }
+            long dx = r.centerX() - px;
+            long dy = r.centerY() - py;
+            long d2 = dx * dx + dy * dy;
+            if (d2 < bestDistOut[0]) {
+                bestDistOut[0] = d2;
+                bestOut[0] = node;
+            }
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt && visited[0] < 420 && bestDistOut[0] > 0; i++) {
+            findNearestEditable(node.getChild(i), px, py, depth + 1, visited, bestOut, bestDistOut);
+        }
+    }
+
+    private boolean copyTextOnMainThread(String text) {
+        final boolean[] ok = {false};
+        final CountDownLatch latch = new CountDownLatch(1);
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("whyllm_vlm_in", text));
+                    ok[0] = true;
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                latch.countDown();
+            }
+        });
+        try { latch.await(800, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+        return ok[0];
     }
 }
