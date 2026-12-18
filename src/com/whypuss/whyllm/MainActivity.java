@@ -3161,7 +3161,7 @@ public class MainActivity extends Activity {
                             PowerManager pmSys = (PowerManager) getSystemService(Context.POWER_SERVICE);
                             if (pmSys != null) {
                                 cWake = pmSys.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ON_AFTER_RELEASE, "whyllm:cloud_agent");
-                                cWake.acquire(10 * 60 * 1000L);
+                                cWake.acquire(20 * 60 * 1000L);
                             }
                         } catch (Throwable ignored) {}
                         UniversalReActAgent.RunResult res;

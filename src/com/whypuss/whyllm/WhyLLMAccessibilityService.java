@@ -1466,6 +1466,97 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
         return null;
     }
 
+    /**
+     * 精準點擊目前彈出鍵盤（TYPE_INPUT_METHOD 視窗）右下角的真實 Enter / 換行 / 送出鍵！
+     * 徹底解決 Termux Bracketed Paste 貼上文字後不會自動執行、以及模型猜錯鍵盤 Enter 座標的問題。
+     */
+    public boolean tapKeyboardEnterKey() {
+        // 若 Shizuku 已授權，直接發送系統原生硬體 KEYCODE_ENTER (66)，0 延遲 100% 生效！
+        if (ShizukuBridge.isReady()) {
+            ShizukuBridge.ExecResult r = ShizukuBridge.execShell("input keyevent 66", 3000);
+            if (r.ok) return true;
+        }
+
+        int[] sz = getRealScreenSize();
+        try {
+            List<AccessibilityWindowInfo> wins = getWindows();
+            if (wins != null) {
+                for (AccessibilityWindowInfo w : wins) {
+                    if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
+                    AccessibilityNodeInfo imeRoot = w.getRoot();
+                    if (imeRoot == null) continue;
+
+                    // 1. 優先按鍵盤按鍵標籤找 Enter / 換行 / 回車 / 送出 / 搜索
+                    AccessibilityNodeInfo[] exactKey = new AccessibilityNodeInfo[1];
+                    Rect[] bottomRightFallback = new Rect[1];
+                    int[] bestCornerScore = {-1};
+                    scanImeEnterKey(imeRoot, sz[0], sz[1], 0, new int[]{0}, exactKey, bottomRightFallback, bestCornerScore);
+
+                    Rect targetRect = null;
+                    if (exactKey[0] != null) {
+                        targetRect = new Rect();
+                        exactKey[0].getBoundsInScreen(targetRect);
+                    } else if (bottomRightFallback[0] != null) {
+                        targetRect = bottomRightFallback[0];
+                    }
+                    if (targetRect != null && targetRect.width() > 20 && targetRect.height() > 20) {
+                        int nx = Math.max(40, Math.min(970, Math.round(targetRect.exactCenterX() * 1000f / sz[0])));
+                        int ny = Math.max(500, Math.min(970, Math.round(targetRect.exactCenterY() * 1000f / sz[1])));
+                        return performTapXY(nx, ny);
+                    }
+                    // 2. 若該輸入法不公開內部子節點，使用 IME 視窗本身矩形的右下角偏移位置（幾乎所有中文鍵盤 Enter 鍵位置）
+                    Rect imeBounds = new Rect();
+                    w.getBoundsInScreen(imeBounds);
+                    if (imeBounds.width() > 200 && imeBounds.height() > 150) {
+                        float cx = imeBounds.right - imeBounds.width() * 0.095f;
+                        float cy = imeBounds.bottom - imeBounds.height() * 0.145f;
+                        int nx = Math.max(50, Math.min(960, Math.round(cx * 1000f / sz[0])));
+                        int ny = Math.max(500, Math.min(960, Math.round(cy * 1000f / sz[1])));
+                        return performTapXY(nx, ny);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 3. 最後備援：點目前螢幕標準鍵盤右下角 Enter 位置 (905, 900)
+        return performTapXY(905, 900);
+    }
+
+    private void scanImeEnterKey(
+        AccessibilityNodeInfo node, int screenW, int screenH,
+        int depth, int[] visited,
+        AccessibilityNodeInfo[] exactOut, Rect[] cornerRectOut, int[] bestCornerScore
+    ) {
+        if (node == null || depth > 14 || visited[0] >= 260) return;
+        visited[0]++;
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        if (r.width() > 24 && r.height() > 24 && r.width() < screenW * 0.45f && r.top >= screenH * 0.55f) {
+            CharSequence t = node.getText();
+            CharSequence cd = node.getContentDescription();
+            String combined = ((t != null ? t.toString() : "") + " " + (cd != null ? cd.toString() : "")).trim().toLowerCase();
+            if (exactOut[0] == null && (combined.contains("enter") || combined.contains("return")
+                || combined.contains("換行") || combined.contains("换行")
+                || combined.contains("回車") || combined.contains("回车")
+                || combined.contains("確定") || combined.contains("确定")
+                || combined.contains("前往") || combined.contains("送出") || combined.contains("发送"))) {
+                exactOut[0] = node;
+            }
+            // 同時記錄最靠右下角的按鍵（排除太矮的底部導覽手勢列）
+            if (r.centerX() >= screenW * 0.78f && r.centerY() >= screenH * 0.75f && r.bottom <= screenH * 0.96f) {
+                int sc = r.centerX() + r.centerY();
+                if (sc > bestCornerScore[0]) {
+                    bestCornerScore[0] = sc;
+                    cornerRectOut[0] = new Rect(r);
+                }
+            }
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt && visited[0] < 260; i++) {
+            scanImeEnterKey(node.getChild(i), screenW, screenH, depth + 1, visited, exactOut, cornerRectOut, bestCornerScore);
+        }
+    }
+
     /** 點擊座標 (normX, normY) 聚焦輸入框並注入文字。 */
     public boolean performInputXY(int normX, int normY, String text) {
         if (!performTapXY(normX, normY)) return false;

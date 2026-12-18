@@ -45,7 +45,10 @@ public class UniversalReActAgent {
         }
     }
 
-    private static final int MAX_TURNS = 14;
+    private static final int MAX_TURNS = 30;
+    private static final int LOCAL_PREVIEW_PORT = 18080;
+    private static volatile boolean previewServerStarted = false;
+    private static volatile File previewWebRoot = null;
 
     private static String buildSystemPrompt(boolean hasAccessibility, boolean hasShizuku, boolean hasVision) {
         return "你是 whyllm 通用高智能手機與終端 Agent，正在直接控制使用者的 Android 手機完成任務。\n"
@@ -60,9 +63,13 @@ public class UniversalReActAgent {
             + "4. 任務全部完成時，必須呼叫 done 工具向使用者清楚總結成果。\n\n"
             + "【可用原子工具清單】\n"
             + "- termux_write_file: {\"tool\":\"termux_write_file\",\"path\":\"~/mysite/index.html\",\"content\":\"完整多行程式碼\"}\n"
-            + "  → 在 Termux 內以 Base64 安全建立並寫入任意完整多行檔案（寫個人網站/HTML/CSS/JS/Python 時必用，絕不亂碼或斷行！）。\n"
-            + "- termux_run: {\"tool\":\"termux_run\",\"cmd\":\"cd ~/mysite && python3 -m http.server 8080 >/dev/null 2>&1 &\"}\n"
-            + "  → 打開 Termux 並自動貼上執行單行終端指令（適合啟動伺服器、查系統資訊、跑腳本）。\n"
+            + "  → 在 Termux 內以 Base64 安全寫入完整多行檔案，並自動按真實鍵盤 Enter 執行（絕不亂碼或卡在貼上列！）。\n"
+            + "- termux_run: {\"tool\":\"termux_run\",\"cmd\":\"...\"}\n"
+            + "  → 打開 Termux 自動貼上並按真實鍵盤 Enter 執行指令（禁止用 >/dev/null 2>&1 藏報錯，建議導向 ~/server.log 方便檢錯）。\n"
+            + "- serve_local_web: {\"tool\":\"serve_local_web\",\"filename\":\"index.html\",\"content\":\"完整 HTML\"}\n"
+            + "  → 直接寫檔並啟動 whyllm 內建的穩定本機 HTTP 伺服器（http://127.0.0.1:18080/index.html），即使 Termux 未安裝 python3 或切出背景被系統殺掉，瀏覽器依然 100% 打得開！\n"
+            + "- press_enter: {\"tool\":\"press_enter\"}\n"
+            + "  → 精準點擊系統鍵盤右下角的真實 Enter / 換行鍵（不必盲猜鍵盤座標！）。\n"
             + "- shell: {\"tool\":\"shell\",\"cmd\":\"...\"}\n"
             + "  → 執行 Android Shell 指令並立即回傳真實 stdout/stderr（已授權 Shizuku 時為 ADB uid=2000 權限）。\n"
             + "- write_local_file: {\"tool\":\"write_local_file\",\"filename\":\"site.html\",\"content\":\"...\"}\n"
@@ -90,7 +97,8 @@ public class UniversalReActAgent {
             + "  → 即時上網查詢新聞／美食／百科資訊。\n"
             + "- done: {\"tool\":\"done\",\"summary\":\"給使用者的完整繁體中文總結\"}\n\n"
             + "【實用技巧】\n"
-            + "- 寫個人網站時：1) 用 termux_write_file 寫一份美觀、響應式、內嵌現代 CSS 的完整 index.html；2) 用 termux_run 啟動 python3 -m http.server 8080（若無 python3 可備援 busybox httpd 或改寫檔到 Download）；3) 用 open_url 打開 http://127.0.0.1:8080 讓使用者直接在手機瀏覽器看到成品！\n"
+            + "- 你擁有最多 30 步的充足工作額度，請耐心除錯直到任務真正成功並驗證畫面無誤，切勿輕易放棄！\n"
+            + "- 寫個人網站時：1) 若使用者指定 Termux，先用 termux_write_file 寫入完整美觀的響應式 ~/mysite/index.html；2) 檢查伺服器：先跑 `command -v python3` 或 `nohup python3 -m http.server 8080 > ~/s.log 2>&1 & sleep 1 && cat ~/s.log`；3) 若 Termux 尚未安裝 python3 或切到 Chrome 後出現 ERR_CONNECTION_REFUSED，立刻補呼叫 serve_local_web 寫入同一份 HTML 並用 open_url 開啟 http://127.0.0.1:18080/index.html，確保使用者手機瀏覽器 100% 看到漂亮成品！\n"
             + "- 操作購物／社群 App 時：若打開不是主頁，點左下角首頁或按 back；遇廣告彈窗優先點關閉／✕或按 back。";
     }
 
@@ -176,7 +184,7 @@ public class UniversalReActAgent {
                 // 僅保留最新一輪截圖（舊輪截圖轉成純文字，避免多輪累積多張圖片拖慢請求與浪費 Token）
                 stripOldImagesExceptLast(messages);
 
-                String raw = CloudApiEngine.chat(cloudCfg, messages, 1800, 0.2f, false, null).trim();
+                String raw = CloudApiEngine.chat(cloudCfg, messages, 4096, 0.2f, false, null).trim();
                 if (userStopped[0]) break;
                 if (raw.isEmpty()) {
                     String err = CloudApiEngine.getLastError();
@@ -384,6 +392,35 @@ public class UniversalReActAgent {
                     "本機沙盒 Shell（Shizuku 未連線，僅有一般 App 權限；若需完整 Linux 環境請改用 termux_run / termux_write_file）:\n" + localOut,
                     null
                 );
+            }
+            case "serve_local_web": {
+                String fname = call.optString("filename", "index.html").replaceAll("[^a-zA-Z0-9_.\\-]", "");
+                String content = call.optString("content", "");
+                if (fname.isEmpty()) fname = "index.html";
+                if (content.isEmpty()) return new ToolExecOutcome("錯誤：content 不能為空。", null);
+                try {
+                    File webDir = getOrCreatePreviewWebDir(ctx);
+                    File target = new File(webDir, fname);
+                    try (FileOutputStream fos = new FileOutputStream(target)) {
+                        fos.write(content.getBytes(StandardCharsets.UTF_8));
+                    }
+                    ensureLocalPreviewServerRunning(webDir);
+                    String previewUrl = "http://127.0.0.1:" + LOCAL_PREVIEW_PORT + "/" + fname;
+                    return new ToolExecOutcome(
+                        "已寫入並啟動 whyllm 內建本機 HTTP 伺服器！\n"
+                            + "• 檔案位置：" + target.getAbsolutePath() + "（" + target.length() + " bytes）\n"
+                            + "• 即時預覽網址：" + previewUrl + "（請直接呼叫 open_url 開啟此網址讓使用者預覽！）",
+                        null
+                    );
+                } catch (Throwable t) {
+                    return new ToolExecOutcome("啟動本機預覽伺服器失敗：" + t.getMessage(), null);
+                }
+            }
+            case "press_enter": {
+                if (svc == null) return new ToolExecOutcome("失敗：無障礙控制未開啟。", null);
+                boolean ok = svc.tapKeyboardEnterKey();
+                sleepInterruptible(1200, userStopped);
+                return buildScreenObservation(svc, ok ? "已精準點擊鍵盤真實 Enter 鍵" : "點擊 Enter 鍵失敗");
             }
             case "write_local_file": {
                 String fname = call.optString("filename", "index.html").replaceAll("[^a-zA-Z0-9_.\\-]", "");
@@ -597,8 +634,9 @@ public class UniversalReActAgent {
     }
 
     private static String summarizeToolCall(String tool, JSONObject call) {
-        if ("termux_write_file".equals(tool)) {
-            return call.optString("path", "index.html") + "（" + call.optString("content", "").length() + " 字元）";
+        if ("termux_write_file".equals(tool) || "serve_local_web".equals(tool)) {
+            String p = call.optString("path", call.optString("filename", "index.html"));
+            return p + "（" + call.optString("content", "").length() + " 字元）";
         }
         if ("termux_run".equals(tool) || "shell".equals(tool)) {
             String c = call.optString("cmd", "");
@@ -665,6 +703,85 @@ public class UniversalReActAgent {
                 try { p.destroyForcibly(); } catch (Throwable ignored) {}
             }
         }
+    }
+
+    private static File getOrCreatePreviewWebDir(Context ctx) {
+        try {
+            File base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            File dir = new File(base, "whyllm");
+            if (dir.exists() || dir.mkdirs()) {
+                File probe = new File(dir, ".ok");
+                try (FileOutputStream fos = new FileOutputStream(probe)) { fos.write('1'); }
+                probe.delete();
+                return dir;
+            }
+        } catch (Throwable ignored) {}
+        File fallback = new File(ctx.getExternalFilesDir(null), "www");
+        if (!fallback.exists()) fallback.mkdirs();
+        return fallback;
+    }
+
+    /** 輕量內建本機 HTTP 伺服器（127.0.0.1:18080），常駐於 whyllm 進程內，絕不被 Android 背景殺掉！ */
+    private static synchronized void ensureLocalPreviewServerRunning(File webDir) throws Exception {
+        previewWebRoot = webDir;
+        if (previewServerStarted) return;
+        java.net.ServerSocket ss = new java.net.ServerSocket();
+        ss.setReuseAddress(true);
+        ss.bind(new java.net.InetSocketAddress("127.0.0.1", LOCAL_PREVIEW_PORT));
+        previewServerStarted = true;
+        Thread serverThread = new Thread(() -> {
+            while (previewServerStarted) {
+                try {
+                    final java.net.Socket sock = ss.accept();
+                    new Thread(() -> handleHttpClient(sock)).start();
+                } catch (Throwable ignored) {}
+            }
+        }, "whyllm-web-preview");
+        serverThread.setDaemon(true);
+        serverThread.start();
+    }
+
+    private static void handleHttpClient(java.net.Socket sock) {
+        try (java.net.Socket s = sock;
+             BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+             java.io.OutputStream os = s.getOutputStream()) {
+            s.setSoTimeout(5000);
+            String reqLine = br.readLine();
+            if (reqLine == null) return;
+            String[] parts = reqLine.split("\\s+");
+            String rawPath = (parts.length >= 2) ? parts[1] : "/";
+            int qIdx = rawPath.indexOf('?');
+            if (qIdx >= 0) rawPath = rawPath.substring(0, qIdx);
+            if ("/".equals(rawPath) || rawPath.isEmpty()) rawPath = "/index.html";
+            String cleanName = rawPath.replaceFirst("^/+", "").replace("..", "");
+
+            File root = previewWebRoot;
+            File target = (root != null) ? new File(root, cleanName) : null;
+            if (target == null || !target.exists() || !target.isFile()) {
+                byte[] body = "<h1>404 Not Found</h1>".getBytes(StandardCharsets.UTF_8);
+                String hdr = "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "
+                    + body.length + "\r\nConnection: close\r\n\r\n";
+                os.write(hdr.getBytes(StandardCharsets.UTF_8));
+                os.write(body);
+                os.flush();
+                return;
+            }
+            byte[] data = java.nio.file.Files.readAllBytes(target.toPath());
+            String mime = "text/html; charset=utf-8";
+            String low = cleanName.toLowerCase(Locale.US);
+            if (low.endsWith(".css")) mime = "text/css; charset=utf-8";
+            else if (low.endsWith(".js")) mime = "application/javascript; charset=utf-8";
+            else if (low.endsWith(".json")) mime = "application/json; charset=utf-8";
+            else if (low.endsWith(".svg")) mime = "image/svg+xml";
+            else if (low.endsWith(".png")) mime = "image/png";
+            else if (low.endsWith(".jpg") || low.endsWith(".jpeg")) mime = "image/jpeg";
+
+            String hdr = "HTTP/1.1 200 OK\r\nContent-Type: " + mime + "\r\nContent-Length: "
+                + data.length + "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            os.write(hdr.getBytes(StandardCharsets.UTF_8));
+            os.write(data);
+            os.flush();
+        } catch (Throwable ignored) {}
     }
 
     private static int clampCoord(int v) {

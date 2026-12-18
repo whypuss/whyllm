@@ -164,14 +164,14 @@ public class TermuxController {
         }
         if (userStopped != null && userStopped[0]) return "已手動停止";
 
-        // 2. 在主執行緒寫入剪貼簿（帶結尾 \n，貼入 Termux 會直接送出執行！）
+        // 2. 在主執行緒寫入剪貼簿（不帶尾隨 \n，避免觸發 Termux Bracketed Paste 卡住半行；貼上後統一按真實 Enter 執行！）
         try {
             final java.util.concurrent.CountDownLatch clipLatch = new java.util.concurrent.CountDownLatch(1);
             new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
                 try {
                     ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
                     if (cm != null) {
-                        cm.setPrimaryClip(ClipData.newPlainText("whyllm_termux_cmd", cleanCmd + "\n"));
+                        cm.setPrimaryClip(ClipData.newPlainText("whyllm_termux_cmd", cleanCmd));
                     }
                 } catch (Throwable ignored) {
                 } finally {
@@ -181,20 +181,20 @@ public class TermuxController {
             clipLatch.await(800, java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (Throwable ignored) {}
 
-        // 3. 若 Shizuku 已授權：用 KEYCODE_PASTE (279) + ENTER (66) 0.3 秒無感注入 Termux（最穩！）
+        // 3. 若 Shizuku 已授權：用 KEYCODE_PASTE (279) + ENTER (66) 0.4 秒無感注入 Termux（最穩！）
         if (ShizukuBridge.isReady()) {
-            ShizukuBridge.execShell("input tap 500 350 && sleep 0.2 && input keyevent 279 && sleep 0.2 && input keyevent 66", 4000);
-            for (int w = 0; w < 12 && (userStopped == null || !userStopped[0]); w++) {
+            ShizukuBridge.execShell("input tap 500 350 && sleep 0.25 && input keyevent 279 && sleep 0.3 && input keyevent 66", 4500);
+            for (int w = 0; w < 16 && (userStopped == null || !userStopped[0]); w++) {
                 try { Thread.sleep(100); } catch (InterruptedException ignored) {}
             }
-            return "已透過 Shizuku 將指令貼入 Termux 並自動送出執行！";
+            return "已透過 Shizuku 將指令貼入 Termux 並按下硬體 Enter 執行完成！";
         }
 
-        // 4. 否則走無障礙「長按 Termux 終端畫面 → 精準點擊 Paste / 貼上 / 粘貼」
+        // 4. 否則走無障礙「長按 Termux 終端畫面 → 精準點擊 Paste → 再點擊鍵盤真實 Enter 鍵送出！」
         if (svc == null) {
-            return "已打開 Termux 並複製指令到剪貼簿（未開啟無障礙操作，請在 Termux 長按貼上）";
+            return "已打開 Termux 並複製指令到剪貼簿（未開啟無障礙操作，請在 Termux 長按貼上並按 Enter）";
         }
-        svc.updateHud("⌨️ Termux 自動輸入中", "長按終端畫面並自動貼上指令…", AgentFloatingHud.Mood.ACTING, true);
+        svc.updateHud("⌨️ Termux 自動輸入中", "長按貼上指令並按下鍵盤 Enter 鍵…", AgentFloatingHud.Mood.ACTING, true);
 
         String pasted = null;
         int[][] pts = new int[][]{{500, 300}, {420, 220}};
@@ -207,10 +207,15 @@ public class TermuxController {
         }
 
         if (pasted != null) {
-            for (int w = 0; w < 15 && (userStopped == null || !userStopped[0]); w++) {
+            // 等貼上完成（長 Base64 貼入需要 ~450ms），再精準點鍵盤真實 Enter 鍵送出（徹底破解 Bracketed Paste！）
+            for (int w = 0; w < 5 && (userStopped == null || !userStopped[0]); w++) {
                 try { Thread.sleep(100); } catch (InterruptedException ignored) {}
             }
-            return "已在 Termux 長按並點擊「" + pasted + "」，指令已自動執行！";
+            boolean enterOk = svc.tapKeyboardEnterKey();
+            for (int w = 0; w < 18 && (userStopped == null || !userStopped[0]); w++) {
+                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+            }
+            return "已在 Termux 點擊「" + pasted + "」並" + (enterOk ? "按下鍵盤 Enter 鍵送出執行！" : "嘗試送出！");
         }
 
         // 備援：嘗試官方 RUN_COMMAND Service
