@@ -32,8 +32,11 @@ import android.view.Window;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.ScrollView;
@@ -51,6 +54,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -1385,6 +1389,16 @@ public class MainActivity extends Activity {
             () -> {
                 popup.dismiss();
                 showCloudApiSheet();
+            }
+        ));
+        HarnessPluginManager.HarnessConfig hpCfg = HarnessPluginManager.loadConfig(this);
+        card.addView(makePopupRow(
+            new ChatNavIconDrawable(dpF(1.7f), Color.parseColor(hpCfg.enabled ? "#7C3AED" : "#6B7280")),
+            hpCfg.enabled ? "🧩 插件中心（已啟用）" : "🧩 插件中心（已暫停）",
+            false,
+            () -> {
+                popup.dismiss();
+                showHarnessPluginCenterSheet(0);
             }
         ));
         card.addView(makePopupRow(
@@ -3200,6 +3214,7 @@ public class MainActivity extends Activity {
                     String sys = "你是 whyllm 智慧助理（由雲端 OpenAI 相容模型驅動）。請用自然、準確、結構清晰的繁體中文（或跟隨使用者語言）回答問題。";
                     String um = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
                     if (!um.isEmpty()) sys += "\n\n【使用者長期記憶】\n" + um;
+                    sys = HarnessPluginManager.composeSystemPrompt(MainActivity.this, sys, activeCloud.model, true, false);
                     org.json.JSONObject sysObj = new org.json.JSONObject();
                     sysObj.put("role", "system");
                     sysObj.put("content", sys);
@@ -3229,8 +3244,17 @@ public class MainActivity extends Activity {
                             scrollToBottom();
                         }
                     });
-                    String rawOut = CloudApiEngine.chat(
-                        activeCloud, msgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
+                    GenerationConfig cloudBaseCfg = cfgCopy.copy();
+                    cloudBaseCfg.nPredict = Math.max(1024, cloudBaseCfg.nPredict);
+                    GenerationConfig cloudTuned = HarnessPluginManager.applyTuning(
+                        MainActivity.this, cloudBaseCfg, activeCloud.model, true
+                    );
+                    float cloudTopP = HarnessPluginManager.getEffectiveTopPForCloud(MainActivity.this, activeCloud.model);
+                    int cloudTimeout = HarnessPluginManager.getEffectiveCloudReadTimeoutMs(MainActivity.this);
+                    int cloudAutoCont = HarnessPluginManager.getEffectiveAutoContinueMax(MainActivity.this, activeCloud.model, true);
+                    String rawOut = CloudApiEngine.chatWithOptions(
+                        activeCloud, msgs, cloudTuned.nPredict, cloudTuned.temperature,
+                        cloudTopP, cloudTimeout, cloudAutoCont, true, sCb
                     ).trim();
                     double sec = (System.nanoTime() - t0) / 1e9;
                     String shown = userCancelledGen
@@ -4863,6 +4887,8 @@ public class MainActivity extends Activity {
                 if (!mcpSnippet.isEmpty()) {
                     sys = sys + mcpSnippet;
                 }
+                sys = HarnessPluginManager.composeSystemPrompt(MainActivity.this, sys, modelLabel, false, false);
+                GenerationConfig tunedLocalCfg = HarnessPluginManager.applyTuning(MainActivity.this, cfgCopy, modelLabel, false);
                 // 擷取目前聊天室最近 8 則歷史訊息作為真實多輪上下文（排除剛剛加入的本輪使用者訊息）
                 List<String[]> chatHistory = new ArrayList<>();
                 int msgCount = targetSession.messages.size();
@@ -4902,7 +4928,7 @@ public class MainActivity extends Activity {
                     }
                 }
 
-                String rawOut = activeAgentInferChatWithHistory(sys, chatHistory, userPromptForModel, cfgCopy, cb).trim();
+                String rawOut = activeAgentInferChatWithHistory(sys, chatHistory, userPromptForModel, tunedLocalCfg, cb).trim();
 
                 // 若模型主動呼叫遠端 MCP 工具（<mcp_tool>{"name":"...","args":{...}}</mcp_tool>），即時執行並整理結果
                 String mcpCallRaw = extractXmlTag(rawOut, "mcp_tool");
@@ -4988,10 +5014,11 @@ public class MainActivity extends Activity {
         if (qwen3Loaded) {
             final String modelLabel = currentModelName;
             final ChatSession targetSession = activeSession;
-            final GenerationConfig cfgCopy = genConfig.copy();
-            final String sysPrompt = (activeModeIndex == 0)
+            final GenerationConfig cfgCopy = HarnessPluginManager.applyTuning(this, genConfig.copy(), modelLabel, false);
+            final String baseSysPrompt = (activeModeIndex == 0)
                 ? Qwen3NativeEngine.PHONE_AGENT_SYSTEM_PROMPT
                 : Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex];
+            final String sysPrompt = HarnessPluginManager.composeSystemPrompt(this, baseSysPrompt, modelLabel, false, false);
 
             final List<String> roles = new ArrayList<>();
             final List<String> contents = new ArrayList<>();
@@ -5109,8 +5136,10 @@ public class MainActivity extends Activity {
         if (gemma3Loaded) {
             final String modelLabel = currentModelName;
             final ChatSession targetSession = activeSession;
-            final GenerationConfig cfgCopy = genConfig.copy();
-            final String sysPrompt = Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex];
+            final GenerationConfig cfgCopy = HarnessPluginManager.applyTuning(this, genConfig.copy(), modelLabel, false);
+            final String sysPrompt = HarnessPluginManager.composeSystemPrompt(
+                this, Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex], modelLabel, false, false
+            );
 
             final List<String> roles = new ArrayList<>();
             final List<String> contents = new ArrayList<>();
@@ -6001,6 +6030,622 @@ public class MainActivity extends Activity {
             return true;
         }
         return false;
+    }
+
+    // ==================== 插件中心（相容 DSH format: 1 插件源 + 通用 Harness 層） ====================
+
+    private void showHarnessPluginCenterSheet(int initialTab) {
+        final String[] tabs = new String[]{"自檢", "插件源", "預設/規則", "調優", "快照"};
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(14), dp(10), dp(14), dp(10));
+        root.setBackgroundColor(Color.WHITE);
+
+        HorizontalScrollView tabScroll = new HorizontalScrollView(this);
+        tabScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        tabRow.setPadding(0, 0, 0, dp(8));
+        tabScroll.addView(tabRow);
+        root.addView(tabScroll);
+
+        ScrollView bodyScroll = new ScrollView(this);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(0, dp(4), 0, dp(8));
+        bodyScroll.addView(body);
+        LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(430)
+        );
+        root.addView(bodyScroll, bodyLp);
+
+        final android.app.AlertDialog[] dialogRef = new android.app.AlertDialog[1];
+        final int[] curTab = new int[]{Math.max(0, Math.min(tabs.length - 1, initialTab))};
+        final Runnable[] renderTab = new Runnable[1];
+
+        renderTab[0] = () -> {
+            tabRow.removeAllViews();
+            for (int i = 0; i < tabs.length; i++) {
+                final int idx = i;
+                Button tb = new Button(this);
+                tb.setText(tabs[i]);
+                tb.setAllCaps(false);
+                tb.setTextSize(12.5f);
+                tb.setPadding(dp(12), dp(4), dp(12), dp(4));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setCornerRadius(dp(14));
+                if (idx == curTab[0]) {
+                    bg.setColor(Color.parseColor("#7C3AED"));
+                    tb.setTextColor(Color.WHITE);
+                } else {
+                    bg.setColor(Color.parseColor("#F3F4F6"));
+                    tb.setTextColor(Color.parseColor("#374151"));
+                }
+                tb.setBackground(bg);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)
+                );
+                lp.setMargins(0, 0, dp(6), 0);
+                tb.setOnClickListener(v -> {
+                    curTab[0] = idx;
+                    renderTab[0].run();
+                });
+                tabRow.addView(tb, lp);
+            }
+
+            body.removeAllViews();
+            if (curTab[0] == 0) buildHarnessSelfCheckTab(body, renderTab[0]);
+            else if (curTab[0] == 1) buildDshSourcesTab(body, renderTab[0]);
+            else if (curTab[0] == 2) buildHarnessRulesTab(body, renderTab[0]);
+            else if (curTab[0] == 3) buildHarnessTuningTab(body, renderTab[0]);
+            else buildHarnessSnapshotsTab(body, renderTab[0]);
+        };
+
+        renderTab[0].run();
+
+        dialogRef[0] = new android.app.AlertDialog.Builder(this)
+            .setTitle("🧩 Harness 插件中心（相容 DSH）")
+            .setView(root)
+            .setNegativeButton("關閉", null)
+            .create();
+        dialogRef[0].show();
+    }
+
+    private TextView makeSmallLabel(String text, int colorHex) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(colorHex);
+        tv.setTextSize(12.5f);
+        tv.setPadding(0, dp(4), 0, dp(4));
+        return tv;
+    }
+
+    private Button makeSmallButton(String text, int bgHex, int fgHex, Runnable onClick) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(12.5f);
+        b.setTextColor(fgHex);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(bgHex);
+        gd.setCornerRadius(dp(10));
+        b.setBackground(gd);
+        b.setPadding(dp(10), dp(4), dp(10), dp(4));
+        b.setOnClickListener(v -> onClick.run());
+        return b;
+    }
+
+    private void buildHarnessSelfCheckTab(LinearLayout body, Runnable refresh) {
+        boolean hasLocal = litertLoaded || vlmLoaded || qwen3Loaded || gemma3Loaded;
+        String backend = hasLocal ? activeAgentBackendName() : "N/A";
+        String report = HarnessPluginManager.buildSelfCheckReport(this, currentModelName, backend, hasLocal);
+
+        TextView tv = new TextView(this);
+        tv.setText(report);
+        tv.setTextSize(12.5f);
+        tv.setTextColor(Color.parseColor("#1F2937"));
+        tv.setLineSpacing(dpF(2), 1.0f);
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(Color.parseColor("#F9FAFB"));
+        cardBg.setCornerRadius(dp(10));
+        cardBg.setStroke(1, Color.parseColor("#E5E7EB"));
+        tv.setBackground(cardBg);
+        tv.setPadding(dp(12), dp(10), dp(12), dp(10));
+        body.addView(tv);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(10), 0, 0);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        bLp.setMargins(0, 0, dp(6), 0);
+        row.addView(makeSmallButton("🔄 重新自檢", Color.parseColor("#2563EB"), Color.WHITE, refresh), bLp);
+
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        row.addView(makeSmallButton("📋 複製報告", Color.parseColor("#F3F4F6"), Color.parseColor("#1F2937"), () -> {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("whyllm-selfcheck", report));
+                Toast.makeText(this, "已複製自檢報告", Toast.LENGTH_SHORT).show();
+            }
+        }), cLp);
+        body.addView(row);
+    }
+
+    private void buildDshSourcesTab(LinearLayout body, Runnable refresh) {
+        body.addView(makeSmallLabel(
+            "相容 DSH format: 1 index.json 插件索引。\n"
+                + "• 可安全匯入純宣告式資源（RULES.md / SKILL.md / 一般 JSON 預設 / MCP 網址）\n"
+                + "• 不執行任何桌面 JS 補丁，並自動略過 NSFW／安全繞過模組",
+            Color.parseColor("#4B5563")
+        ));
+
+        EditText urlInput = new EditText(this);
+        urlInput.setHint("輸入 index.json 或 raw SKILL/RULES URL");
+        urlInput.setTextSize(12.5f);
+        urlInput.setSingleLine(true);
+        body.addView(urlInput);
+
+        LinearLayout addRow = new LinearLayout(this);
+        addRow.setOrientation(LinearLayout.HORIZONTAL);
+        addRow.setPadding(0, dp(6), 0, dp(10));
+
+        LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        p1.setMargins(0, 0, dp(6), 0);
+        addRow.addView(makeSmallButton("➕ 訂閱 index.json", Color.parseColor("#7C3AED"), Color.WHITE, () -> {
+            String u = urlInput.getText().toString().trim();
+            if (u.isEmpty()) {
+                Toast.makeText(this, "請先貼上 index.json 網址", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            Toast.makeText(this, "正在拉取並解析插件索引…", Toast.LENGTH_SHORT).show();
+            worker.execute(() -> {
+                try {
+                    DshPluginRegistry.PluginSource src = DshPluginRegistry.fetchAndParseIndex(u);
+                    List<DshPluginRegistry.PluginSource> all = DshPluginRegistry.loadSources(MainActivity.this);
+                    boolean replaced = false;
+                    for (int i = 0; i < all.size(); i++) {
+                        if (all.get(i).url.equals(src.url)) {
+                            all.set(i, src);
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) all.add(src);
+                    DshPluginRegistry.saveSources(MainActivity.this, all);
+                    runOnUiThread(() -> {
+                        Toast.makeText(MainActivity.this,
+                            "已訂閱「" + src.title + "」（解析到 " + src.plugins.size() + " 個插件）",
+                            Toast.LENGTH_LONG).show();
+                        refresh.run();
+                    });
+                } catch (Throwable t) {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                        "拉取失敗：" + t.getMessage(), Toast.LENGTH_LONG).show());
+                }
+            });
+        }), p1);
+
+        LinearLayout.LayoutParams p2 = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        addRow.addView(makeSmallButton("📥 匯入單檔 URL", Color.parseColor("#047857"), Color.WHITE, () -> {
+            String u = urlInput.getText().toString().trim();
+            if (u.isEmpty()) {
+                Toast.makeText(this, "請先貼上 SKILL.md / RULES.md / JSON URL", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            worker.execute(() -> {
+                try {
+                    String msg = DshPluginRegistry.importDirectUrl(MainActivity.this, u);
+                    runOnUiThread(() -> {
+                        Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                        refresh.run();
+                    });
+                } catch (Throwable t) {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                        "匯入失敗：" + t.getMessage(), Toast.LENGTH_LONG).show());
+                }
+            });
+        }), p2);
+        body.addView(addRow);
+
+        List<DshPluginRegistry.PluginSource> sources = DshPluginRegistry.loadSources(this);
+        if (sources.isEmpty()) {
+            body.addView(makeSmallLabel("目前尚未訂閱任何插件源。\n提示：可直接貼上任意 DSH format: 1 的 index.json 網址開始檢視。", Color.parseColor("#9CA3AF")));
+            return;
+        }
+
+        for (DshPluginRegistry.PluginSource src : sources) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(Color.parseColor("#F9FAFB"));
+            bg.setCornerRadius(dp(10));
+            bg.setStroke(1, Color.parseColor("#E5E7EB"));
+            card.setBackground(bg);
+            card.setPadding(dp(10), dp(8), dp(10), dp(8));
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            cLp.setMargins(0, 0, 0, dp(8));
+
+            TextView titleTv = new TextView(this);
+            titleTv.setText("📦 " + src.title + "（format:" + src.format + "）");
+            titleTv.setTextSize(13.5f);
+            titleTv.setTypeface(null, Typeface.BOLD);
+            titleTv.setTextColor(Color.parseColor("#111827"));
+            card.addView(titleTv);
+
+            card.addView(makeSmallLabel(src.url, Color.parseColor("#6B7280")));
+
+            LinearLayout actRow = new LinearLayout(this);
+            actRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams r1 = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            r1.setMargins(0, 0, dp(6), 0);
+            actRow.addView(makeSmallButton("🔄 更新索引", Color.parseColor("#E0E7FF"), Color.parseColor("#3730A3"), () -> {
+                worker.execute(() -> {
+                    try {
+                        DshPluginRegistry.PluginSource fresh = DshPluginRegistry.fetchAndParseIndex(src.url);
+                        List<DshPluginRegistry.PluginSource> all = DshPluginRegistry.loadSources(MainActivity.this);
+                        for (int i = 0; i < all.size(); i++) {
+                            if (all.get(i).url.equals(src.url)) {
+                                all.set(i, fresh);
+                                break;
+                            }
+                        }
+                        DshPluginRegistry.saveSources(MainActivity.this, all);
+                        runOnUiThread(() -> {
+                            Toast.makeText(MainActivity.this, "已更新：" + fresh.plugins.size() + " 個插件", Toast.LENGTH_SHORT).show();
+                            refresh.run();
+                        });
+                    } catch (Throwable t) {
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this, "更新失敗：" + t.getMessage(), Toast.LENGTH_LONG).show());
+                    }
+                });
+            }), r1);
+            LinearLayout.LayoutParams r2 = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            actRow.addView(makeSmallButton("🗑️ 移除源", Color.parseColor("#FEE2E2"), Color.parseColor("#991B1B"), () -> {
+                List<DshPluginRegistry.PluginSource> all = DshPluginRegistry.loadSources(MainActivity.this);
+                all.removeIf(x -> x.url.equals(src.url));
+                DshPluginRegistry.saveSources(MainActivity.this, all);
+                refresh.run();
+            }), r2);
+            card.addView(actRow);
+
+            for (DshPluginRegistry.PluginEntry pe : src.plugins) {
+                LinearLayout pBox = new LinearLayout(this);
+                pBox.setOrientation(LinearLayout.VERTICAL);
+                GradientDrawable pBg = new GradientDrawable();
+                pBg.setColor(Color.WHITE);
+                pBg.setCornerRadius(dp(8));
+                pBg.setStroke(1, Color.parseColor("#E5E7EB"));
+                pBox.setBackground(pBg);
+                pBox.setPadding(dp(9), dp(7), dp(9), dp(7));
+                LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                );
+                pLp.setMargins(0, dp(6), 0, 0);
+
+                String shaShort = (pe.commitSha != null && pe.commitSha.length() >= 7) ? pe.commitSha.substring(0, 7) : pe.commitSha;
+                TextView pTitle = new TextView(this);
+                pTitle.setText(pe.title + " v" + pe.latestVersion + (shaShort != null && !shaShort.isEmpty() ? (" @" + shaShort) : ""));
+                pTitle.setTextSize(13f);
+                pTitle.setTypeface(null, Typeface.BOLD);
+                pTitle.setTextColor(Color.parseColor("#1F2937"));
+                pBox.addView(pTitle);
+
+                if (!pe.description.isEmpty()) {
+                    pBox.addView(makeSmallLabel(pe.description, Color.parseColor("#4B5563")));
+                }
+                pBox.addView(makeSmallLabel(pe.compatBadge,
+                    Color.parseColor(pe.skippedRestricted ? "#DC2626" : "#7C3AED")));
+                pBox.addView(makeSmallLabel(pe.compatReason, Color.parseColor("#6B7280")));
+
+                if (!pe.skippedRestricted && pe.sourceUrl != null && pe.sourceUrl.contains("github.com")) {
+                    pBox.addView(makeSmallButton("🔍 探測倉庫可匯入資源", Color.parseColor("#F3E8FF"), Color.parseColor("#6D28D9"), () -> {
+                        Toast.makeText(this, "正在唯讀掃描 GitHub 倉庫…", Toast.LENGTH_SHORT).show();
+                        worker.execute(() -> {
+                            try {
+                                DshPluginRegistry.RepoInspection insp = DshPluginRegistry.inspectGithubRepo(pe);
+                                runOnUiThread(() -> showRepoInspectionDialog(pe, insp));
+                            } catch (Throwable t) {
+                                runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                    "探測失敗：" + t.getMessage(), Toast.LENGTH_LONG).show());
+                            }
+                        });
+                    }));
+                }
+                card.addView(pBox, pLp);
+            }
+            body.addView(card, cLp);
+        }
+    }
+
+    private void showRepoInspectionDialog(DshPluginRegistry.PluginEntry entry, DshPluginRegistry.RepoInspection insp) {
+        LinearLayout lay = new LinearLayout(this);
+        lay.setOrientation(LinearLayout.VERTICAL);
+        lay.setPadding(dp(14), dp(8), dp(14), dp(8));
+
+        lay.addView(makeSmallLabel("倉庫：" + insp.repoSlug + "\nCommit：" + insp.ref, Color.parseColor("#374151")));
+
+        if (insp.importable.isEmpty()) {
+            lay.addView(makeSmallLabel("未發現可直接安全匯入的宣告式檔案（RULES.md / SKILL.md / JSON 預設 / mcp.json）。", Color.parseColor("#D97706")));
+        } else {
+            lay.addView(makeSmallLabel("✅ 可安全匯入的宣告式資源（點擊匯入，匯入前自動建快照）：", Color.parseColor("#047857")));
+            for (DshPluginRegistry.DeclarativeAsset a : insp.importable) {
+                Button btn = makeSmallButton("[" + a.kind.toUpperCase(Locale.US) + "] " + a.path,
+                    Color.parseColor("#ECFDF5"), Color.parseColor("#065F46"), () -> {
+                        Toast.makeText(this, "正在下載並校驗 " + a.path + "…", Toast.LENGTH_SHORT).show();
+                        worker.execute(() -> {
+                            try {
+                                String msg = DshPluginRegistry.importDeclarativeAsset(MainActivity.this, entry.name, a);
+                                runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
+                            } catch (Throwable t) {
+                                runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                    "已拒絕／失敗：" + t.getMessage(), Toast.LENGTH_LONG).show());
+                            }
+                        });
+                    });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                );
+                lp.setMargins(0, dp(4), 0, dp(4));
+                lay.addView(btn, lp);
+            }
+        }
+
+        if (!insp.desktopOrSkipped.isEmpty()) {
+            StringBuilder skipSb = new StringBuilder("\n以下為桌面可執行程式或受限項目（不會執行也不匯入）：\n");
+            for (int i = 0; i < Math.min(20, insp.desktopOrSkipped.size()); i++) {
+                skipSb.append("• ").append(insp.desktopOrSkipped.get(i)).append("\n");
+            }
+            lay.addView(makeSmallLabel(skipSb.toString().trim(), Color.parseColor("#6B7280")));
+        }
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(lay);
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("探測結果：" + entry.title)
+            .setView(sv)
+            .setPositiveButton("關閉", null)
+            .show();
+    }
+
+    private void buildHarnessRulesTab(LinearLayout body, Runnable refresh) {
+        HarnessPluginManager.HarnessConfig cfg = HarnessPluginManager.loadConfig(this);
+        CheckBox cbEnable = new CheckBox(this);
+        cbEnable.setText("啟用 Harness 插件注入層（所有模型共用）");
+        cbEnable.setChecked(cfg.enabled);
+        body.addView(cbEnable);
+
+        CheckBox cbAgent = new CheckBox(this);
+        cbAgent.setText("在 Agent 自動化模式也注入預設與 RULES.md");
+        cbAgent.setChecked(cfg.injectRulesInAgentMode);
+        body.addView(cbAgent);
+
+        body.addView(makeSmallLabel("作用範圍（模型隔離）：", Color.parseColor("#374151")));
+        final String[] scopeVals = new String[]{
+            HarnessPluginManager.SCOPE_ALL,
+            HarnessPluginManager.SCOPE_CLOUD_ONLY,
+            HarnessPluginManager.SCOPE_LOCAL_ONLY,
+            HarnessPluginManager.SCOPE_WHITELIST
+        };
+        final String[] scopeLabels = new String[]{
+            "所有模型（雲端＋本地）", "僅雲端模型", "僅本地模型", "模型白名單"
+        };
+        final String[] selScope = new String[]{cfg.scope};
+        Button scopeBtn = makeSmallButton("目前：" + HarnessPluginManager.getScopeLabel(cfg.scope) + "（點此切換）",
+            Color.parseColor("#EEF2FF"), Color.parseColor("#3730A3"), () -> {
+                new android.app.AlertDialog.Builder(this)
+                    .setTitle("選擇作用範圍")
+                    .setItems(scopeLabels, (d, which) -> {
+                        selScope[0] = scopeVals[which];
+                        HarnessPluginManager.HarnessConfig next = HarnessPluginManager.loadConfig(this);
+                        next.scope = selScope[0];
+                        HarnessPluginManager.saveConfig(this, next, "切換作用範圍：" + scopeLabels[which]);
+                        refresh.run();
+                    })
+                    .show();
+            });
+        body.addView(scopeBtn);
+
+        EditText wlInput = new EditText(this);
+        wlInput.setHint("白名單關鍵字（逗號分隔，如 sensenova, qwen3, gemma）");
+        wlInput.setText(cfg.modelWhitelistCsv);
+        wlInput.setTextSize(12.5f);
+        body.addView(wlInput);
+
+        body.addView(makeSmallLabel("目前啟用的提示詞預設（Preset）：", Color.parseColor("#374151")));
+        List<HarnessPluginManager.Preset> presets = HarnessPluginManager.loadPresets(this);
+        HarnessPluginManager.Preset curP = HarnessPluginManager.getActivePreset(this);
+        Button presetBtn = makeSmallButton("預設：" + (curP != null ? curP.name : "預設助手") + "（點此切換／管理）",
+            Color.parseColor("#F3E8FF"), Color.parseColor("#6D28D9"), () -> {
+                String[] names = new String[presets.size() + 1];
+                for (int i = 0; i < presets.size(); i++) {
+                    names[i] = (presets.get(i).id.equals(cfg.activePresetId) ? "✅ " : "")
+                        + presets.get(i).name + " [" + presets.get(i).source + "]";
+                }
+                names[presets.size()] = "➕ 新增自訂預設…";
+                new android.app.AlertDialog.Builder(this)
+                    .setTitle("選擇或新增預設")
+                    .setItems(names, (d, which) -> {
+                        if (which == presets.size()) {
+                            showNewPresetDialog(refresh);
+                        } else {
+                            HarnessPluginManager.Preset chosen = presets.get(which);
+                            HarnessPluginManager.HarnessConfig next = HarnessPluginManager.loadConfig(this);
+                            next.activePresetId = chosen.id;
+                            HarnessPluginManager.saveConfig(this, next, "切換預設：" + chosen.name);
+                            Toast.makeText(this, "已切換預設：" + chosen.name, Toast.LENGTH_SHORT).show();
+                            refresh.run();
+                        }
+                    })
+                    .show();
+            });
+        body.addView(presetBtn);
+
+        body.addView(makeSmallLabel("個人全域規則（RULES.md，不會改寫既有對話歷史）：", Color.parseColor("#374151")));
+        EditText rulesInput = new EditText(this);
+        rulesInput.setHint("例如：一律使用繁體中文回答；寫程式碼時優先給可複製完整範例…");
+        rulesInput.setMinLines(4);
+        rulesInput.setMaxLines(8);
+        rulesInput.setTextSize(12.5f);
+        rulesInput.setText(HarnessPluginManager.loadRules(this));
+        rulesInput.setGravity(android.view.Gravity.TOP | android.view.Gravity.START);
+        body.addView(rulesInput);
+
+        body.addView(makeSmallButton("💾 套用設定與規則（自動建立快照）", Color.parseColor("#047857"), Color.WHITE, () -> {
+            HarnessPluginManager.HarnessConfig next = HarnessPluginManager.loadConfig(this);
+            next.enabled = cbEnable.isChecked();
+            next.injectRulesInAgentMode = cbAgent.isChecked();
+            next.scope = selScope[0];
+            next.modelWhitelistCsv = wlInput.getText().toString().trim();
+            HarnessPluginManager.createSnapshot(this, "更新規則與預設範圍");
+            HarnessPluginManager.saveConfig(this, next, null);
+            HarnessPluginManager.saveRules(this, rulesInput.getText().toString(), null);
+            Toast.makeText(this, "已套用 Harness 設定與 RULES.md（已存快照）", Toast.LENGTH_SHORT).show();
+            refresh.run();
+        }));
+    }
+
+    private void showNewPresetDialog(Runnable refresh) {
+        LinearLayout lay = new LinearLayout(this);
+        lay.setOrientation(LinearLayout.VERTICAL);
+        lay.setPadding(dp(16), dp(8), dp(16), dp(4));
+        EditText nameEt = new EditText(this);
+        nameEt.setHint("預設名稱（如：精簡翻譯員）");
+        EditText promptEt = new EditText(this);
+        promptEt.setHint("系統提示詞內容");
+        promptEt.setMinLines(4);
+        promptEt.setGravity(android.view.Gravity.TOP | android.view.Gravity.START);
+        lay.addView(nameEt);
+        lay.addView(promptEt);
+
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("新增自訂預設")
+            .setView(lay)
+            .setPositiveButton("儲存並啟用", (d, w) -> {
+                String nm = nameEt.getText().toString().trim();
+                String pr = promptEt.getText().toString().trim();
+                if (nm.isEmpty()) {
+                    Toast.makeText(this, "請輸入預設名稱", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                String id = "user_" + System.currentTimeMillis();
+                HarnessPluginManager.Preset p = new HarnessPluginManager.Preset(id, nm, pr, "user");
+                HarnessPluginManager.upsertPreset(this, p, "新增預設：" + nm);
+                HarnessPluginManager.HarnessConfig cfg = HarnessPluginManager.loadConfig(this);
+                cfg.activePresetId = id;
+                HarnessPluginManager.saveConfig(this, cfg, null);
+                refresh.run();
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void buildHarnessTuningTab(LinearLayout body, Runnable refresh) {
+        HarnessPluginManager.HarnessConfig cfg = HarnessPluginManager.loadConfig(this);
+
+        CheckBox cbCont = new CheckBox(this);
+        cbCont.setText("長輸出截斷自動續寫（finish_reason=length）");
+        cbCont.setChecked(cfg.autoContinueOnLength);
+        body.addView(cbCont);
+
+        EditText etContMax = new EditText(this);
+        etContMax.setHint("最大自動續寫次數（0~5）");
+        etContMax.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        etContMax.setText(String.valueOf(cfg.maxAutoContinuations));
+        body.addView(makeSmallLabel("最大自動續寫次數（雲端 API）：", Color.parseColor("#374151")));
+        body.addView(etContMax);
+
+        CheckBox cbTemp = new CheckBox(this);
+        cbTemp.setText("全域覆寫 Temperature");
+        cbTemp.setChecked(cfg.overrideGlobalTemp);
+        body.addView(cbTemp);
+        EditText etTemp = new EditText(this);
+        etTemp.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        etTemp.setText(String.valueOf(cfg.globalTemp));
+        body.addView(etTemp);
+
+        CheckBox cbTopP = new CheckBox(this);
+        cbTopP.setText("全域覆寫 Top-P");
+        cbTopP.setChecked(cfg.overrideGlobalTopP);
+        body.addView(cbTopP);
+        EditText etTopP = new EditText(this);
+        etTopP.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        etTopP.setText(String.valueOf(cfg.globalTopP));
+        body.addView(etTopP);
+
+        CheckBox cbMaxTok = new CheckBox(this);
+        cbMaxTok.setText("全域覆寫 Max Tokens");
+        cbMaxTok.setChecked(cfg.overrideGlobalMaxTokens);
+        body.addView(cbMaxTok);
+        EditText etMaxTok = new EditText(this);
+        etMaxTok.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        etMaxTok.setText(String.valueOf(cfg.globalMaxTokens));
+        body.addView(etMaxTok);
+
+        body.addView(makeSmallLabel("雲端 API 讀取超時（秒，20~300）：", Color.parseColor("#374151")));
+        EditText etTimeout = new EditText(this);
+        etTimeout.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        etTimeout.setText(String.valueOf(cfg.cloudReadTimeoutSec));
+        body.addView(etTimeout);
+
+        body.addView(makeSmallButton("💾 儲存調優參數（自動建立快照）", Color.parseColor("#2563EB"), Color.WHITE, () -> {
+            try {
+                HarnessPluginManager.HarnessConfig next = HarnessPluginManager.loadConfig(this);
+                next.autoContinueOnLength = cbCont.isChecked();
+                next.maxAutoContinuations = Math.max(0, Math.min(5, Integer.parseInt(etContMax.getText().toString().trim())));
+                next.overrideGlobalTemp = cbTemp.isChecked();
+                next.globalTemp = Math.max(0f, Math.min(2f, Float.parseFloat(etTemp.getText().toString().trim())));
+                next.overrideGlobalTopP = cbTopP.isChecked();
+                next.globalTopP = Math.max(0.05f, Math.min(1f, Float.parseFloat(etTopP.getText().toString().trim())));
+                next.overrideGlobalMaxTokens = cbMaxTok.isChecked();
+                next.globalMaxTokens = Math.max(64, Math.min(32768, Integer.parseInt(etMaxTok.getText().toString().trim())));
+                next.cloudReadTimeoutSec = Math.max(20, Math.min(300, Integer.parseInt(etTimeout.getText().toString().trim())));
+                HarnessPluginManager.saveConfig(this, next, "更新全域參數調優");
+                Toast.makeText(this, "已儲存調優參數（已存快照）", Toast.LENGTH_SHORT).show();
+                refresh.run();
+            } catch (Throwable t) {
+                Toast.makeText(this, "數值格式錯誤：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+        }));
+    }
+
+    private void buildHarnessSnapshotsTab(LinearLayout body, Runnable refresh) {
+        body.addView(makeSmallButton("📸 手動建立當前設定快照", Color.parseColor("#7C3AED"), Color.WHITE, () -> {
+            String id = HarnessPluginManager.createSnapshot(this, "使用者手動快照");
+            Toast.makeText(this, id != null ? "已建立快照：" + id : "建立快照失敗", Toast.LENGTH_SHORT).show();
+            refresh.run();
+        }));
+        body.addView(makeSmallLabel("點選任意快照即可一鍵回滾設定、預設與 RULES.md（最多保留 20 份）：", Color.parseColor("#4B5563")));
+
+        List<HarnessPluginManager.SnapshotInfo> snaps = HarnessPluginManager.listSnapshots(this);
+        if (snaps.isEmpty()) {
+            body.addView(makeSmallLabel("尚無快照紀錄。", Color.parseColor("#9CA3AF")));
+            return;
+        }
+        for (HarnessPluginManager.SnapshotInfo s : snaps) {
+            Button btn = makeSmallButton(
+                "🕒 " + s.timestamp + "\n" + s.reason + "（" + (s.sizeBytes / 1024) + " KB）",
+                Color.parseColor("#F9FAFB"), Color.parseColor("#1F2937"), () -> {
+                    new android.app.AlertDialog.Builder(this)
+                        .setTitle("確認回滾快照？")
+                        .setMessage("將還原至：\n" + s.timestamp + "\n原因：" + s.reason)
+                        .setPositiveButton("一鍵回滾", (d, w) -> {
+                            boolean ok = HarnessPluginManager.restoreSnapshot(this, s.id);
+                            Toast.makeText(this, ok ? "已成功回滾設定！" : "回滾失敗", Toast.LENGTH_SHORT).show();
+                            refresh.run();
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+                }
+            );
+            btn.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            lp.setMargins(0, dp(5), 0, 0);
+            body.addView(btn, lp);
+        }
     }
 
     private static class CopyIconDrawable extends StrokeIconDrawable {

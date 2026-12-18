@@ -41,6 +41,7 @@ public class CloudApiEngine {
     private static volatile HttpURLConnection activeConn = null;
     private static volatile String lastError = "";
     private static volatile String lastUsageSummary = "";
+    private static volatile String lastFinishReason = "";
 
     public static class Config {
         public boolean enabled;
@@ -89,6 +90,10 @@ public class CloudApiEngine {
 
     public static String getLastUsageSummary() {
         return lastUsageSummary;
+    }
+
+    public static String getLastFinishReason() {
+        return lastFinishReason;
     }
 
     public static void cancelActive() {
@@ -208,22 +213,78 @@ public class CloudApiEngine {
         boolean stream,
         Qwen3NativeEngine.StreamCallback cb
     ) {
+        return chatWithOptions(cfg, messages, maxTokens, temperature, -1f, 90000, 0, stream, cb);
+    }
+
+    /** 進階多輪呼叫：支援 Harness 注入的 top_p、讀取超時、與 finish_reason=length 截斷自動續寫（不改寫傳入的 messages）。 */
+    public static String chatWithOptions(
+        Config cfg,
+        JSONArray messages,
+        int maxTokens,
+        float temperature,
+        float topP,
+        int readTimeoutMs,
+        int maxAutoContinuations,
+        boolean stream,
+        Qwen3NativeEngine.StreamCallback cb
+    ) {
         cancelFlag.set(false);
         lastError = "";
         lastUsageSummary = "";
+        lastFinishReason = "";
         if (cfg == null || !cfg.isReady()) {
             lastError = "雲端 API 尚未設定完成（請填入 Base URL 與模型名稱）";
             return "";
         }
 
-        String res = executeChatRequest(cfg, messages, maxTokens, temperature, stream, cb);
+        String res = executeChatRequest(cfg, messages, maxTokens, temperature, topP, readTimeoutMs, stream, cb);
         // 若帶圖片時遇到純文字模型回 400（不支援 image_url），自動剝離圖片重試純文字一次！
         if (res.isEmpty() && !cancelFlag.get() && lastError.contains("HTTP 400") && containsImagePart(messages)) {
             JSONArray stripped = stripImageParts(messages);
             lastError = "";
-            res = executeChatRequest(cfg, stripped, maxTokens, temperature, stream, cb);
+            res = executeChatRequest(cfg, stripped, maxTokens, temperature, topP, readTimeoutMs, stream, cb);
+        }
+
+        // 長輸出因 max_tokens / length 截斷時，自動在獨立副本中無縫續寫（絕不改寫原始歷史）
+        int contLimit = Math.max(0, Math.min(5, maxAutoContinuations));
+        if (contLimit > 0 && !res.isEmpty() && !cancelFlag.get() && "length".equals(lastFinishReason)) {
+            StringBuilder combined = new StringBuilder(res);
+            JSONArray working = cloneMessages(messages);
+            for (int c = 0; c < contLimit && !cancelFlag.get() && "length".equals(lastFinishReason); c++) {
+                try {
+                    JSONObject asst = new JSONObject();
+                    asst.put("role", "assistant");
+                    asst.put("content", combined.length() > 8000 ? combined.substring(combined.length() - 8000) : combined.toString());
+                    working.put(asst);
+                    JSONObject contUser = new JSONObject();
+                    contUser.put("role", "user");
+                    contUser.put("content", "你剛才的輸出因長度上限而中斷，請直接從中斷處繼續輸出，不要重複前面已經寫過的內容。");
+                    working.put(contUser);
+                } catch (Throwable ignored) {
+                    break;
+                }
+                final String prefix = combined.toString();
+                Qwen3NativeEngine.StreamCallback contCb = (cb == null) ? null : (partial -> {
+                    if (partial != null && !partial.isEmpty()) {
+                        cb.onUpdate(prefix + partial);
+                    }
+                });
+                String nextChunk = executeChatRequest(cfg, working, maxTokens, temperature, topP, readTimeoutMs, stream, contCb);
+                if (nextChunk.isEmpty()) break;
+                combined.append(nextChunk);
+            }
+            if (cb != null) cb.onUpdate(combined.toString());
+            return combined.toString();
         }
         return res;
+    }
+
+    private static JSONArray cloneMessages(JSONArray src) {
+        try {
+            return new JSONArray(src.toString());
+        } catch (Throwable ignored) {
+            return new JSONArray();
+        }
     }
 
     private static String executeChatRequest(
@@ -231,23 +292,30 @@ public class CloudApiEngine {
         JSONArray messages,
         int maxTokens,
         float temperature,
+        float topP,
+        int readTimeoutMs,
         boolean stream,
         Qwen3NativeEngine.StreamCallback cb
     ) {
         long t0 = System.nanoTime();
         HttpURLConnection conn = null;
+        lastFinishReason = "";
         try {
             String endpoint = resolveCompletionsUrl(cfg.baseUrl);
             JSONObject payload = new JSONObject();
             payload.put("model", cfg.model);
             payload.put("messages", messages);
             payload.put("temperature", Math.max(0f, Math.min(2f, temperature)));
+            if (topP > 0f && topP <= 1f) {
+                payload.put("top_p", topP);
+            }
             if (maxTokens > 0) {
                 payload.put("max_tokens", maxTokens);
             }
             payload.put("stream", stream);
 
-            conn = openPostOrGet(endpoint, "POST", cfg.apiKey, 20000, 90000);
+            int rt = Math.max(20000, Math.min(300000, readTimeoutMs));
+            conn = openPostOrGet(endpoint, "POST", cfg.apiKey, 20000, rt);
             activeConn = conn;
             byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
             conn.setFixedLengthStreamingMode(bytes.length);
@@ -281,6 +349,12 @@ public class CloudApiEngine {
                             JSONArray choices = obj.optJSONArray("choices");
                             if (choices != null && choices.length() > 0) {
                                 JSONObject c0 = choices.optJSONObject(0);
+                                if (c0 != null) {
+                                    String fr = c0.optString("finish_reason", "");
+                                    if (!fr.isEmpty() && !"null".equals(fr)) {
+                                        lastFinishReason = fr;
+                                    }
+                                }
                                 JSONObject delta = c0 != null ? c0.optJSONObject("delta") : null;
                                 if (delta != null) {
                                     String piece = delta.optString("content", "");
@@ -309,7 +383,12 @@ public class CloudApiEngine {
                 JSONArray choices = root.optJSONArray("choices");
                 String content = "";
                 if (choices != null && choices.length() > 0) {
-                    JSONObject msg = choices.optJSONObject(0).optJSONObject("message");
+                    JSONObject c0 = choices.optJSONObject(0);
+                    String fr = c0.optString("finish_reason", "");
+                    if (!fr.isEmpty() && !"null".equals(fr)) {
+                        lastFinishReason = fr;
+                    }
+                    JSONObject msg = c0.optJSONObject("message");
                     if (msg != null) {
                         content = msg.optString("content", "");
                     }
