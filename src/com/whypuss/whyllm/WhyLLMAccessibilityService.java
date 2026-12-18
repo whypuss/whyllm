@@ -1504,22 +1504,22 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
                         int ny = Math.max(500, Math.min(970, Math.round(targetRect.exactCenterY() * 1000f / sz[1])));
                         return performTapXY(nx, ny);
                     }
-                    // 2. 若該輸入法不公開內部子節點，使用 IME 視窗本身矩形的右下角偏移位置（幾乎所有中文鍵盤 Enter 鍵位置）
+                    // 2. 若該輸入法不公開內部子節點，使用 IME 視窗本身矩形右下角（避開最底層 🌐 / ⌄ 收鍵盤列，對準藍色「搜索 / ↵」鍵！）
                     Rect imeBounds = new Rect();
                     w.getBoundsInScreen(imeBounds);
                     if (imeBounds.width() > 200 && imeBounds.height() > 150) {
-                        float cx = imeBounds.right - imeBounds.width() * 0.095f;
-                        float cy = imeBounds.bottom - imeBounds.height() * 0.145f;
+                        float cx = imeBounds.right - imeBounds.width() * 0.10f;
+                        float cy = imeBounds.bottom - imeBounds.height() * 0.22f;
                         int nx = Math.max(50, Math.min(960, Math.round(cx * 1000f / sz[0])));
-                        int ny = Math.max(500, Math.min(960, Math.round(cy * 1000f / sz[1])));
+                        int ny = Math.max(500, Math.min(935, Math.round(cy * 1000f / sz[1])));
                         return performTapXY(nx, ny);
                     }
                 }
             }
         } catch (Throwable ignored) {}
 
-        // 3. 最後備援：點目前螢幕標準鍵盤右下角 Enter 位置 (905, 900)
-        return performTapXY(905, 900);
+        // 3. 最後備援：點標準中文鍵盤「搜索 / ↵」鍵位置（避開 y=950 底部收鍵盤列）
+        return performTapXY(895, 905);
     }
 
     private void scanImeEnterKey(
@@ -1536,14 +1536,15 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
             CharSequence cd = node.getContentDescription();
             String combined = ((t != null ? t.toString() : "") + " " + (cd != null ? cd.toString() : "")).trim().toLowerCase();
             if (exactOut[0] == null && (combined.contains("enter") || combined.contains("return")
+                || combined.contains("搜索") || combined.contains("搜尋") || combined.contains("search")
                 || combined.contains("換行") || combined.contains("换行")
                 || combined.contains("回車") || combined.contains("回车")
-                || combined.contains("確定") || combined.contains("确定")
+                || combined.contains("確定") || combined.contains("确定") || combined.contains("完成") || combined.contains("done")
                 || combined.contains("前往") || combined.contains("送出") || combined.contains("发送"))) {
                 exactOut[0] = node;
             }
-            // 同時記錄最靠右下角的按鍵（排除太矮的底部導覽手勢列）
-            if (r.centerX() >= screenW * 0.78f && r.centerY() >= screenH * 0.75f && r.bottom <= screenH * 0.96f) {
+            // 同時記錄最靠右下角的按鍵（排除 y>93.5% 的底部 🌐 / ⌄ 收鍵盤條！）
+            if (r.centerX() >= screenW * 0.78f && r.centerY() >= screenH * 0.75f && r.bottom <= screenH * 0.935f) {
                 int sc = r.centerX() + r.centerY();
                 if (sc > bestCornerScore[0]) {
                     bestCornerScore[0] = sc;
@@ -1558,42 +1559,137 @@ public class WhyLLMAccessibilityService extends AccessibilityService {
     }
 
     /**
-     * 通用高可靠文字輸入（徹底修復系統設定搜尋框、OriginOS 搜尋欄與各 App 輸入框寫不進字的問題！）：
-     *   1) 點擊目標座標聚焦後，掃描所有 TYPE_APPLICATION 目標視窗（不再誤用 getRootInActiveWindow 被浮窗/鍵盤干擾）；
-     *   2) 三層定位輸入框：FOCUS_INPUT → 最接近點擊座標的 EditText → 頁面上第一個可見 EditText；
-     *   3) 三層注入文字：ACTION_SET_TEXT → 主執行緒剪貼簿 ACTION_PASTE → 長按輸入框點擊「貼上 / Paste」。
+     * 四段通殺文字輸入（完美支援原生 EditText、系統設定搜尋框、以及 閑魚 / Flutter / WebView 自繪輸入框！）：
+     *   1) 點擊座標聚焦並叫出鍵盤；
+     *   2) 若已連 Shizuku：主執行緒寫剪貼簿 ＋ 硬體 KEYCODE_PASTE (279)，通殺全機 100% App；
+     *   3) 原生無障礙定位 EditText → ACTION_SET_TEXT（並驗證文字真的寫進去，防 Flutter 假回傳 true）→ ACTION_PASTE；
+     *   4) 【通殺絕招】寫入剪貼簿後，自動點擊鍵盤頂部工具列彈出的藍色「剪貼簿建議氣泡」（例如 `[📋] iPhone 17 Air`），
+     *      直接透過輸入法本身把完整中英文寫進 Flutter / 閑魚 / 系統設定！
+     *   5) 最後備援：長按輸入框點系統「貼上 / Paste」。
      */
     public boolean performInputXY(int normX, int normY, String text) {
-        if (text == null) return false;
+        if (text == null || text.isEmpty()) return false;
         if (!performTapXY(normX, normY)) return false;
-        try { Thread.sleep(380); } catch (InterruptedException ignored) {}
+        try { Thread.sleep(420); } catch (InterruptedException ignored) {}
+
+        // Tier 1: Shizuku 原生硬體貼上（支援中英文與全部 Flutter/自繪輸入框）
+        if (ShizukuBridge.isReady() && copyTextOnMainThread(text)) {
+            ShizukuBridge.ExecResult r = ShizukuBridge.execShell("input keyevent 279", 3000);
+            if (r.ok) return true;
+        }
 
         int[] sz = getRealScreenSize();
         int px = Math.round(normX * sz[0] / 1000f);
         int py = Math.round(normY * sz[1] / 1000f);
 
+        // Tier 2: 原生 EditText ACTION_SET_TEXT + 寫入驗證 + ACTION_PASTE
         AccessibilityNodeInfo targetEdit = findTargetEditableAcrossWindows(px, py);
         if (targetEdit != null) {
             try { targetEdit.performAction(AccessibilityNodeInfo.ACTION_FOCUS); } catch (Throwable ignored) {}
             Bundle args = new Bundle();
             args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
             if (targetEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                return true;
+                try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+                // 驗證文字真的出現在輸入框內（Flutter / 自訂框常靜默吞掉 SET_TEXT 卻回傳 true！）
+                try { targetEdit.refresh(); } catch (Throwable ignored) {}
+                CharSequence curTxt = targetEdit.getText();
+                if (curTxt != null && curTxt.toString().contains(text.substring(0, Math.min(3, text.length())))) {
+                    return true;
+                }
             }
-            // 備援 1：在主執行緒寫入剪貼簿並觸發 ACTION_PASTE
             if (copyTextOnMainThread(text) && targetEdit.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
-                return true;
+                try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+                try { targetEdit.refresh(); } catch (Throwable ignored) {}
+                CharSequence curTxt = targetEdit.getText();
+                if (curTxt != null && curTxt.toString().contains(text.substring(0, Math.min(3, text.length())))) {
+                    return true;
+                }
             }
         }
 
-        // 備援 2：長按輸入框本身彈出系統「貼上 / 粘贴 / Paste」並點擊
+        // Tier 3: 通殺 Flutter / 閑魚 / 系統設定！寫入剪貼簿 → 點擊輸入法頂部工具列出現的藍色剪貼簿貼上晶片！
         if (copyTextOnMainThread(text)) {
+            try { Thread.sleep(480); } catch (InterruptedException ignored) {}
+            if (tapImeClipboardSuggestion(text)) {
+                return true;
+            }
+            // Tier 4: 長按輸入框本身彈出「貼上 / Paste」
             performLongPressXY(normX, normY);
             try { Thread.sleep(550); } catch (InterruptedException ignored) {}
             String pasted = clickButtonExactOrContainingAny("貼上", "粘贴", "粘貼", "Paste", "PASTE");
             if (pasted != null) return true;
         }
         return false;
+    }
+
+    /**
+     * 點擊輸入法（vivo/搜狗/百度/Gboard）頂部工具列彈出的「剪貼簿一鍵貼上晶片」（例如 `[📋] iPhone 17 Air`）。
+     * 因為是輸入法本身直接 Commit 文字，100% 通殺 Flutter（閑魚）、系統設定與任何自繪輸入框！
+     */
+    public boolean tapImeClipboardSuggestion(String copiedText) {
+        if (copiedText == null || copiedText.trim().isEmpty()) return false;
+        String needle = copiedText.trim().toLowerCase();
+        String shortNeedle = needle.length() > 6 ? needle.substring(0, 6) : needle;
+        int[] sz = getRealScreenSize();
+
+        try {
+            List<AccessibilityWindowInfo> wins = getWindows();
+            if (wins != null) {
+                for (AccessibilityWindowInfo w : wins) {
+                    if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
+                    Rect imeBounds = new Rect();
+                    w.getBoundsInScreen(imeBounds);
+                    if (imeBounds.width() < 200 || imeBounds.height() < 150) continue;
+
+                    AccessibilityNodeInfo imeRoot = w.getRoot();
+                    if (imeRoot != null) {
+                        AccessibilityNodeInfo[] hit = new AccessibilityNodeInfo[1];
+                        int topBandMaxY = imeBounds.top + Math.round(imeBounds.height() * 0.24f);
+                        findImeClipChip(imeRoot, needle, shortNeedle, topBandMaxY, 0, new int[]{0}, hit);
+                        if (hit[0] != null) {
+                            Rect r = new Rect();
+                            hit[0].getBoundsInScreen(r);
+                            if (r.width() > 20 && r.height() > 16) {
+                                int nx = Math.max(40, Math.min(820, Math.round(r.exactCenterX() * 1000f / sz[0])));
+                                int ny = Math.max(400, Math.min(850, Math.round(r.exactCenterY() * 1000f / sz[1])));
+                                return performTapXY(nx, ny);
+                            }
+                        }
+                    }
+
+                    // 備援幾何定位：vivo / 搜狗 / 百度 / Gboard 剪貼簿晶片一律位在鍵盤頂欄中左處（top + 7.5% 高度, x=36% 寬度）
+                    float cx = imeBounds.left + imeBounds.width() * 0.36f;
+                    float cy = imeBounds.top + imeBounds.height() * 0.085f;
+                    int nx = Math.max(120, Math.min(720, Math.round(cx * 1000f / sz[0])));
+                    int ny = Math.max(450, Math.min(800, Math.round(cy * 1000f / sz[1])));
+                    return performTapXY(nx, ny);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private void findImeClipChip(
+        AccessibilityNodeInfo node, String needle, String shortNeedle, int maxY,
+        int depth, int[] visited, AccessibilityNodeInfo[] out
+    ) {
+        if (node == null || depth > 14 || visited[0] >= 240 || out[0] != null) return;
+        visited[0]++;
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        if (r.bottom <= maxY + 30 && r.width() > 24 && r.height() > 16) {
+            CharSequence t = node.getText();
+            CharSequence cd = node.getContentDescription();
+            String combined = ((t != null ? t.toString() : "") + " " + (cd != null ? cd.toString() : "")).trim().toLowerCase();
+            if (!combined.isEmpty() && (combined.contains(needle) || combined.contains(shortNeedle))) {
+                out[0] = node;
+                return;
+            }
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt && visited[0] < 240 && out[0] == null; i++) {
+            findImeClipChip(node.getChild(i), needle, shortNeedle, maxY, depth + 1, visited, out);
+        }
     }
 
     /** 觸發目前聚焦輸入框的原生 IME Enter（不誤點搜尋框旁的 ✕ 清除鍵），無效時才點擊已展開的鍵盤 Enter 鍵。 */

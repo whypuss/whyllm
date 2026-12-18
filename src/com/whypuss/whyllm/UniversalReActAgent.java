@@ -89,7 +89,8 @@ public class UniversalReActAgent {
             + "- click_text: {\"tool\":\"click_text\",\"text\":\"下載圖片\"}\n"
             + "  → 精準點擊畫面上包含該文字的真實按鈕（比盲猜座標更準！）。\n"
             + "- input_text: {\"tool\":\"input_text\",\"x\":500,\"y\":130,\"text\":\"拖把\",\"enter\":true}\n"
-            + "  → 點擊輸入框並填入文字（可選 enter:true 自動送出搜尋）。\n"
+            + "  → 點擊輸入框並以四段通殺法注入文字（原生 EditText＋鍵盤剪貼簿一鍵貼上，完美支援閑魚/Flutter/淘寶/設定！），enter:true 自動按鍵盤藍色「搜索 / ↵」鍵送出。\n"
+            + "- 注意：若 Shizuku 未連線，禁止用 shell(\"input ...\")（一般 App 沒權限跑 input），請一律使用 input_text / press_enter / tap！\n"
             + "- scroll: {\"tool\":\"scroll\",\"direction\":\"down|up|left|right\"}\n"
             + "  → 滑動螢幕翻頁或橫滑切換圖片。\n"
             + "- swipe: {\"tool\":\"swipe\",\"x1\":860,\"y1\":360,\"x2\":140,\"y2\":360}\n"
@@ -533,8 +534,15 @@ public class UniversalReActAgent {
                 boolean ok = svc.performInputXY(x, y, txt);
                 if (ok && enter) {
                     sleepInterruptible(450, userStopped);
-                    // 優先用原生 IME_ENTER 或已展開鍵盤的真實 Enter 鍵（絕不誤點搜尋框旁的 ✕ 清除鍵！）
-                    if (!svc.submitFocusedInputOrKeyboardEnter()) {
+                    // 若鍵盤開著，優先直接點鍵盤藍色「搜索 / ↵」鍵（通殺閑魚/Flutter/淘寶！），否則用原生 IME_ENTER 或頁面按鈕
+                    boolean submitted = false;
+                    if (svc.isImeKeyboardVisible()) {
+                        submitted = svc.tapKeyboardEnterKey();
+                    }
+                    if (!submitted) {
+                        submitted = svc.submitFocusedInputOrKeyboardEnter();
+                    }
+                    if (!submitted) {
                         String btn = svc.clickButtonExactOrContainingAny("搜索", "搜尋", "Search", "發送", "发送", "送出");
                         if (btn == null && ShizukuBridge.isReady()) {
                             ShizukuBridge.execShell("input keyevent 66", 3000);
