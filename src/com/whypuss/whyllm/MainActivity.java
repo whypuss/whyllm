@@ -145,12 +145,37 @@ public class MainActivity extends Activity {
     private int activeModeIndex = 0;
     private String currentModelName = null;
     private long currentModelParams = 0;
+    private CloudApiEngine.Config cloudApiConfig = null;
 
     private final List<ChatSession> sessions = new ArrayList<>();
     private ChatSession activeSession = new ChatSession("聊天");
 
+    private boolean isCloudBrainActive() {
+        return cloudApiConfig != null && cloudApiConfig.isReady();
+    }
+
     private boolean hasActiveEngine() {
-        return microAddEngine != null || math5mEngine != null || gemma3Loaded || qwen3Loaded || vlmLoaded || litertLoaded;
+        return isCloudBrainActive() || microAddEngine != null || math5mEngine != null || gemma3Loaded || qwen3Loaded || vlmLoaded || litertLoaded;
+    }
+
+    private void refreshActiveModelHeader() {
+        if (chatModelSubView == null) return;
+        if (isCloudBrainActive()) {
+            chatModelSubView.setText("☁️ " + cloudApiConfig.model + " · 雲端大腦"
+                + (cloudApiConfig.visionEnabled ? "（視覺+ReAct）" : "（純文字+ReAct）"));
+            return;
+        }
+        if (litertLoaded && currentModelName != null) {
+            chatModelSubView.setText(currentModelName + " · " + LiteRtEngine.getBackendName()
+                + (LiteRtEngine.hasVision() ? " 視覺" : ""));
+        } else if (vlmLoaded && currentModelName != null) {
+            chatModelSubView.setText(currentModelName + " · " + VlmNativeEngine.getBackendName()
+                + (VlmNativeEngine.hasVision() ? " 視覺" : ""));
+        } else if (currentModelName != null) {
+            chatModelSubView.setText(currentModelName);
+        } else {
+            chatModelSubView.setText("尚未載入模型（點右上角 ⋮ 可設定雲端 API）");
+        }
     }
 
     private boolean isLitertFileName(String name) {
@@ -213,6 +238,7 @@ public class MainActivity extends Activity {
             useHfMirror = prefs.getBoolean("use_hf_mirror", false);
             webSearchEnabled = prefs.getBoolean("web_search_enabled", true);
             dualBrainHandoff = prefs.getBoolean("dual_brain_handoff", true);
+            cloudApiConfig = CloudApiEngine.loadConfig(this);
             activeModeIndex = prefs.getInt("active_mode_index", 0);
             if (activeModeIndex < 0 || activeModeIndex >= Gemma3NativeEngine.MODE_NAMES.length) activeModeIndex = 0;
             buildUI();
@@ -228,6 +254,7 @@ public class MainActivity extends Activity {
             loadChatHistoryFromDisk();
             ensureBundledModelInstalled();
             loadInitialModel();
+            refreshActiveModelHeader();
             refreshModelsList();
             refreshDrawerHistory();
         } catch (Throwable t) {
@@ -1351,6 +1378,15 @@ public class MainActivity extends Activity {
         popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         popup.setElevation(dpF(10));
 
+        card.addView(makePopupRow(
+            new GearIconDrawable(dpF(1.7f), Color.parseColor(isCloudBrainActive() ? "#2563EB" : "#6B7280")),
+            isCloudBrainActive() ? ("☁️ 雲端大腦：" + cloudApiConfig.model) : "☁️ 雲端大腦 API（未啟用）",
+            false,
+            () -> {
+                popup.dismiss();
+                showCloudApiSheet();
+            }
+        ));
         card.addView(makePopupRow(
             new GearIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
             "生成設定",
@@ -3023,6 +3059,7 @@ public class MainActivity extends Activity {
         }
         LiteRtEngine.cancelActive();
         VlmNativeEngine.cancel();
+        CloudApiEngine.cancelActive();
         Toast.makeText(this, "正在停止模型工作…", Toast.LENGTH_SHORT).show();
     }
 
@@ -3068,10 +3105,162 @@ public class MainActivity extends Activity {
         }
 
         if (!hasActiveEngine()) {
-            String msg = "尚未載入模型，請點左上角 ≡ → 模型，載入或匯入 .litertlm / .gguf / .safetensors。";
+            String msg = "尚未載入模型，請點右上角 ⋮ →「☁️ 雲端大腦 API」設定 OpenAI 通用 API，或點左上角 ≡ → 模型載入本機模型。";
             activeSession.messages.add(new ChatMsg(false, msg, null));
             renderAssistantBubble(msg, null);
             saveChatHistoryToDisk();
+            return;
+        }
+
+        // 0.2 ☁️ 雲端大腦（OpenAI 通用相容 API）＋ 通用多輪 ReAct 工具閉環（零特例寫死，真正自主思考與除錯！）
+        if (isCloudBrainActive()) {
+            final CloudApiEngine.Config activeCloud = new CloudApiEngine.Config(
+                cloudApiConfig.enabled, cloudApiConfig.baseUrl, cloudApiConfig.apiKey,
+                cloudApiConfig.model, cloudApiConfig.visionEnabled
+            );
+            final ChatSession targetSession = activeSession;
+            final GenerationConfig cfgCopy = genConfig.copy();
+            final TextView[] placeholder = renderAssistantBubble("☁️ 雲端大腦思考中…", null);
+            userCancelledGen = false;
+            setGeneratingState(true);
+
+            worker.execute(() -> {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);
+                } catch (Throwable ignored) {}
+                final boolean[] cloudStopped = {false};
+                final boolean[] cloudPaused = {false};
+                final String[] cloudSteer = {null};
+                activeAgentStopRef = cloudStopped;
+                try {
+                    long t0 = System.nanoTime();
+                    if ((text.startsWith("記住") || text.startsWith("记住")) && text.length() > 3) {
+                        String fact = text.replaceFirst("^(記住|记住)[：:，,\\s]*", "").trim();
+                        if (!fact.isEmpty()) {
+                            AgentMemoryManager.appendUserMemory(MainActivity.this, fact);
+                            String ans = "已寫入長期記憶（USER_MEMORY.md）：\n• " + fact;
+                            String meta = "長期記憶 · ☁️ " + activeCloud.model;
+                            runOnUiThread(() -> {
+                                targetSession.messages.add(new ChatMsg(false, ans, meta));
+                                saveChatHistoryToDisk();
+                                if (targetSession == activeSession) {
+                                    placeholder[0].setText(ans);
+                                    placeholder[1].setText(meta);
+                                    placeholder[1].setVisibility(View.VISIBLE);
+                                    scrollToBottom();
+                                }
+                            });
+                            return;
+                        }
+                    }
+
+                    // 若需要操控手機／Termux／Shizuku／寫網站執行／搜圖／比價 → 啟動通用多輪 ReAct 工具閉環！
+                    if (UniversalReActAgent.needsAgentTools(text)) {
+                        PowerManager.WakeLock cWake = null;
+                        try {
+                            PowerManager pmSys = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                            if (pmSys != null) {
+                                cWake = pmSys.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ON_AFTER_RELEASE, "whyllm:cloud_agent");
+                                cWake.acquire(10 * 60 * 1000L);
+                            }
+                        } catch (Throwable ignored) {}
+                        UniversalReActAgent.RunResult res;
+                        try {
+                            res = UniversalReActAgent.run(
+                                MainActivity.this, activeCloud, text,
+                                cloudStopped, cloudPaused, cloudSteer,
+                                live -> runOnUiThread(() -> {
+                                    if (targetSession == activeSession) {
+                                        placeholder[0].setText(live);
+                                        scrollToBottom();
+                                    }
+                                })
+                            );
+                        } finally {
+                            try { if (cWake != null && cWake.isHeld()) cWake.release(); } catch (Throwable ignored) {}
+                        }
+                        double sec = (System.nanoTime() - t0) / 1e9;
+                        String finalAns = res.finalReply;
+                        String finalMeta = String.format("☁️ 雲端 ReAct（%d步）· %.1f 秒 · %s", res.stepsUsed, sec, activeCloud.model);
+                        runOnUiThread(() -> {
+                            targetSession.messages.add(new ChatMsg(false, finalAns, finalMeta));
+                            saveChatHistoryToDisk();
+                            if (targetSession == activeSession) {
+                                placeholder[0].setText(finalAns);
+                                placeholder[1].setText(finalMeta);
+                                placeholder[1].setVisibility(View.VISIBLE);
+                                scrollToBottom();
+                            }
+                        });
+                        return;
+                    }
+
+                    // 一般多輪對話／程式撰寫／知識問答（SSE 即時串流＋最近 12 則上下文）
+                    org.json.JSONArray msgs = new org.json.JSONArray();
+                    String sys = "你是 whyllm 智慧助理（由雲端 OpenAI 相容模型驅動）。請用自然、準確、結構清晰的繁體中文（或跟隨使用者語言）回答問題。";
+                    String um = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
+                    if (!um.isEmpty()) sys += "\n\n【使用者長期記憶】\n" + um;
+                    org.json.JSONObject sysObj = new org.json.JSONObject();
+                    sysObj.put("role", "system");
+                    sysObj.put("content", sys);
+                    msgs.put(sysObj);
+
+                    int totalM = targetSession.messages.size();
+                    int endM = Math.max(0, totalM - 1);
+                    int startM = Math.max(0, endM - 12);
+                    for (int i = startM; i < endM; i++) {
+                        ChatMsg cm = targetSession.messages.get(i);
+                        if (cm == null || cm.text == null || cm.text.trim().isEmpty()) continue;
+                        org.json.JSONObject mo = new org.json.JSONObject();
+                        mo.put("role", cm.isUser ? "user" : "assistant");
+                        String sn = cm.text.trim();
+                        if (sn.length() > 1200) sn = sn.substring(0, 1200) + "…";
+                        mo.put("content", sn);
+                        msgs.put(mo);
+                    }
+                    org.json.JSONObject uObj = new org.json.JSONObject();
+                    uObj.put("role", "user");
+                    uObj.put("content", text);
+                    msgs.put(uObj);
+
+                    Qwen3NativeEngine.StreamCallback sCb = partial -> runOnUiThread(() -> {
+                        if (targetSession == activeSession && partial != null && !partial.isEmpty()) {
+                            placeholder[0].setText(partial);
+                            scrollToBottom();
+                        }
+                    });
+                    String rawOut = CloudApiEngine.chat(
+                        activeCloud, msgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
+                    ).trim();
+                    double sec = (System.nanoTime() - t0) / 1e9;
+                    String shown = userCancelledGen
+                        ? (rawOut.isEmpty() ? "（已手動停止）" : (rawOut + "\n\n（已手動停止）"))
+                        : (rawOut.isEmpty() ? ("☁️ 雲端呼叫失敗：" + CloudApiEngine.getLastError()) : rawOut);
+                    String meta = String.format("☁️ 雲端大腦 · %.1f 秒 · %s", sec, activeCloud.model);
+                    runOnUiThread(() -> {
+                        targetSession.messages.add(new ChatMsg(false, shown, meta));
+                        saveChatHistoryToDisk();
+                        if (targetSession == activeSession) {
+                            placeholder[0].setText(shown);
+                            placeholder[1].setText(meta);
+                            placeholder[1].setVisibility(View.VISIBLE);
+                            scrollToBottom();
+                        }
+                    });
+                } catch (Throwable t) {
+                    String err = "☁️ 雲端大腦執行失敗：" + t.getMessage();
+                    runOnUiThread(() -> {
+                        if (targetSession == activeSession) {
+                            placeholder[0].setText(err);
+                            placeholder[1].setText("☁️ 錯誤");
+                            placeholder[1].setVisibility(View.VISIBLE);
+                        }
+                    });
+                } finally {
+                    activeAgentStopRef = null;
+                    runOnUiThread(() -> setGeneratingState(false));
+                }
+            });
             return;
         }
 
@@ -5477,6 +5666,249 @@ public class MainActivity extends Activity {
                 c.drawLine(cx + cos * rOut, cy + sin * rOut, cx + cos * rTip, cy + sin * rTip, paint);
             }
         }
+    }
+
+    /**
+     * ☁️ 雲端大腦設定視窗（OpenAI 通用相容 API：支援 OpenAI / DeepSeek / Gemini / OpenRouter / 阿里百煉 / Sub2API 等）：
+     *   - 內建一鍵快速填入預設供應商
+     *   - 支援「測試連線並自動拉取 /v1/models 列表點選模型」
+     *   - 支援開關視覺看圖（傳送截圖）與一鍵切換雲端／本機模型
+     */
+    private void showCloudApiSheet() {
+        CloudApiEngine.Config cur = (cloudApiConfig != null) ? cloudApiConfig : CloudApiEngine.loadConfig(this);
+        final boolean[] enabledState = {cur.enabled};
+        final boolean[] visionState = {cur.visionEnabled};
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(18), dp(14), dp(18), dp(16));
+        scroll.addView(root);
+
+        TextView desc = new TextView(this);
+        desc.setText("啟用後，whyllm 會由雲端強模型擔任「大腦」（多輪 ReAct 自主規劃、寫網站、讀報錯自修），手機本地負責「手腳」（無障礙＋Termux＋Shizuku）。關閉即可秒切回本機離線模型！");
+        desc.setTextColor(Color.parseColor("#4B5563"));
+        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        desc.setLineSpacing(dpF(2.5f), 1f);
+        desc.setPadding(0, 0, 0, dp(12));
+        root.addView(desc);
+
+        // 1. 啟用開關列
+        LinearLayout toggleRow = new LinearLayout(this);
+        toggleRow.setOrientation(LinearLayout.HORIZONTAL);
+        toggleRow.setPadding(0, 0, 0, dp(10));
+
+        TextView enablePill = new TextView(this);
+        enablePill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        enablePill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        enablePill.setPadding(dp(12), dp(8), dp(12), dp(8));
+        Runnable syncEnableUi = () -> {
+            enablePill.setText(enabledState[0] ? "☁️ 雲端大腦：已開啟" : "☁️ 雲端大腦：未啟用（點此開啟）");
+            enablePill.setTextColor(Color.parseColor(enabledState[0] ? "#FFFFFF" : "#374151"));
+            GradientDrawable b = new GradientDrawable();
+            b.setColor(Color.parseColor(enabledState[0] ? "#2563EB" : "#E5E7EB"));
+            b.setCornerRadius(dp(10));
+            enablePill.setBackground(b);
+        };
+        syncEnableUi.run();
+        enablePill.setOnClickListener(v -> {
+            enabledState[0] = !enabledState[0];
+            syncEnableUi.run();
+        });
+        toggleRow.addView(enablePill);
+
+        TextView visPill = new TextView(this);
+        visPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        visPill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        visPill.setPadding(dp(10), dp(8), dp(10), dp(8));
+        Runnable syncVisUi = () -> {
+            visPill.setText(visionState[0] ? "👁 傳截圖：開" : "📝 純文字UI樹");
+            visPill.setTextColor(Color.parseColor(visionState[0] ? "#047857" : "#4B5563"));
+            GradientDrawable b = new GradientDrawable();
+            b.setColor(Color.parseColor(visionState[0] ? "#D1FAE5" : "#F3F4F6"));
+            b.setCornerRadius(dp(10));
+            visPill.setBackground(b);
+        };
+        syncVisUi.run();
+        visPill.setOnClickListener(v -> {
+            visionState[0] = !visionState[0];
+            syncVisUi.run();
+        });
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vlp.leftMargin = dp(8);
+        toggleRow.addView(visPill, vlp);
+        root.addView(toggleRow);
+
+        // 2. 快速預設供應商晶片
+        TextView preLbl = new TextView(this);
+        preLbl.setText("一鍵填入常用供應商（或自行貼上 Sub2API / 任意相容網址）");
+        preLbl.setTextColor(Color.parseColor("#6B7280"));
+        preLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        preLbl.setPadding(0, dp(2), 0, dp(6));
+        root.addView(preLbl);
+
+        android.widget.HorizontalScrollView presetScroll = new android.widget.HorizontalScrollView(this);
+        presetScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout presetRow = new LinearLayout(this);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        presetScroll.addView(presetRow);
+        root.addView(presetScroll);
+
+        // 3. 三個輸入欄：Base URL / API Key / Model
+        EditText urlEdit = makeStyledDialogInput("https://api.openai.com/v1", cur.baseUrl);
+        EditText keyEdit = makeStyledDialogInput("sk-...", cur.apiKey);
+        keyEdit.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        EditText modelEdit = makeStyledDialogInput("例如 gpt-4o / gemini-2.5-flash / deepseek-chat", cur.model);
+
+        String[][] presets = {
+            {"OpenAI", "https://api.openai.com/v1", "gpt-4o", "1"},
+            {"Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash", "1"},
+            {"DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat", "0"},
+            {"OpenRouter", "https://openrouter.ai/api/v1", "google/gemini-2.5-flash", "1"},
+            {"矽基流動", "https://api.siliconflow.cn/v1", "Qwen/Qwen2.5-VL-72B-Instruct", "1"},
+            {"阿里百煉", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-vl-max", "1"}
+        };
+        for (int i = 0; i < presets.length; i++) {
+            final String[] p = presets[i];
+            TextView chip = new TextView(this);
+            chip.setText(p[0]);
+            chip.setTextColor(Color.parseColor("#1D4ED8"));
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            chip.setPadding(dp(10), dp(5), dp(10), dp(5));
+            GradientDrawable cbg = new GradientDrawable();
+            cbg.setColor(Color.parseColor("#EFF6FF"));
+            cbg.setCornerRadius(dp(12));
+            chip.setBackground(cbg);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) clp.leftMargin = dp(6);
+            chip.setOnClickListener(v -> {
+                urlEdit.setText(p[1]);
+                modelEdit.setText(p[2]);
+                visionState[0] = "1".equals(p[3]);
+                syncVisUi.run();
+                enabledState[0] = true;
+                syncEnableUi.run();
+            });
+            presetRow.addView(chip, clp);
+        }
+
+        root.addView(makeFieldLabel("API Base URL（自動相容帶或不帶 /v1）"));
+        root.addView(urlEdit);
+        root.addView(makeFieldLabel("API Key（Bearer Token，可選）"));
+        root.addView(keyEdit);
+        root.addView(makeFieldLabel("模型名稱（Model ID）"));
+        root.addView(modelEdit);
+
+        TextView statusTv = new TextView(this);
+        statusTv.setTextColor(Color.parseColor("#4B5563"));
+        statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        statusTv.setPadding(0, dp(8), 0, dp(4));
+        root.addView(statusTv);
+
+        // 4. 測試連線 & 抓模型按鈕
+        TextView testBtn = new TextView(this);
+        testBtn.setText("🔍 測試連線並讀取可用模型列表");
+        testBtn.setTextColor(Color.parseColor("#1D4ED8"));
+        testBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        testBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        testBtn.setGravity(Gravity.CENTER);
+        testBtn.setPadding(dp(12), dp(9), dp(12), dp(9));
+        GradientDrawable tbg = new GradientDrawable();
+        tbg.setColor(Color.parseColor("#EFF6FF"));
+        tbg.setCornerRadius(dp(10));
+        tbg.setStroke(dp(1), Color.parseColor("#BFDBFE"));
+        testBtn.setBackground(tbg);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = dp(6);
+        testBtn.setOnClickListener(v -> {
+            CloudApiEngine.Config probe = new CloudApiEngine.Config(
+                true, urlEdit.getText().toString(), keyEdit.getText().toString(),
+                modelEdit.getText().toString().trim().isEmpty() ? "gpt-4o" : modelEdit.getText().toString(),
+                visionState[0]
+            );
+            statusTv.setText("⏳ 正在測試 " + CloudApiEngine.resolveModelsUrl(probe.baseUrl) + " …");
+            statusTv.setTextColor(Color.parseColor("#2563EB"));
+            new Thread(() -> {
+                try {
+                    List<String> models = CloudApiEngine.testAndFetchModels(probe);
+                    runOnUiThread(() -> {
+                        if (models.isEmpty()) {
+                            statusTv.setText("✅ 連線成功！（遠端未回傳模型列表，請手動填寫 Model ID）");
+                            statusTv.setTextColor(Color.parseColor("#047857"));
+                        } else {
+                            statusTv.setText("✅ 連線成功！抓到 " + models.size() + " 個可用模型（已彈出選擇清單）");
+                            statusTv.setTextColor(Color.parseColor("#047857"));
+                            String[] arr = models.toArray(new String[0]);
+                            new android.app.AlertDialog.Builder(MainActivity.this)
+                                .setTitle("選擇雲端模型（" + arr.length + "）")
+                                .setItems(arr, (d2, which) -> modelEdit.setText(arr[which]))
+                                .show();
+                        }
+                    });
+                } catch (Throwable err) {
+                    runOnUiThread(() -> {
+                        statusTv.setText("❌ " + err.getMessage());
+                        statusTv.setTextColor(Color.parseColor("#DC2626"));
+                    });
+                }
+            }).start();
+        });
+        root.addView(testBtn, tlp);
+
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("☁️ 雲端大腦 API 設定（OpenAI 通用）")
+            .setView(scroll)
+            .setPositiveButton("儲存並套用", (d, w) -> {
+                CloudApiEngine.Config next = new CloudApiEngine.Config(
+                    enabledState[0],
+                    urlEdit.getText().toString(),
+                    keyEdit.getText().toString(),
+                    modelEdit.getText().toString(),
+                    visionState[0]
+                );
+                if (next.enabled && (next.baseUrl.isEmpty() || next.model.isEmpty())) {
+                    Toast.makeText(this, "請先填寫 Base URL 與模型名稱才能啟用雲端大腦", Toast.LENGTH_LONG).show();
+                    next.enabled = false;
+                }
+                cloudApiConfig = next;
+                CloudApiEngine.saveConfig(this, next);
+                refreshActiveModelHeader();
+                Toast.makeText(this, next.isReady()
+                    ? ("☁️ 已啟用雲端大腦：" + next.model + "（通用 ReAct 工具模式）")
+                    : "已關閉雲端大腦，切回本機離線模型", Toast.LENGTH_LONG).show();
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private TextView makeFieldLabel(String title) {
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextColor(Color.parseColor("#374151"));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        tv.setPadding(0, dp(10), 0, dp(4));
+        return tv;
+    }
+
+    private EditText makeStyledDialogInput(String hint, String val) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setText(val != null ? val : "");
+        et.setTextColor(Color.parseColor("#111827"));
+        et.setHintTextColor(Color.parseColor("#9CA3AF"));
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        et.setSingleLine(true);
+        et.setPadding(dp(11), dp(9), dp(11), dp(9));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#F9FAFB"));
+        bg.setCornerRadius(dp(9));
+        bg.setStroke(dp(1), Color.parseColor("#D1D5DB"));
+        et.setBackground(bg);
+        return et;
     }
 
     /**

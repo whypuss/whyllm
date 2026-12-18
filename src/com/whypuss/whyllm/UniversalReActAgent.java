@@ -1,0 +1,686 @@
+package com.whypuss.whyllm;
+
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Environment;
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 通用多輪 ReAct 智慧手機＋終端 Agent（由 OpenAI 相容雲端大腦驅動，零特例寫死）：
+ *   - 每一輪「思考 → 呼叫一個原子工具 → 取得真實畫面／終端輸出／報錯 → 自主修正 → 直到完成」
+ *   - 支援在 Termux 用 Base64 安全寫入完整多行網站／程式碼並啟動伺服器、在 Chrome 打開預覽
+ *   - 支援透過 Shizuku ADB Shell (uid=2000) 直接跑系統指令並讀回真實 stdout/stderr
+ *   - 支援視覺看圖＋無障礙座標樹操控任意 Android App（含滑動、點擊文字、長按、輸入、返回、多 App 切換）
+ */
+public class UniversalReActAgent {
+
+    public interface ProgressListener {
+        void onProgress(String liveText);
+    }
+
+    public static class RunResult {
+        public final String finalReply;
+        public final int stepsUsed;
+        public final boolean succeeded;
+
+        public RunResult(String finalReply, int stepsUsed, boolean succeeded) {
+            this.finalReply = finalReply;
+            this.stepsUsed = stepsUsed;
+            this.succeeded = succeeded;
+        }
+    }
+
+    private static final int MAX_TURNS = 14;
+
+    private static String buildSystemPrompt(boolean hasAccessibility, boolean hasShizuku, boolean hasVision) {
+        return "你是 whyllm 通用高智能手機與終端 Agent，正在直接控制使用者的 Android 手機完成任務。\n"
+            + "目前手機能力狀態：無障礙控制=" + (hasAccessibility ? "已開啟" : "未開啟")
+            + " · Shizuku ADB Shell=" + (hasShizuku ? "已授權(uid=2000)" : "未連線")
+            + " · 視覺看圖=" + (hasVision ? "開啟" : "純文字UI樹") + "。\n\n"
+            + "【核心原則】\n"
+            + "1. 你必須像真正自主的工程師與手機助理一樣自己規劃步驟：遇到廣告彈窗自己關、看到報錯自己修、不在主頁自己切回主頁。\n"
+            + "2. 每輪回覆請先簡短思考（1～2 句繁體中文），然後嚴格輸出「唯一一個」工具呼叫：\n"
+            + "   <tool_call>{\"tool\":\"工具名\", ...}</tool_call>\n"
+            + "3. 禁止憑空捏造沒看到的價格、結果或檔案狀態；必須等工具回傳真實觀察結果再做下一步。\n"
+            + "4. 任務全部完成時，必須呼叫 done 工具向使用者清楚總結成果。\n\n"
+            + "【可用原子工具清單】\n"
+            + "- termux_write_file: {\"tool\":\"termux_write_file\",\"path\":\"~/mysite/index.html\",\"content\":\"完整多行程式碼\"}\n"
+            + "  → 在 Termux 內以 Base64 安全建立並寫入任意完整多行檔案（寫個人網站/HTML/CSS/JS/Python 時必用，絕不亂碼或斷行！）。\n"
+            + "- termux_run: {\"tool\":\"termux_run\",\"cmd\":\"cd ~/mysite && python3 -m http.server 8080 >/dev/null 2>&1 &\"}\n"
+            + "  → 打開 Termux 並自動貼上執行單行終端指令（適合啟動伺服器、查系統資訊、跑腳本）。\n"
+            + "- shell: {\"tool\":\"shell\",\"cmd\":\"...\"}\n"
+            + "  → 執行 Android Shell 指令並立即回傳真實 stdout/stderr（已授權 Shizuku 時為 ADB uid=2000 權限）。\n"
+            + "- write_local_file: {\"tool\":\"write_local_file\",\"filename\":\"site.html\",\"content\":\"...\"}\n"
+            + "  → 直接寫檔到手機 Download/whyllm/ 資料夾。\n"
+            + "- open_app: {\"tool\":\"open_app\",\"name\":\"淘寶\"}\n"
+            + "  → 打開手機上任意已安裝 App（中英文名或包名皆可）。\n"
+            + "- open_url: {\"tool\":\"open_url\",\"url\":\"http://127.0.0.1:8080\"}\n"
+            + "  → 用 Chrome 打開指定網址（例如預覽剛寫好的本地網站，或開啟 Google 圖片搜尋）。\n"
+            + "- observe_screen: {\"tool\":\"observe_screen\"}\n"
+            + "  → 取得目前手機螢幕截圖、前景包名、可點擊元件座標(0~1000)與畫面文字。\n"
+            + "- tap: {\"tool\":\"tap\",\"x\":500,\"y\":300}\n"
+            + "  → 點擊螢幕座標（0~1000 歸一化座標）。\n"
+            + "- long_press: {\"tool\":\"long_press\",\"x\":500,\"y\":360}\n"
+            + "  → 長按螢幕座標（例如在 Chrome 長按圖片叫出下載選單）。\n"
+            + "- click_text: {\"tool\":\"click_text\",\"text\":\"下載圖片\"}\n"
+            + "  → 精準點擊畫面上包含該文字的真實按鈕（比盲猜座標更準！）。\n"
+            + "- input_text: {\"tool\":\"input_text\",\"x\":500,\"y\":130,\"text\":\"拖把\",\"enter\":true}\n"
+            + "  → 點擊輸入框並填入文字（可選 enter:true 自動送出搜尋）。\n"
+            + "- scroll: {\"tool\":\"scroll\",\"direction\":\"down|up|left|right\"}\n"
+            + "  → 滑動螢幕翻頁或橫滑切換圖片。\n"
+            + "- swipe: {\"tool\":\"swipe\",\"x1\":860,\"y1\":360,\"x2\":140,\"y2\":360}\n"
+            + "  → 自訂起終點座標（0~1000）精準滑動。\n"
+            + "- back: {\"tool\":\"back\"}  /  home: {\"tool\":\"home\"}  /  wait: {\"tool\":\"wait\",\"ms\":1500}\n"
+            + "- web_search: {\"tool\":\"web_search\",\"query\":\"關鍵字\"}\n"
+            + "  → 即時上網查詢新聞／美食／百科資訊。\n"
+            + "- done: {\"tool\":\"done\",\"summary\":\"給使用者的完整繁體中文總結\"}\n\n"
+            + "【實用技巧】\n"
+            + "- 寫個人網站時：1) 用 termux_write_file 寫一份美觀、響應式、內嵌現代 CSS 的完整 index.html；2) 用 termux_run 啟動 python3 -m http.server 8080（若無 python3 可備援 busybox httpd 或改寫檔到 Download）；3) 用 open_url 打開 http://127.0.0.1:8080 讓使用者直接在手機瀏覽器看到成品！\n"
+            + "- 操作購物／社群 App 時：若打開不是主頁，點左下角首頁或按 back；遇廣告彈窗優先點關閉／✕或按 back。";
+    }
+
+    /** 判斷一句話是否需要啟動通用 ReAct 工具閉環（操控手機／Termux／Shizuku／寫網站執行／搜圖／比價／上網查）。 */
+    public static boolean needsAgentTools(String text) {
+        if (text == null) return false;
+        String low = text.toLowerCase(Locale.US);
+        return low.contains("打開") || low.contains("打开") || low.contains("開啟") || low.contains("开启")
+            || low.contains("termux") || low.contains("shizuku") || low.contains("shell") || low.contains("終端") || low.contains("终端")
+            || low.contains("操控") || low.contains("操作") || low.contains("控制") || low.contains("指令") || low.contains("命令")
+            || low.contains("下載") || low.contains("下载") || low.contains("保存") || low.contains("截圖") || low.contains("截图")
+            || low.contains("幫我") || low.contains("帮我") || low.contains("幫手")
+            || low.contains("對比") || low.contains("对比") || low.contains("比價") || low.contains("比价") || low.contains("最便宜")
+            || low.contains("刷") || low.contains("蒐集") || low.contains("收集") || low.contains("總結") || low.contains("总结")
+            || low.contains("搜尋") || low.contains("搜索") || low.contains("網上") || low.contains("网上")
+            || low.contains("淘寶") || low.contains("淘宝") || low.contains("拼多多") || low.contains("小紅書") || low.contains("小红书")
+            || low.contains("threads") || low.contains("chrome") || low.contains("抖音") || low.contains("京東") || low.contains("京东")
+            || low.contains("寫個") || low.contains("写个") || low.contains("建立") || low.contains("網站") || low.contains("网站");
+    }
+
+    public static RunResult run(
+        Context ctx,
+        CloudApiEngine.Config cloudCfg,
+        String userTask,
+        boolean[] userStopped,
+        boolean[] userPaused,
+        String[] pendingSteer,
+        ProgressListener listener
+    ) {
+        StringBuilder trace = new StringBuilder();
+        WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
+        boolean hasA11y = (svc != null);
+        boolean hasShizuku = ShizukuBridge.isReady();
+
+        if (svc != null) {
+            svc.showHud("☁️ 雲端大腦規劃中", new AgentFloatingHud.HudListener() {
+                @Override public void onStopRequested() {
+                    userStopped[0] = true;
+                    userPaused[0] = false;
+                    CloudApiEngine.cancelActive();
+                }
+                @Override public void onSteerMessage(String msg) { pendingSteer[0] = msg; }
+                @Override public void onFinishBurstNow() {}
+                @Override public void onTogglePause(boolean p) { userPaused[0] = p; }
+            });
+        }
+
+        try {
+            JSONArray messages = new JSONArray();
+            JSONObject sysMsg = new JSONObject();
+            sysMsg.put("role", "system");
+            sysMsg.put("content", buildSystemPrompt(hasA11y, hasShizuku, cloudCfg.visionEnabled));
+            messages.put(sysMsg);
+
+            JSONObject initUser = new JSONObject();
+            initUser.put("role", "user");
+            initUser.put("content", "使用者任務：" + userTask + "\n請開始規劃並呼叫第一個工具。");
+            messages.put(initUser);
+
+            String finalSummary = "";
+            boolean doneCalled = false;
+            int step = 0;
+            final String teacherEpId = RlDatasetRecorder.newEpisodeId();
+            final java.util.List<RlDatasetRecorder.StepSample> teacherSamples = new java.util.ArrayList<>();
+            final java.util.List<String> recipeSteps = new java.util.ArrayList<>();
+            String primaryPkg = "";
+            String lastObsPrompt = "任務：" + userTask;
+            WhyLLMAccessibilityService.ScreenFrame lastObsFrame = null;
+
+            for (step = 1; step <= MAX_TURNS && !userStopped[0]; step++) {
+                while (userPaused[0] && !userStopped[0]) {
+                    try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+                }
+                if (userStopped[0]) break;
+
+                WhyLLMAccessibilityService curSvc = WhyLLMAccessibilityService.getInstance();
+                if (curSvc != null) {
+                    curSvc.updateHud("☁️ 步驟 " + step + "/" + MAX_TURNS + " · 思考中",
+                        "雲端大腦 (" + cloudCfg.model + ") 規劃下一步…",
+                        AgentFloatingHud.Mood.THINKING, true);
+                }
+
+                // 僅保留最新一輪截圖（舊輪截圖轉成純文字，避免多輪累積多張圖片拖慢請求與浪費 Token）
+                stripOldImagesExceptLast(messages);
+
+                String raw = CloudApiEngine.chat(cloudCfg, messages, 1800, 0.2f, false, null).trim();
+                if (userStopped[0]) break;
+                if (raw.isEmpty()) {
+                    String err = CloudApiEngine.getLastError();
+                    trace.append("\n⚠️ 步驟 ").append(step).append(" 雲端請求失敗：").append(err);
+                    break;
+                }
+
+                JSONObject asstMsg = new JSONObject();
+                asstMsg.put("role", "assistant");
+                asstMsg.put("content", raw);
+                messages.put(asstMsg);
+
+                JSONObject call = parseToolCallJson(raw);
+                if (call == null) {
+                    // 模型沒呼叫工具、直接回文字答案 → 視為完成！
+                    finalSummary = raw;
+                    doneCalled = true;
+                    break;
+                }
+
+                String tool = call.optString("tool", "").trim().toLowerCase(Locale.US);
+                String thought = extractThoughtText(raw);
+                if (!thought.isEmpty()) {
+                    trace.append("\n🧠 步驟 ").append(step).append("：").append(thought);
+                }
+
+                if ("done".equals(tool)) {
+                    finalSummary = call.optString("summary", call.optString("text", "任務已完成")).trim();
+                    doneCalled = true;
+                    break;
+                }
+
+                if (curSvc != null) {
+                    curSvc.updateHud("☁️ 步驟 " + step + "：" + tool,
+                        summarizeToolCall(tool, call),
+                        AgentFloatingHud.Mood.ACTING, false);
+                }
+                trace.append("\n🔧 執行 `").append(tool).append("`：").append(summarizeToolCall(tool, call));
+                emitProgress(listener, trace.toString().trim());
+
+                // 🎓 教師蒸餾紀錄：把「操作前畫面 + 觀察 + 雲端老師的黃金決策」收進訓練集，持續教導本地模型！
+                String stepDesc = recipeSteps.size() + 1 + ". " + tool + "(" + summarizeToolCall(tool, call) + ")";
+                recipeSteps.add(stepDesc);
+                String imgRel = (lastObsFrame != null)
+                    ? RlDatasetRecorder.saveStepImage(ctx, teacherEpId, step, lastObsFrame)
+                    : "";
+                teacherSamples.add(new RlDatasetRecorder.StepSample(
+                    step, imgRel, lastObsPrompt, raw,
+                    tool + "(" + summarizeToolCall(tool, call) + ")",
+                    50.0, false, true
+                ));
+
+                // 執行原子工具並取得真實觀察結果（含必要截圖）
+                ToolExecOutcome outcome = executeAtomicTool(ctx, tool, call, userStopped);
+                if (userStopped[0]) break;
+
+                // 追蹤本次教學涵蓋的主要目標 App 包名（寫入對應 App 的 SKILL.md）
+                if ("termux_write_file".equals(tool) || "termux_run".equals(tool)) {
+                    if (primaryPkg.isEmpty()) primaryPkg = TermuxController.PKG_TERMUX;
+                } else if (curSvc != null) {
+                    String fg = curSvc.getCurrentPackageName();
+                    if (fg != null && !fg.isEmpty() && !"unknown".equals(fg)
+                        && !AgentMemoryManager.isSystemPackage(fg) && !fg.equals(ctx.getPackageName())) {
+                        primaryPkg = fg;
+                    }
+                }
+                lastObsFrame = outcome.frame;
+                lastObsPrompt = "任務：" + userTask + "\n上一步：" + stepDesc + "\n觀察："
+                    + (outcome.observation.length() > 400 ? outcome.observation.substring(0, 400) : outcome.observation);
+
+                // 注入主人中途「插話」糾偏
+                String steer = pendingSteer[0];
+                pendingSteer[0] = null;
+                String obsText = "【工具 `" + tool + "` 執行結果】\n" + outcome.observation;
+                if (steer != null && !steer.isEmpty()) {
+                    obsText += "\n\n【使用者剛剛插話指揮（最高優先權！）】：" + steer;
+                    trace.append("\n💬 主人插話：").append(steer);
+                }
+
+                JSONObject obsMsg = CloudApiEngine.makeUserMessage(obsText, outcome.frame, cloudCfg.visionEnabled);
+                messages.put(obsMsg);
+            }
+
+            if (userStopped[0]) {
+                trace.append("\n⏹ [使用者已手動停止任務]");
+            }
+
+            // 🎓 路線 C 核心閉環：線上老師（雲端大模型）完成任務後，自動雙軌教導本地學生！
+            //   1) 即時寫入 SKILL.md（切回本地離線模型立刻讀得到完整成功步驟！）
+            //   2) 寫入黃金 SFT 教學軌跡（累積後在 ⋮ → 匯出 RL 訓練資料集 即可微調本地模型權重！）
+            String teachNote = "";
+            if (doneCalled && !recipeSteps.isEmpty() && !userStopped[0]) {
+                try {
+                    String skPkg = primaryPkg.isEmpty() ? "global" : primaryPkg;
+                    String rawTitle = userTask.split("[，,。！？!?\\n]")[0].trim();
+                    if (rawTitle.length() > 14) rawTitle = rawTitle.substring(0, 14);
+                    if (rawTitle.isEmpty()) rawTitle = "雲端示範技能";
+                    AgentMemoryManager.SkillDoc taught = AgentMemoryManager.upsertSkill(
+                        ctx,
+                        skPkg,
+                        rawTitle,
+                        rawTitle + "," + skPkg,
+                        String.join("\n", recipeSteps),
+                        "由線上老師（" + cloudCfg.model + "）實戰驗證成功，本地離線時請嚴格依此步驟執行",
+                        true
+                    );
+                    RlDatasetRecorder.commitEpisode(
+                        ctx, teacherEpId, skPkg, userTask,
+                        "cloud_teacher:" + cloudCfg.model, true, teacherSamples
+                    );
+                    teachNote = "\n\n🎓 [線上老師已教會本地模型]：已將成功流程寫入技能「" + taught.name
+                        + "」(" + taught.id + ".md，離線立刻可用)，並收錄 " + teacherSamples.size()
+                        + " 筆黃金教學軌跡供本地模型微調！";
+                } catch (Throwable ignored) {}
+            }
+
+            StringBuilder out = new StringBuilder();
+            if (!finalSummary.isEmpty()) {
+                out.append(finalSummary).append(teachNote);
+                if (trace.length() > 0) {
+                    out.append("\n\n--- 執行軌跡（共 ").append(step).append(" 步 · ").append(cloudCfg.model).append("）---")
+                       .append(trace);
+                }
+            } else {
+                out.append(trace.length() > 0 ? trace.toString().trim() : "（雲端代理未回傳結果）");
+            }
+            return new RunResult(out.toString().trim(), step, doneCalled);
+        } catch (Throwable t) {
+            return new RunResult("雲端 ReAct 代理執行異常：" + t.getMessage() + "\n" + trace, 0, false);
+        } finally {
+            WhyLLMAccessibilityService endSvc = WhyLLMAccessibilityService.getInstance();
+            if (endSvc != null) endSvc.dismissHud();
+        }
+    }
+
+    private static class ToolExecOutcome {
+        final String observation;
+        final WhyLLMAccessibilityService.ScreenFrame frame;
+
+        ToolExecOutcome(String observation, WhyLLMAccessibilityService.ScreenFrame frame) {
+            this.observation = observation != null ? observation : "";
+            this.frame = frame;
+        }
+    }
+
+    private static ToolExecOutcome executeAtomicTool(
+        Context ctx, String tool, JSONObject call, boolean[] userStopped
+    ) {
+        WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
+        switch (tool) {
+            case "termux_write_file": {
+                String path = call.optString("path", "~/whyllm_out.txt").trim();
+                String content = call.optString("content", "");
+                if (path.isEmpty() || content.isEmpty()) {
+                    return new ToolExecOutcome("錯誤：path 與 content 不能為空。", null);
+                }
+                // 防路徑注入：僅允許正常檔名與 ~/ 路徑字元
+                String safePath = path.replaceAll("[^a-zA-Z0-9_./~\\-]", "");
+                if (safePath.isEmpty()) safePath = "~/index.html";
+                String b64 = Base64.encodeToString(content.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                String dirCmd = safePath.contains("/")
+                    ? ("mkdir -p \"$(dirname " + safePath + ")\" && ")
+                    : "";
+                String fullCmd = dirCmd + "printf '%s' '" + b64 + "' | base64 -d > " + safePath + " && ls -lh " + safePath;
+                String res = TermuxController.runInsideTermuxUi(ctx, svc, fullCmd, userStopped);
+                WhyLLMAccessibilityService.ScreenFrame f = (svc != null) ? svc.captureScreenRgb(360) : null;
+                return new ToolExecOutcome(
+                    "已送出 Base64 寫檔指令至 Termux（目標：" + safePath + "，大小 " + content.length() + " 字元）。\n狀態：" + res,
+                    f
+                );
+            }
+            case "termux_run": {
+                String cmd = call.optString("cmd", "").trim();
+                if (cmd.isEmpty()) return new ToolExecOutcome("錯誤：cmd 不能為空。", null);
+                if (ShizukuBridge.isDangerousCommand(cmd)) {
+                    return new ToolExecOutcome("已攔截高風險危險指令：" + cmd, null);
+                }
+                String res = TermuxController.runInsideTermuxUi(ctx, svc, cmd, userStopped);
+                String shizukuOut = "";
+                if (ShizukuBridge.isReady() && !cmd.contains("http.server") && !cmd.endsWith("&")) {
+                    ShizukuBridge.ExecResult sr = ShizukuBridge.execShell(cmd, 8000);
+                    if (!sr.combinedOutput().isEmpty()) {
+                        shizukuOut = "\n[Shizuku 同步輸出]\n" + sr.combinedOutput();
+                    }
+                }
+                WhyLLMAccessibilityService.ScreenFrame f = (svc != null) ? svc.captureScreenRgb(360) : null;
+                return new ToolExecOutcome(res + shizukuOut, f);
+            }
+            case "shell": {
+                String cmd = call.optString("cmd", "").trim();
+                if (cmd.isEmpty()) return new ToolExecOutcome("錯誤：cmd 不能為空。", null);
+                if (ShizukuBridge.isDangerousCommand(cmd)) {
+                    return new ToolExecOutcome("已攔截高風險危險指令：" + cmd, null);
+                }
+                if (ShizukuBridge.isReady()) {
+                    ShizukuBridge.ExecResult sr = ShizukuBridge.execShell(cmd, 15000);
+                    return new ToolExecOutcome(
+                        "Shizuku ADB Shell (exit=" + sr.exitCode + ", " + sr.elapsedMs + "ms):\n" + sr.combinedOutput(),
+                        null
+                    );
+                }
+                // 未授權 Shizuku 時走 App 本機沙盒 /system/bin/sh 備援（可讀系統資訊、網路、計算等）
+                String localOut = runLocalSandboxShell(cmd, 8000);
+                return new ToolExecOutcome(
+                    "本機沙盒 Shell（Shizuku 未連線，僅有一般 App 權限；若需完整 Linux 環境請改用 termux_run / termux_write_file）:\n" + localOut,
+                    null
+                );
+            }
+            case "write_local_file": {
+                String fname = call.optString("filename", "index.html").replaceAll("[^a-zA-Z0-9_.\\-]", "");
+                String content = call.optString("content", "");
+                if (fname.isEmpty()) fname = "index.html";
+                try {
+                    File base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    File dir = new File(base, "whyllm");
+                    if (!dir.exists()) dir.mkdirs();
+                    File target = new File(dir, fname);
+                    try (FileOutputStream fos = new FileOutputStream(target)) {
+                        fos.write(content.getBytes(StandardCharsets.UTF_8));
+                    }
+                    return new ToolExecOutcome("已成功寫入本機檔案：" + target.getAbsolutePath() + "（" + target.length() + " bytes）", null);
+                } catch (Throwable t) {
+                    try {
+                        File fallback = new File(ctx.getExternalFilesDir(null), fname);
+                        try (FileOutputStream fos = new FileOutputStream(fallback)) {
+                            fos.write(content.getBytes(StandardCharsets.UTF_8));
+                        }
+                        return new ToolExecOutcome("已寫入 App 專屬目錄：" + fallback.getAbsolutePath() + "（" + fallback.length() + " bytes）", null);
+                    } catch (Throwable t2) {
+                        return new ToolExecOutcome("寫檔失敗：" + t2.getMessage(), null);
+                    }
+                }
+            }
+            case "open_app": {
+                String name = call.optString("name", "").trim();
+                if (name.isEmpty()) return new ToolExecOutcome("錯誤：name 不能為空。", null);
+                PhoneTools.ToolResult tr = PhoneTools.executeToolCall(ctx, "open_app(\"" + name.replace("\"", "") + "\")");
+                sleepInterruptible(1600, userStopped);
+                return buildScreenObservation(svc, tr != null ? tr.reply : ("已嘗試啟動 " + name));
+            }
+            case "open_url": {
+                String url = call.optString("url", "").trim();
+                if (url.isEmpty()) return new ToolExecOutcome("錯誤：url 不能為空。", null);
+                try {
+                    Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                    i.setPackage("com.android.chrome");
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    if (i.resolveActivity(ctx.getPackageManager()) != null) {
+                        ctx.startActivity(i);
+                    } else {
+                        Intent fb = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                        fb.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        ctx.startActivity(fb);
+                    }
+                    sleepInterruptible(1800, userStopped);
+                    return buildScreenObservation(svc, "已用 Chrome 開啟網址：" + url);
+                } catch (Throwable t) {
+                    return new ToolExecOutcome("開啟網址失敗：" + t.getMessage(), null);
+                }
+            }
+            case "observe_screen": {
+                return buildScreenObservation(svc, "最新螢幕觀測：");
+            }
+            case "tap": {
+                if (svc == null) return new ToolExecOutcome("失敗：無障礙控制未開啟。", null);
+                int x = clampCoord(call.optInt("x", 500));
+                int y = clampCoord(call.optInt("y", 500));
+                boolean ok = svc.performTapXY(x, y);
+                sleepInterruptible(1000, userStopped);
+                return buildScreenObservation(svc, (ok ? "已點擊" : "點擊失敗") + " (" + x + "," + y + ")");
+            }
+            case "long_press": {
+                if (svc == null) return new ToolExecOutcome("失敗：無障礙控制未開啟。", null);
+                int x = clampCoord(call.optInt("x", 500));
+                int y = clampCoord(call.optInt("y", 500));
+                boolean ok = svc.performLongPressXY(x, y);
+                sleepInterruptible(800, userStopped);
+                return buildScreenObservation(svc, (ok ? "已長按" : "長按失敗") + " (" + x + "," + y + ")");
+            }
+            case "click_text": {
+                if (svc == null) return new ToolExecOutcome("失敗：無障礙控制未開啟。", null);
+                String target = call.optString("text", "").trim();
+                if (target.isEmpty()) return new ToolExecOutcome("錯誤：text 不能為空。", null);
+                String hit = svc.clickButtonExactOrContainingAny(target);
+                sleepInterruptible(900, userStopped);
+                return buildScreenObservation(svc, hit != null ? ("已精準點擊按鈕「" + hit + "」") : ("畫面上找不到按鈕「" + target + "」"));
+            }
+            case "input_text": {
+                if (svc == null) return new ToolExecOutcome("失敗：無障礙控制未開啟。", null);
+                int x = clampCoord(call.optInt("x", 500));
+                int y = clampCoord(call.optInt("y", 140));
+                String txt = call.optString("text", "");
+                boolean enter = call.optBoolean("enter", true);
+                boolean ok = svc.performInputXY(x, y, txt);
+                if (ok && enter) {
+                    sleepInterruptible(400, userStopped);
+                    String btn = svc.clickButtonExactOrContainingAny("搜索", "搜尋", "Search", "發送", "发送", "送出");
+                    if (btn == null && ShizukuBridge.isReady()) {
+                        ShizukuBridge.execShell("input keyevent 66", 3000);
+                    }
+                }
+                sleepInterruptible(1200, userStopped);
+                return buildScreenObservation(svc, (ok ? ("已輸入「" + txt + "」") : "輸入失敗（該元件可能非標準 EditText，若為 Termux 請改用 termux_run / termux_write_file）"));
+            }
+            case "scroll": {
+                if (svc == null) return new ToolExecOutcome("失敗：無障礙控制未開啟。", null);
+                String dir = call.optString("direction", "down");
+                svc.performScroll(dir);
+                sleepInterruptible(1000, userStopped);
+                return buildScreenObservation(svc, "已向 " + dir + " 滑動一頁");
+            }
+            case "swipe": {
+                if (svc == null) return new ToolExecOutcome("失敗：無障礙控制未開啟。", null);
+                int x1 = clampCoord(call.optInt("x1", 800));
+                int y1 = clampCoord(call.optInt("y1", 500));
+                int x2 = clampCoord(call.optInt("x2", 200));
+                int y2 = clampCoord(call.optInt("y2", 500));
+                svc.performSwipeXY(x1, y1, x2, y2, 340);
+                sleepInterruptible(900, userStopped);
+                return buildScreenObservation(svc, "已滑動 (" + x1 + "," + y1 + ")→(" + x2 + "," + y2 + ")");
+            }
+            case "back": {
+                if (svc == null) return new ToolExecOutcome("失敗：無障礙控制未開啟。", null);
+                svc.performBack();
+                sleepInterruptible(800, userStopped);
+                return buildScreenObservation(svc, "已按返回鍵");
+            }
+            case "home": {
+                if (svc == null) return new ToolExecOutcome("失敗：無障礙控制未開啟。", null);
+                svc.performHome();
+                sleepInterruptible(800, userStopped);
+                return buildScreenObservation(svc, "已回到主畫面");
+            }
+            case "wait": {
+                int ms = Math.max(200, Math.min(5000, call.optInt("ms", 1200)));
+                sleepInterruptible(ms, userStopped);
+                return buildScreenObservation(svc, "已等待 " + ms + "ms");
+            }
+            case "web_search": {
+                String q = call.optString("query", "").trim();
+                if (q.isEmpty()) return new ToolExecOutcome("錯誤：query 不能為空。", null);
+                KnowledgeTools.ToolHit hit = KnowledgeTools.runTool("news", q);
+                if (hit == null || hit.contextText.isEmpty()) {
+                    hit = KnowledgeTools.runTool("wiki", q);
+                }
+                return new ToolExecOutcome(
+                    (hit != null && !hit.contextText.isEmpty()) ? hit.contextText : ("網路查詢無結果：" + q),
+                    null
+                );
+            }
+            default:
+                return new ToolExecOutcome("未知工具名 `" + tool + "`，請使用系統提示詞中的有效工具名。", null);
+        }
+    }
+
+    private static ToolExecOutcome buildScreenObservation(WhyLLMAccessibilityService svc, String prefix) {
+        if (svc == null) {
+            return new ToolExecOutcome(prefix + "\n（無障礙未開啟，無法觀測螢幕畫面）", null);
+        }
+        String pkg = svc.getCurrentPackageName();
+        String hints = svc.dumpCompactUiHints(22);
+        List<String> snippets = svc.dumpVisibleFeedSnippets(14, 900);
+        String toast = svc.consumeRecentToast(5000);
+        WhyLLMAccessibilityService.ScreenFrame frame = svc.captureScreenRgb(360);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(prefix).append("\n");
+        sb.append("前景 App 包名：").append(pkg).append("\n");
+        if (toast != null && !toast.isEmpty()) {
+            sb.append("系統 Toast 提示：").append(toast).append("\n");
+        }
+        if (hints != null && !hints.isEmpty()) {
+            sb.append("畫面可點擊元件(0~1000)：\n").append(hints).append("\n");
+        }
+        if (snippets != null && !snippets.isEmpty()) {
+            sb.append("畫面可見文字：\n");
+            for (int i = 0; i < Math.min(14, snippets.size()); i++) {
+                sb.append("- ").append(snippets.get(i)).append("\n");
+            }
+        }
+        return new ToolExecOutcome(sb.toString().trim(), frame);
+    }
+
+    private static JSONObject parseToolCallJson(String raw) {
+        if (raw == null) return null;
+        // 1. 優先抽 <tool_call>...</tool_call>
+        Matcher m = Pattern.compile("<tool_call>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_call>", Pattern.CASE_INSENSITIVE).matcher(raw);
+        if (m.find()) {
+            try { return new JSONObject(m.group(1).trim()); } catch (Throwable ignored) {}
+        }
+        // 2. 備援：抽 ```json ... ``` 內含 "tool" 鍵的 JSON
+        Matcher m2 = Pattern.compile("```(?:json)?\\s*(\\{[\\s\\S]*?\\})\\s*```", Pattern.CASE_INSENSITIVE).matcher(raw);
+        if (m2.find()) {
+            try {
+                JSONObject o = new JSONObject(m2.group(1).trim());
+                if (o.has("tool")) return o;
+            } catch (Throwable ignored) {}
+        }
+        // 3. 最後備援：直接找含 "tool" 的最外層 JSON
+        int idx = raw.indexOf("{\"tool\"");
+        if (idx < 0) idx = raw.indexOf("{ \"tool\"");
+        if (idx >= 0) {
+            int end = raw.lastIndexOf('}');
+            if (end > idx) {
+                try { return new JSONObject(raw.substring(idx, end + 1)); } catch (Throwable ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private static String extractThoughtText(String raw) {
+        if (raw == null) return "";
+        int idx = raw.indexOf("<tool_call>");
+        if (idx < 0) idx = raw.indexOf("```");
+        String head = (idx > 0) ? raw.substring(0, idx) : "";
+        head = head.replaceAll("<[^>]+>", "").replaceAll("\\s+", " ").trim();
+        return head.length() > 120 ? head.substring(0, 120) + "…" : head;
+    }
+
+    private static String summarizeToolCall(String tool, JSONObject call) {
+        if ("termux_write_file".equals(tool)) {
+            return call.optString("path", "index.html") + "（" + call.optString("content", "").length() + " 字元）";
+        }
+        if ("termux_run".equals(tool) || "shell".equals(tool)) {
+            String c = call.optString("cmd", "");
+            return c.length() > 64 ? c.substring(0, 64) + "…" : c;
+        }
+        if ("open_app".equals(tool)) return call.optString("name", "");
+        if ("open_url".equals(tool)) return call.optString("url", "");
+        if ("click_text".equals(tool)) return "「" + call.optString("text", "") + "」";
+        if ("tap".equals(tool) || "long_press".equals(tool)) return "(" + call.optInt("x") + "," + call.optInt("y") + ")";
+        if ("input_text".equals(tool)) return "「" + call.optString("text", "") + "」";
+        if ("scroll".equals(tool)) return call.optString("direction", "down");
+        if ("web_search".equals(tool)) return call.optString("query", "");
+        return tool;
+    }
+
+    private static void stripOldImagesExceptLast(JSONArray messages) {
+        int lastImgIdx = -1;
+        for (int i = messages.length() - 1; i >= 0; i--) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m != null && m.opt("content") instanceof JSONArray) {
+                lastImgIdx = i;
+                break;
+            }
+        }
+        if (lastImgIdx <= 0) return;
+        for (int i = 0; i < lastImgIdx; i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m != null && m.opt("content") instanceof JSONArray) {
+                try {
+                    JSONArray arr = (JSONArray) m.opt("content");
+                    StringBuilder sb = new StringBuilder();
+                    for (int j = 0; j < arr.length(); j++) {
+                        JSONObject p = arr.optJSONObject(j);
+                        if (p != null && "text".equals(p.optString("type"))) {
+                            if (sb.length() > 0) sb.append("\n");
+                            sb.append(p.optString("text", ""));
+                        }
+                    }
+                    m.put("content", sb.toString());
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static String runLocalSandboxShell(String cmd, long timeoutMs) {
+        Process p = null;
+        try {
+            p = new ProcessBuilder("/system/bin/sh", "-c", cmd).redirectErrorStream(true).start();
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (sb.length() > 8000) { sb.append("\n…（輸出過長已截斷）"); break; }
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append(line);
+                }
+            }
+            p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+            return sb.length() > 0 ? sb.toString() : "（無輸出）";
+        } catch (Throwable t) {
+            return "執行失敗：" + t.getMessage();
+        } finally {
+            if (p != null) {
+                try { p.destroyForcibly(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static int clampCoord(int v) {
+        return Math.max(0, Math.min(1000, v));
+    }
+
+    private static void sleepInterruptible(int ms, boolean[] stopped) {
+        int ticks = Math.max(1, ms / 100);
+        for (int i = 0; i < ticks && (stopped == null || !stopped[0]); i++) {
+            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+        }
+    }
+
+    private static void emitProgress(ProgressListener l, String txt) {
+        if (l != null && txt != null && !txt.isEmpty()) {
+            try { l.onProgress(txt); } catch (Throwable ignored) {}
+        }
+    }
+}

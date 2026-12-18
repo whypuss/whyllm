@@ -86,6 +86,16 @@ public class ModelCatalog {
             false
         ),
         new Entry(
+            "qwen3_8b_local",
+            "Qwen3-8B 本地高智商編程/推理王（16GB RAM 推薦）",
+            "阿里通義 8B 旗艦開源模型（5.03 GB），寫網站、規劃指令與中文推理遠超 2B，適合 16GB RAM 手機純離線跑",
+            new String[]{"GGUF", "8B高智商", "寫程式強"},
+            "Qwen/Qwen3-8B-GGUF",
+            "Qwen3-8B-Q4_K_M.gguf",
+            5027784800L,
+            null, 0L, false
+        ),
+        new Entry(
             "ui_tars_15_7b",
             "豆包 UI-TARS-1.5-7B（官方 RL 強化學習版）",
             "豆包團隊跑過強化學習的最強 7B 控系統大腦（需 12~16GB RAM 手機），自動連視覺檔下載",
