@@ -217,6 +217,12 @@ public class MainActivity extends Activity {
             if (activeModeIndex < 0 || activeModeIndex >= Gemma3NativeEngine.MODE_NAMES.length) activeModeIndex = 0;
             buildUI();
             setupLightSystemBars();
+            ShizukuBridge.init((label, ready) -> {
+                if (ready) {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                        "⚡ Shizuku 已連線：" + label, Toast.LENGTH_SHORT).show());
+                }
+            });
             loadBundledTokenizer();
             AgentMemoryManager.migrateLegacyIfNeeded(this);
             loadChatHistoryFromDisk();
@@ -1380,6 +1386,17 @@ public class MainActivity extends Activity {
                 popup.dismiss();
                 WhyLLMAccessibilityService.openAccessibilitySettings(this);
                 Toast.makeText(this, "請在「已安裝的服務」中找到並開啟「whyllm 手機自動操作」", Toast.LENGTH_LONG).show();
+            }
+        ));
+        boolean szReady = ShizukuBridge.isReady();
+        card.addView(makePopupRow(
+            new GearIconDrawable(dpF(1.7f), Color.parseColor(szReady ? "#059669" : "#D97706")),
+            "Shizuku：" + (szReady ? "已授權（ADB Shell）" : (ShizukuBridge.isServiceRunning() ? "點此一鍵授權" : "未啟動（點此開啟）")),
+            false,
+            () -> {
+                popup.dismiss();
+                String msg = ShizukuBridge.requestPermissionOrOpenApp(this);
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
             }
         ));
         if (litertLoaded) {
@@ -3425,6 +3442,114 @@ public class MainActivity extends Activity {
                         saveChatHistoryToDisk();
                         if (targetSession == activeSession) {
                             placeholder[0].setText(finalText);
+                            placeholder[1].setText(finalMeta);
+                            placeholder[1].setVisibility(View.VISIBLE);
+                            scrollToBottom();
+                        }
+                    });
+                    return;
+                }
+
+                // 💻 Termux ＋ Shizuku 雙通道終端操控管線（1~3 秒秒級執行，告別對著黑底終端空等 43 秒！）
+                if (TermuxController.isTermuxOrShizukuTask(text)) {
+                    String lowT = text.toLowerCase();
+                    // 若純粹要求連線／授權 Shizuku
+                    if (lowT.contains("shizuku") && (lowT.contains("連") || lowT.contains("连") || lowT.contains("授權") || lowT.contains("授权") || lowT.contains("狀態") || lowT.contains("状态"))) {
+                        final String[] szMsg = new String[1];
+                        runOnUiThread(() -> szMsg[0] = ShizukuBridge.requestPermissionOrOpenApp(MainActivity.this));
+                        try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                        String reply = "⚡ Shizuku 狀態：" + ShizukuBridge.getStatusLabel() + "\n" + (szMsg[0] != null ? szMsg[0] : "");
+                        if (ShizukuBridge.isReady()) {
+                            ShizukuBridge.ExecResult ping = ShizukuBridge.execShell("id && getprop ro.product.model", 4000);
+                            if (ping.ok) {
+                                reply += "\n\n【ADB Shell 實測回傳（" + ping.elapsedMs + "ms）】\n" + ping.combinedOutput();
+                            }
+                        }
+                        final String fReply = reply.trim();
+                        final String fMeta = "Shizuku 橋接 · " + ShizukuBridge.getStatusLabel();
+                        runOnUiThread(() -> {
+                            targetSession.messages.add(new ChatMsg(false, fReply, fMeta));
+                            saveChatHistoryToDisk();
+                            if (targetSession == activeSession) {
+                                placeholder[0].setText(fReply);
+                                placeholder[1].setText(fMeta);
+                                placeholder[1].setVisibility(View.VISIBLE);
+                                scrollToBottom();
+                            }
+                        });
+                        return;
+                    }
+
+                    final boolean[] termStopped = {false};
+                    activeAgentStopRef = termStopped;
+                    StringBuilder tLog = new StringBuilder();
+
+                    // 1. 決定要執行的安全 Shell 指令（0ms 確定性解析 → 備援 1 秒純文字 LLM 生成，絕不靠看圖猜鍵盤！）
+                    String cmd = TermuxController.resolveDeterministicCommand(text);
+                    if (cmd == null || cmd.isEmpty()) {
+                        runOnUiThread(() -> {
+                            if (targetSession == activeSession) placeholder[0].setText("💻 正在生成終端指令…");
+                        });
+                        GenerationConfig cmdCfg = cfgCopy.copy();
+                        cmdCfg.nPredict = 96;
+                        cmdCfg.temperature = 0f;
+                        String gen = activeAgentInfer(TermuxController.SHELL_GEN_SYSTEM_PROMPT,
+                            "使用者需求：" + text + "\n請輸出單行安全指令（包在 <cmd>...</cmd> 內）：", null, cmdCfg, null).trim();
+                        String parsedCmd = extractXmlTag(gen, "cmd");
+                        if (parsedCmd != null && !parsedCmd.isEmpty()) {
+                            cmd = parsedCmd.replaceAll("[\\r\\n]+", " ").trim();
+                        }
+                    }
+
+                    if (cmd == null || cmd.isEmpty()) {
+                        cmd = "uname -a && getprop ro.product.model";
+                    }
+                    tLog.append("💻 執行指令：\n").append(cmd);
+
+                    // 2. 若使用者要求「打開 Termux 操控」，自動打開 Termux 並貼上＋換行執行（免設 allow-external-apps！）
+                    if (TermuxController.wantsTermuxUi(text) && !termStopped[0]) {
+                        WhyLLMAccessibilityService tSvc = WhyLLMAccessibilityService.getInstance();
+                        if (tSvc != null) {
+                            tSvc.showHud("💻 操控 Termux 中", new AgentFloatingHud.HudListener() {
+                                @Override public void onStopRequested() { termStopped[0] = true; }
+                                @Override public void onSteerMessage(String m) {}
+                                @Override public void onFinishBurstNow() {}
+                                @Override public void onTogglePause(boolean p) {}
+                            });
+                        }
+                        try {
+                            String uiRes = TermuxController.runInsideTermuxUi(MainActivity.this, tSvc, cmd, termStopped);
+                            tLog.append("\n\n【Termux 畫面操控】\n").append(uiRes);
+                        } finally {
+                            if (tSvc != null) tSvc.dismissHud();
+                        }
+                    }
+
+                    // 3. 若 Shizuku 已授權：同步以 ADB Shell (uid=2000) 直接拿回完整即時輸出！
+                    if (ShizukuBridge.isReady() && !termStopped[0]) {
+                        ShizukuBridge.ExecResult res = ShizukuBridge.execShell(cmd, 12000);
+                        tLog.append("\n\n【Shizuku ADB Shell 實時回傳（").append(res.elapsedMs).append("ms · exit=").append(res.exitCode).append("）】\n");
+                        String outStr = res.combinedOutput();
+                        tLog.append(outStr.isEmpty() ? "（指令已執行完成，無文字輸出）" : outStr);
+                    } else if (!termStopped[0]) {
+                        // 尚未授權 Shizuku 時：若查詢的是本機資訊，立即用系統公開 API 補上本機詳細資訊並引導一鍵授權 Shizuku
+                        if (lowT.contains("本機") || lowT.contains("本机") || lowT.contains("信息") || lowT.contains("資訊") || lowT.contains("配置")) {
+                            tLog.append("\n\n【本機基礎資訊（免 Shizuku 直讀）】\n")
+                                .append(TermuxController.readBasicDeviceInfoFallback(MainActivity.this));
+                        }
+                        tLog.append("\n\n💡 提示：目前 Shizuku 狀態為「").append(ShizukuBridge.getStatusLabel())
+                            .append("」。點右上角 ⋮ →「Shizuku」完成授權後，whyllm 即可直接用 ADB Shell (uid=2000) 執行任意系統指令並把完整輸出直接讀回對話框！");
+                    }
+
+                    double sec = (System.nanoTime() - t0) / 1e9;
+                    String finalAns = tLog.toString().trim();
+                    String finalMeta = String.format("💻 Termux / Shizuku 操控 · %.1f 秒 · %s", sec,
+                        ShizukuBridge.isReady() ? "Shizuku ADB" : "無障礙貼上");
+                    runOnUiThread(() -> {
+                        targetSession.messages.add(new ChatMsg(false, finalAns, finalMeta));
+                        saveChatHistoryToDisk();
+                        if (targetSession == activeSession) {
+                            placeholder[0].setText(finalAns);
                             placeholder[1].setText(finalMeta);
                             placeholder[1].setVisibility(View.VISIBLE);
                             scrollToBottom();

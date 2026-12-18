@@ -20,6 +20,7 @@ else
   LLAMA_BLD="$LLAMA_SRC/build-android-arm64"
 fi
 LITERT_DEPS="${LITERT_DEPS:-/Volumes/Lexar/MacOffload/cache/litert-deps}"
+SHIZUKU_DEPS="${SHIZUKU_DEPS:-/Volumes/Lexar/MacOffload/cache/shizuku-deps}"
 JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
 export PATH="$JAVA_HOME/bin:$BUILD_TOOLS:$PATH"
 
@@ -77,6 +78,10 @@ LITERT_JARS=(
   "$LITERT_DEPS/jars/kotlin-reflect-2.4.0.jar"
   "$LITERT_DEPS/jars/kotlinx-coroutines-core-jvm-1.11.0.jar"
   "$LITERT_DEPS/jars/kotlinx-coroutines-android-1.11.0.jar"
+  "$SHIZUKU_DEPS/extracted/api/classes.jar"
+  "$SHIZUKU_DEPS/extracted/provider/classes.jar"
+  "$SHIZUKU_DEPS/extracted/aidl/classes.jar"
+  "$SHIZUKU_DEPS/extracted/shared/classes.jar"
 )
 
 # litertlm-android 0.20.1 以 JDK 25 (major 69) 封裝；僅供 JDK 21 javac 讀取簽章用（d8 仍使用原版未修改 classes.jar）
@@ -102,6 +107,10 @@ LITERT_JAVAC_JARS=(
   "$LITERT_DEPS/jars/kotlin-reflect-2.4.0.jar"
   "$LITERT_DEPS/jars/kotlinx-coroutines-core-jvm-1.11.0.jar"
   "$LITERT_DEPS/jars/kotlinx-coroutines-android-1.11.0.jar"
+  "$SHIZUKU_DEPS/extracted/api/classes.jar"
+  "$SHIZUKU_DEPS/extracted/provider/classes.jar"
+  "$SHIZUKU_DEPS/extracted/aidl/classes.jar"
+  "$SHIZUKU_DEPS/extracted/shared/classes.jar"
 )
 LITERT_CP="$(IFS=:; echo "${LITERT_JAVAC_JARS[*]}")"
 
@@ -141,6 +150,8 @@ javac --release 11 -cp "$ANDROID_JAR:$LITERT_CP" -d "$BUILD_DIR/classes" \
   "$APP_DIR/src/com/whypuss/whyllm/GuiProtocolAdapter.java" \
   "$APP_DIR/src/com/whypuss/whyllm/RlDatasetRecorder.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MultiAppComparePlanner.java" \
+  "$APP_DIR/src/com/whypuss/whyllm/ShizukuBridge.java" \
+  "$APP_DIR/src/com/whypuss/whyllm/TermuxController.java" \
   "$APP_DIR/src/com/whypuss/whyllm/MainActivity.java"
 
 # 4. 轉為 Dalvik DEX（min-api 26 原生支援 multi-dex）

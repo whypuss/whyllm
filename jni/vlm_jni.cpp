@@ -59,6 +59,15 @@ size_t valid_utf8_prefix_len(const std::string& s) {
     return n;
 }
 
+bool mtmd_abort_cb(struct ggml_tensor* /*t*/, bool ask, void* /*user_data*/) {
+    if (ask) return true;
+    return !g_cancel.load();
+}
+
+bool llama_abort_cb(void* /*user_data*/) {
+    return g_cancel.load();
+}
+
 } // namespace
 
 extern "C" {
@@ -114,6 +123,8 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
         cparams.type_v = GGML_TYPE_F16;
         cparams.n_threads = decode_threads;
         cparams.n_threads_batch = batch_threads;
+        cparams.abort_callback = llama_abort_cb;
+        cparams.abort_callback_data = nullptr;
 
         g_ctx = llama_init_from_model(g_model, cparams);
         if (!g_ctx) {
@@ -132,6 +143,8 @@ Java_com_whypuss_whyllm_VlmNativeEngine_nativeLoad(
             // 視覺編碼器切回 AUTO，避免在 ARM Mali/Immortalis Vulkan 強制開啟 FA 導致編譯/執行卡死 30 秒！
             vparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
             vparams.image_max_tokens = 192;
+            vparams.cb_eval = mtmd_abort_cb;
+            vparams.cb_eval_user_data = nullptr;
             vparams.print_timings = false;
             vparams.warmup = false;
             g_mtmd = mtmd_init_from_file(mmproj_path.c_str(), g_model, vparams);
