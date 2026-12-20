@@ -123,6 +123,22 @@ public class LiteRtEngine {
         }
     }
 
+    public static void clearCache(Context ctx) {
+        if (ctx == null) return;
+        deleteRecursive(new File(ctx.getCacheDir(), "litert_cache"));
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File c : children) deleteRecursive(c);
+            }
+        }
+        try { f.delete(); } catch (Throwable ignored) {}
+    }
+
     /**
      * 載入 .litertlm / .task 模型並依序嘗試最佳硬體後端。
      * @return 是否具備視覺（多模態圖片輸入）能力
@@ -208,20 +224,21 @@ public class LiteRtEngine {
                 } catch (Throwable ignored) {}
             }
 
-            // 2. 組合後端嘗試順序
+            // 2. 組合後端嘗試順序（確保 NPU 模型無論偏好設定如何都有 NPU 退路）
             List<BackendType> candidates = new ArrayList<>();
             boolean lowerNpuHint = modelFile.getName().toLowerCase().contains("npu")
                 || modelFile.getName().toLowerCase().contains("mt6991")
                 || modelFile.getName().toLowerCase().contains("mediatek");
+            boolean canTryNpu = textBackends.contains(BackendType.NPU) || lowerNpuHint;
 
             if (preferredBackend == BACKEND_CPU) {
                 candidates.add(BackendType.CPU);
             } else if (preferredBackend == BACKEND_GPU) {
                 candidates.add(BackendType.GPU);
+                if (canTryNpu) candidates.add(BackendType.NPU);
                 candidates.add(BackendType.CPU);
             } else {
                 // BACKEND_AUTO：只要模型支援 NPU（或檔名帶 NPU/mt6991）就優先嘗試 MediaTek NPU！
-                boolean canTryNpu = textBackends.contains(BackendType.NPU) || lowerNpuHint;
                 if (canTryNpu) candidates.add(BackendType.NPU);
                 if (textBackends.isEmpty() || textBackends.contains(BackendType.GPU)) {
                     candidates.add(BackendType.GPU);
@@ -234,9 +251,14 @@ public class LiteRtEngine {
                     candidates.add(BackendType.CPU);
                 }
             }
+            // 防呆：確保最後至少還有未加入的 NPU / GPU / CPU 可當 fallback
+            if (canTryNpu && !candidates.contains(BackendType.NPU) && preferredBackend != BACKEND_CPU) {
+                candidates.add(BackendType.NPU);
+            }
 
             int cpuThreads = Math.min(6, Math.max(4, Runtime.getRuntime().availableProcessors() / 2));
             StringBuilder failLog = new StringBuilder();
+            boolean clearedCacheOnce = false;
 
             for (BackendType bt : candidates) {
                 Backend mainBe = buildBackend(bt, nativeLibDir, cpuThreads);
@@ -315,16 +337,112 @@ public class LiteRtEngine {
                         if (candidateEngine != null) {
                             try { candidateEngine.close(); } catch (Throwable ignored) {}
                         }
+                        // 某些機型/模型開啟 Speculative Decoding 時 initialize 會失敗，自動關閉重試一次
+                        if (specCfg != null) {
+                            if (candidateEngine != null) {
+                                try { candidateEngine.close(); } catch (Throwable ignored) {}
+                                candidateEngine = null;
+                            }
+                            try {
+                                Backend retryMainBe = buildBackend(bt, nativeLibDir, cpuThreads);
+                                Backend retryVisBe = tryVis ? buildBackend(visBt, nativeLibDir, cpuThreads) : null;
+                                EngineConfig noSpecCfg = new EngineConfig(
+                                    modelPath,
+                                    retryMainBe,
+                                    retryVisBe,
+                                    null,
+                                    Integer.valueOf(modelMaxCtx),
+                                    tryVis ? Integer.valueOf(2) : null,
+                                    cacheDir.getAbsolutePath(),
+                                    null,
+                                    null
+                                );
+                                candidateEngine = new Engine(noSpecCfg);
+                                candidateEngine.initialize();
+                                try (Conversation probe = candidateEngine.createConversation(new ConversationConfig())) {
+                                    // probe ok
+                                }
+                                engine = candidateEngine;
+                                visionEnabled = tryVis;
+                                supportsThinking = modelSupportsThink;
+                                speculativeEnabled = false;
+                                maxContextTokens = modelMaxCtx;
+                                String tag = (bt == BackendType.GPU) ? "LiteRT GPU" : "LiteRT CPU";
+                                if (tryVis && visBt != bt) tag += "+視" + visBt.name();
+                                activeBackendName = tag;
+                                if (failLog.length() > 0) lastFallbackNote = failLog.toString().trim();
+                                return visionEnabled;
+                            } catch (Throwable tNoSpec) {
+                                if (candidateEngine != null) {
+                                    try { candidateEngine.close(); } catch (Throwable ignored) {}
+                                    candidateEngine = null;
+                                }
+                                t = tNoSpec;
+                            }
+                        }
+                        if (!clearedCacheOnce && cacheDir.exists()) {
+                            clearedCacheOnce = true;
+                            try {
+                                clearCache(ctx);
+                                cacheDir.mkdirs();
+                                Backend freshMainBe = buildBackend(bt, nativeLibDir, cpuThreads);
+                                Backend freshVisBe = tryVis ? buildBackend(visBt, nativeLibDir, cpuThreads) : null;
+                                EngineConfig freshCfg = new EngineConfig(
+                                    modelPath,
+                                    freshMainBe,
+                                    freshVisBe,
+                                    null,
+                                    Integer.valueOf(modelMaxCtx),
+                                    tryVis ? Integer.valueOf(2) : null,
+                                    cacheDir.getAbsolutePath(),
+                                    null,
+                                    null
+                                );
+                                candidateEngine = new Engine(freshCfg);
+                                candidateEngine.initialize();
+                                try (Conversation probe = candidateEngine.createConversation(new ConversationConfig())) {
+                                    // probe ok
+                                }
+                                engine = candidateEngine;
+                                visionEnabled = tryVis;
+                                supportsThinking = modelSupportsThink;
+                                speculativeEnabled = false;
+                                maxContextTokens = modelMaxCtx;
+                                String tag;
+                                if (bt == BackendType.NPU) {
+                                    tag = "LiteRT NPU" + (npuBrand == NpuBrand.MEDIATEK ? " (MTK)" : "");
+                                } else if (bt == BackendType.GPU) {
+                                    tag = "LiteRT GPU";
+                                } else {
+                                    tag = "LiteRT CPU";
+                                }
+                                if (tryVis && visBt != bt) tag += "+視" + visBt.name();
+                                activeBackendName = tag + " (已清快取)";
+                                if (failLog.length() > 0) lastFallbackNote = failLog.toString().trim();
+                                return visionEnabled;
+                            } catch (Throwable tFresh) {
+                                if (candidateEngine != null) {
+                                    try { candidateEngine.close(); } catch (Throwable ignored) {}
+                                    candidateEngine = null;
+                                }
+                                t = tFresh;
+                            }
+                        }
                         String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
-                        if (msg.length() > 140) msg = msg.substring(0, 140) + "…";
+                        if (msg.length() > 260) msg = msg.substring(0, 260) + "…";
                         failLog.append(bt.name())
                             .append(tryVis ? ("+視" + visBt.name()) : "(純字)")
-                            .append("失敗:").append(msg).append(" | ");
+                            .append("失敗:").append(msg).append("\n");
                     }
                 }
             }
 
-            lastError = "LiteRT-LM 所有後端均載入失敗：" + failLog.toString();
+            lastError = "LiteRT-LM 所有後端均載入失敗\n"
+                + "[偏好=" + getPreferredBackendLabel(preferredBackend)
+                + " | 模型文字後端=" + textBackends
+                + " | 視覺=" + visionBackends
+                + " | NPU廠牌=" + npuBrand + "]\n\n"
+                + failLog.toString().trim();
             throw new IllegalStateException(lastError);
         }
     }

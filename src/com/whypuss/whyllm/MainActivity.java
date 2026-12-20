@@ -1448,7 +1448,12 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
             }
         ));
-        if (litertLoaded) {
+        String lastModelPref = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_LAST_MODEL, null);
+        boolean showLitertToggle = litertLoaded
+            || litertBackendPref != LiteRtEngine.BACKEND_AUTO
+            || (currentModelName != null && isLitertFileName(currentModelName))
+            || (lastModelPref != null && isLitertFileName(lastModelPref));
+        if (showLitertToggle) {
             card.addView(makePopupRow(
                 new GearIconDrawable(dpF(1.7f), Color.parseColor("#7C3AED")),
                 "LiteRT：" + LiteRtEngine.getPreferredBackendLabel(litertBackendPref),
@@ -1461,8 +1466,10 @@ public class MainActivity extends Activity {
                     Toast.makeText(this,
                         "已切換 LiteRT 後端：" + LiteRtEngine.getPreferredBackendLabel(litertBackendPref) + "，正在重新載入…",
                         Toast.LENGTH_SHORT).show();
-                    if (currentModelName != null) {
-                        File cur = new File(getModelsDir(), currentModelName);
+                    String targetName = (currentModelName != null && isLitertFileName(currentModelName))
+                        ? currentModelName : lastModelPref;
+                    if (targetName != null) {
+                        File cur = new File(getModelsDir(), targetName);
                         if (cur.exists()) loadModelFile(cur, true);
                     }
                 }
@@ -2584,10 +2591,43 @@ public class MainActivity extends Activity {
                     refreshModelsList();
                 });
             } catch (Exception e) {
-                final String errMsg = e.getMessage();
+                final String errMsg = (e.getMessage() != null && !e.getMessage().isEmpty())
+                    ? e.getMessage() : (e.getClass().getSimpleName() + ": " + file.getName());
+                final boolean isLitertFail = isLitertFileName(file.getName());
                 runOnUiThread(() -> {
                     chatModelSubView.setText("載入失敗");
-                    Toast.makeText(this, "載入失敗：" + (errMsg != null ? errMsg : file.getName()), Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, "載入失敗：" + (errMsg.length() > 80 ? errMsg.substring(0, 80) + "…" : errMsg), Toast.LENGTH_LONG).show();
+                    if (notifyUser) {
+                        ScrollView sv = new ScrollView(this);
+                        TextView tv = new TextView(this);
+                        tv.setText("模型：" + file.getName() + "\n\n" + errMsg);
+                        tv.setTextSize(12.5f);
+                        tv.setTextIsSelectable(true);
+                        tv.setPadding(dp(18), dp(12), dp(18), dp(12));
+                        tv.setTextColor(Color.parseColor("#1F2937"));
+                        sv.addView(tv);
+                        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this)
+                            .setTitle("⚠️ 模型載入失敗詳細資訊")
+                            .setView(sv)
+                            .setNeutralButton("複製錯誤", (d, w) -> {
+                                ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                                if (cm != null) {
+                                    cm.setPrimaryClip(ClipData.newPlainText("whyllm-error", errMsg));
+                                    Toast.makeText(this, "已複製完整錯誤訊息", Toast.LENGTH_SHORT).show();
+                                }
+                            })
+                            .setNegativeButton("關閉", null);
+                        if (isLitertFail) {
+                            b.setPositiveButton("清快取＋自動 NPU 重試", (d, w) -> {
+                                LiteRtEngine.clearCache(getApplicationContext());
+                                litertBackendPref = LiteRtEngine.BACKEND_AUTO;
+                                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                                    .edit().putInt("litert_backend_pref", litertBackendPref).apply();
+                                loadModelFile(file, true);
+                            });
+                        }
+                        try { b.show(); } catch (Throwable ignored) {}
+                    }
                 });
             }
         });
