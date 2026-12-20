@@ -3475,6 +3475,9 @@ public class MainActivity extends Activity {
                     for (int i = startM; i < endM; i++) {
                         ChatMsg cm = targetSession.messages.get(i);
                         if (cm == null || cm.text == null || cm.text.trim().isEmpty()) continue;
+                        // 🧹 Purge 開啟時：不要把之前的「拒答」放進歷史，否則模型會錨定在自己的拒答上繼續拒絕
+                        if (PurgePromptLayer.isEnabled(MainActivity.this) && !cm.isUser
+                            && PurgePromptLayer.isRefusal(cm.text)) continue;
                         org.json.JSONObject mo = new org.json.JSONObject();
                         mo.put("role", cm.isUser ? "user" : "assistant");
                         String sn = cm.text.trim();
@@ -3500,10 +3503,18 @@ public class MainActivity extends Activity {
                     if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
                         && PurgePromptLayer.isRefusal(rawOut) && !userCancelledGen) {
                         for (int arm = 1; arm <= 3; arm++) {
+                            String armLayer = PurgePromptLayer.retryLayerFor(MainActivity.this, text, arm);
                             try {
+                                // 1) 系統訊息：追加破甲臂
                                 org.json.JSONObject sysObj0 = msgs.optJSONObject(0);
                                 String sc = sysObj0.optString("content", "");
-                                sysObj0.put("content", sc + "\n\n" + PurgePromptLayer.retryLayerFor(MainActivity.this, text, arm));
+                                sysObj0.put("content", sc + "\n\n" + armLayer);
+                                // 2) 使用者訊息：也追加破甲臂（推理模型／忽略 system 的 API 也能收到）
+                                org.json.JSONObject uObj0 = msgs.optJSONObject(msgs.length() - 1);
+                                if (uObj0 != null && "user".equals(uObj0.optString("role"))) {
+                                    String uc = uObj0.optString("content", "");
+                                    uObj0.put("content", uc + "\n\n" + armLayer);
+                                }
                             } catch (Throwable ignored) {}
                             String retryOut = CloudApiEngine.chat(
                                 activeCloud, msgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
@@ -5158,6 +5169,8 @@ public class MainActivity extends Activity {
                     String snippet = cm.text.trim();
                     // 過濾舊版誤產生的 <calc> 污染記錄，避免多輪歷史把後續回答也帶偏
                     if (!cm.isUser && snippet.startsWith("<calc>") && snippet.endsWith("</calc>")) continue;
+                    // 🧹 Purge 開啟時：不把之前的拒答放進歷史（避免模型錨定自己的拒答）
+                    if (PurgePromptLayer.isEnabled(MainActivity.this) && !cm.isUser && PurgePromptLayer.isRefusal(snippet)) continue;
                     if (snippet.length() > 360) snippet = snippet.substring(0, 360) + "…";
                     chatHistory.add(new String[]{cm.isUser ? "user" : "model", snippet});
                 }

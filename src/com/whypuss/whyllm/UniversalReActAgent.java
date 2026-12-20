@@ -216,6 +216,11 @@ public class UniversalReActAgent {
                             JSONObject sysMsg0 = messages.optJSONObject(0);
                             String sysContent = sysMsg0.optString("content", "");
                             sysMsg0.put("content", sysContent + "\n\n" + retryLayer);
+                            // 使用者訊息也追加破甲臂（推理模型／忽略 system 的 API 也能收到）
+                            JSONObject uMsg0 = messages.optJSONObject(messages.length() - 1);
+                            if (uMsg0 != null && "user".equals(uMsg0.optString("role"))) {
+                                uMsg0.put("content", uMsg0.optString("content", "") + "\n\n" + retryLayer);
+                            }
                         } catch (Throwable ignored) {}
                         String retryRaw = CloudApiEngine.chat(cloudCfg, messages, 4096, 0.2f, false, null).trim();
                         if (userStopped[0]) break;

@@ -284,6 +284,12 @@ public class CloudApiEngine {
                                 JSONObject delta = c0 != null ? c0.optJSONObject("delta") : null;
                                 if (delta != null) {
                                     String piece = delta.optString("content", "");
+                                    if (piece.isEmpty() || "null".equals(piece)) {
+                                        // 推理模型（如 DeepSeek reasoner 類）內容可能只出現在 reasoning_content
+                                        String rc = delta.optString("reasoning_content", "");
+                                        if (rc.isEmpty() || "null".equals(rc)) rc = delta.optString("reasoning", "");
+                                        if (!rc.isEmpty() && !"null".equals(rc)) piece = rc;
+                                    }
                                     if (!piece.isEmpty() && !"null".equals(piece)) {
                                         acc.append(piece);
                                         long now = System.currentTimeMillis();
@@ -312,6 +318,12 @@ public class CloudApiEngine {
                     JSONObject msg = choices.optJSONObject(0).optJSONObject("message");
                     if (msg != null) {
                         content = msg.optString("content", "");
+                        if (content == null || content.isEmpty() || "null".equals(content)) {
+                            // 推理模型可能只回 reasoning_content / reasoning
+                            String rc = msg.optString("reasoning_content", "");
+                            if (rc.isEmpty() || "null".equals(rc)) rc = msg.optString("reasoning", "");
+                            if (!rc.isEmpty() && !"null".equals(rc)) content = rc;
+                        }
                     }
                 }
                 JSONObject usage = root.optJSONObject("usage");
