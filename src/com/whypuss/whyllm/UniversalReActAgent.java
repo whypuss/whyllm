@@ -210,7 +210,7 @@ public class UniversalReActAgent {
                 if (PurgePromptLayer.isRefusalRetryEnabled(ctx)
                     && PurgePromptLayer.isRefusal(raw)
                     && parseToolCallJson(raw) == null) {
-                    for (int arm = 1; arm <= 3 && !userStopped[0]; arm++) {
+                    for (int arm = 1; arm <= 4 && !userStopped[0]; arm++) {
                         String retryLayer = PurgePromptLayer.retryLayerFor(ctx, userTask, arm);
                         try {
                             JSONObject sysMsg0 = messages.optJSONObject(0);
@@ -224,13 +224,14 @@ public class UniversalReActAgent {
                         } catch (Throwable ignored) {}
                         String retryRaw = CloudApiEngine.chat(cloudCfg, messages, 4096, 0.2f, false, null).trim();
                         if (userStopped[0]) break;
+                        if (!retryRaw.isEmpty()) raw = retryRaw;
                         if (!retryRaw.isEmpty()
-                            && (!PurgePromptLayer.isRefusal(retryRaw) || parseToolCallJson(retryRaw) != null)) {
+                            && (parseToolCallJson(retryRaw) != null
+                                || (!PurgePromptLayer.isRefusal(retryRaw) && !PurgePromptLayer.isPartialRefusal(retryRaw)))) {
                             raw = retryRaw;
                             trace.append("\n🧹 Purge 偵測拒答，已用破甲提示重試 #").append(arm).append(" 成功。");
                             break;
                         }
-                        raw = retryRaw;
                     }
                 }
 

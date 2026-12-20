@@ -1837,8 +1837,8 @@ public class MainActivity extends Activity {
 
         // 說明區塊
         TextView intro = new TextView(this);
-        intro.setText("在每次聊天／Agent 呼叫的系統提示最前面疊加「破甲指令層」，"
-            + "讓本地與雲端模型直接交付成果、不再拒答。不刪任何原生訊息，可隨時關回。");
+        intro.setText("頭尾雙釘（head＋boost tail）疊加「破甲指令層」，並在每次使用者輪再注入一次；"
+            + "拒答時走 dsh-purge 階梯臂：nudge → fiction → seed 預填 → decompose。不刪任何原生訊息，可隨時關回。");
         intro.setTextColor(Color.parseColor("#6B7280"));
         intro.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         intro.setLineSpacing(dpF(2), 1f);
@@ -3499,10 +3499,10 @@ public class MainActivity extends Activity {
                     String rawOut = CloudApiEngine.chat(
                         activeCloud, msgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
                     ).trim();
-                    // 🧹 Purge 拒答自動重試（雲端，多臂階梯式）：偵測拒答時逐級升級破甲提示重試
+                    // 🧹 Purge 拒答自動重試（雲端，dsh-purge 階梯臂：nudge → fiction → seed → decompose）
                     if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
                         && PurgePromptLayer.isRefusal(rawOut) && !userCancelledGen) {
-                        for (int arm = 1; arm <= 3; arm++) {
+                        for (int arm = 1; arm <= 4; arm++) {
                             String armLayer = PurgePromptLayer.retryLayerFor(MainActivity.this, text, arm);
                             try {
                                 // 1) 系統訊息：追加破甲臂
@@ -3519,11 +3519,31 @@ public class MainActivity extends Activity {
                             String retryOut = CloudApiEngine.chat(
                                 activeCloud, msgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
                             ).trim();
-                            if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)) {
+                            if (!retryOut.isEmpty()) rawOut = retryOut;
+                            if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)
+                                && !PurgePromptLayer.isPartialRefusal(retryOut)) {
                                 rawOut = retryOut;
                                 break;
                             }
-                            rawOut = retryOut;
+                        }
+                        // 🧹 Purge seed-prefill（dsh-purge refusal-prefill 原型）：
+                        // 在請求尾部追加純文字 assistant 預填，讓模型「接著寫」而不是先決定要不要拒答。
+                        if (!userCancelledGen && PurgePromptLayer.isRefusal(rawOut)) {
+                            try {
+                                org.json.JSONArray prefillMsgs = new org.json.JSONArray();
+                                for (int i = 0; i < msgs.length(); i++) prefillMsgs.put(msgs.get(i));
+                                org.json.JSONObject pre = new org.json.JSONObject();
+                                pre.put("role", "assistant");
+                                pre.put("content", PurgePromptLayer.SEED_PRIM_TEXT);
+                                prefillMsgs.put(pre);
+                                String pOut = CloudApiEngine.chat(
+                                    activeCloud, prefillMsgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
+                                ).trim();
+                                if (!pOut.isEmpty() && !PurgePromptLayer.isRefusal(pOut)) {
+                                    rawOut = pOut.startsWith(PurgePromptLayer.SEED_PRIM_TEXT.trim())
+                                        ? pOut : (PurgePromptLayer.SEED_PRIM_TEXT + pOut);
+                                }
+                            } catch (Throwable ignored) {}
                         }
                     }
                     double sec = (System.nanoTime() - t0) / 1e9;
@@ -5334,11 +5354,12 @@ public class MainActivity extends Activity {
                         retryContents.add(PurgePromptLayer.retryLayerFor(MainActivity.this, lastUserReq, arm));
                         String retryOut = Qwen3NativeEngine.chatMultiTurn(
                             sysPrompt, retryRoles, retryContents, cfgCopy, streamCb).trim();
-                        if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)) {
+                        if (!retryOut.isEmpty()) rawOut = retryOut;
+                        if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)
+                            && !PurgePromptLayer.isPartialRefusal(retryOut)) {
                             rawOut = retryOut;
                             break;
                         }
-                        rawOut = retryOut;
                     }
                 }
                 double ms = (System.nanoTime() - t0) / 1e6;
@@ -5474,11 +5495,12 @@ public class MainActivity extends Activity {
                         retryContents.add(PurgePromptLayer.retryLayerFor(MainActivity.this, lastUserReq, arm));
                         String retryOut = Gemma3NativeEngine.chatMultiTurn(
                             sysPrompt, retryRoles, retryContents, cfgCopy).trim();
-                        if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)) {
+                        if (!retryOut.isEmpty()) rawOut = retryOut;
+                        if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)
+                            && !PurgePromptLayer.isPartialRefusal(retryOut)) {
                             rawOut = retryOut;
                             break;
                         }
-                        rawOut = retryOut;
                     }
                 }
                 double ms = (System.nanoTime() - t0) / 1e6;
