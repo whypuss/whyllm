@@ -778,6 +778,18 @@ public class UniversalReActAgent {
         }
     }
 
+    public static String publishLocalPreviewSite(Context ctx, String filename, String html) throws Exception {
+        String fname = (filename == null ? "index.html" : filename).replaceAll("[^a-zA-Z0-9_.\\-]", "");
+        if (fname.isEmpty()) fname = "index.html";
+        File webDir = getOrCreatePreviewWebDir(ctx);
+        File target = new File(webDir, fname);
+        try (FileOutputStream fos = new FileOutputStream(target)) {
+            fos.write(html.getBytes(StandardCharsets.UTF_8));
+        }
+        ensureLocalPreviewServerRunning(webDir);
+        return "http://127.0.0.1:" + LOCAL_PREVIEW_PORT + "/" + fname;
+    }
+
     private static File getOrCreatePreviewWebDir(Context ctx) {
         try {
             File base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);

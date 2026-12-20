@@ -225,6 +225,91 @@ public class TermuxController {
         return "已打開 Termux 並將指令複製到剪貼簿，但未偵測到「Paste」彈窗（可點右上角 ⋮ 授權 Shizuku 實現 100% 穩定輸入與回傳結果）";
     }
 
+    /** 判斷是否要求製作一個小網站／網頁（讓本地 2B/4B 模型也能穩定完成多步驟建站與預覽，不再卡在 1 步錯誤指令）。 */
+    public static boolean isMiniWebsiteTask(String text) {
+        if (text == null) return false;
+        String low = text.toLowerCase(Locale.US);
+        return low.contains("網站") || low.contains("网站")
+            || low.contains("網頁") || low.contains("网页")
+            || low.contains("個人主頁") || low.contains("个人主页")
+            || low.contains("website") || low.contains("webpage")
+            || low.contains("landing page") || low.contains("html");
+    }
+
+    /** 判斷指令是否只屬於 Termux bash 環境（不應丟給 Shizuku Android /system/bin/sh 跑，避免 exit=127）。 */
+    public static boolean isTermuxOnlyCommand(String cmd) {
+        if (cmd == null) return false;
+        String low = cmd.toLowerCase(Locale.US).trim();
+        return low.contains("termux::")
+            || low.startsWith("pkg ") || low.contains(" pkg ")
+            || low.startsWith("apt ") || low.contains(" apt ")
+            || low.startsWith("python3") || low.contains(" python3")
+            || low.startsWith("python ") || low.contains(" python ")
+            || low.startsWith("pip ") || low.contains(" pip ")
+            || low.startsWith("node ") || low.contains(" node ")
+            || low.startsWith("npm ") || low.contains(" npm ")
+            || low.contains("base64 -d") || low.contains("~/") || low.contains("$home");
+    }
+
+    /** 偵測小模型常見幻覺指令（例如 termux::install -p -a ... 或未閉合標籤），避免直接貼入終端。 */
+    public static boolean isLikelyHallucinatedCommand(String cmd) {
+        if (cmd == null) return true;
+        String c = cmd.trim();
+        if (c.isEmpty()) return true;
+        String first = c.split("\\s+", 2)[0];
+        if (c.contains("termux::") || first.contains("::") || c.contains("<cmd>") || c.contains("```")) {
+            return true;
+        }
+        return false;
+    }
+
+    /** 產生乾淨響應式的單檔 HTML5 小網站模板（確保本地模型輸出不足時也能立即生成可用網頁）。 */
+    public static String buildStarterWebsiteHtml(String userRequest) {
+        String safeTitle = (userRequest == null ? "我的個人小網站" : userRequest)
+            .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace("使用termux", "").replace("用termux", "").replace("Termux", "")
+            .replace("termux", "").replace("幫我", "").replace("帮我", "").trim();
+        if (safeTitle.isEmpty() || safeTitle.length() > 28) safeTitle = "我的個人小網站";
+        return "<!DOCTYPE html>\n"
+            + "<html lang=\"zh-Hant\">\n<head>\n"
+            + "<meta charset=\"UTF-8\">\n"
+            + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\">\n"
+            + "<title>" + safeTitle + "</title>\n"
+            + "<style>\n"
+            + "*{box-sizing:border-box;margin:0;padding:0}\n"
+            + "body{font-family:-apple-system,BlinkMacSystemFont,'Noto Sans TC',sans-serif;background:linear-gradient(135deg,#0f172a,#1e293b);color:#f8fafc;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}\n"
+            + ".card{max-width:680px;width:100%;background:rgba(255,255,255,.06);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.14);border-radius:20px;padding:32px;box-shadow:0 20px 50px rgba(0,0,0,.35)}\n"
+            + "h1{font-size:28px;margin-bottom:10px;background:linear-gradient(90deg,#60a5fa,#a78bfa);-webkit-background-clip:text;-webkit-text-fill-color:transparent}\n"
+            + "p{color:#cbd5e1;line-height:1.7;margin-bottom:18px}\n"
+            + ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:20px 0}\n"
+            + ".box{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.1);border-radius:14px;padding:14px}\n"
+            + ".box b{display:block;color:#93c5fd;margin-bottom:4px}\n"
+            + "button{border:0;border-radius:12px;padding:12px 20px;background:linear-gradient(90deg,#2563eb,#7c3aed);color:#fff;font-size:15px;font-weight:600;cursor:pointer}\n"
+            + "#tip{margin-top:12px;color:#86efac;font-size:14px}\n"
+            + "</style>\n</head>\n<body>\n<main class=\"card\">\n"
+            + "<h1>🚀 " + safeTitle + "</h1>\n"
+            + "<p>這個網頁已由 whyllm 自動建立並在手機本機運行，你可以直接在 Termux 編輯 <code>~/mysite/index.html</code> 隨時修改內容。</p>\n"
+            + "<section class=\"grid\">\n"
+            + "<div class=\"box\"><b>⚡ 本機預覽</b><span>已啟用 127.0.0.1 即時伺服器</span></div>\n"
+            + "<div class=\"box\"><b>📱 行動排版</b><span>RWD 自適應手機與平板螢幕</span></div>\n"
+            + "<div class=\"box\"><b>🛠️ 自由擴充</b><span>支援修改 HTML / CSS / JS</span></div>\n"
+            + "</section>\n"
+            + "<button onclick=\"document.getElementById('tip').textContent='✅ 互動腳本運作正常！時間：'+new Date().toLocaleTimeString()\">點我測試互動</button>\n"
+            + "<div id=\"tip\"></div>\n"
+            + "</main>\n</body>\n</html>";
+    }
+
+    /** 產生在 Termux 內以 Base64 安全寫入 ~/mysite/index.html 並嘗試啟動 HTTP 伺服器的指令。 */
+    public static String buildTermuxWebsiteCommand(String html) {
+        String b64 = android.util.Base64.encodeToString(
+            html.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+            android.util.Base64.NO_WRAP
+        );
+        return "mkdir -p ~/mysite && echo '" + b64 + "' | base64 -d > ~/mysite/index.html "
+            + "&& ls -lh ~/mysite/index.html "
+            + "&& (command -v python3 >/dev/null && (nohup python3 -m http.server 8080 --directory ~/mysite > ~/mysite/server.log 2>&1 & echo 'Termux Server OK: http://127.0.0.1:8080') || echo 'HTML saved to ~/mysite/index.html (install python3 for port 8080)')";
+    }
+
     /** 建構本機資訊快速免 Root/免 Shizuku 備援（Android 公開 API + /proc），讓即使沒連 Shizuku 也能補齊本機資訊。 */
     public static String readBasicDeviceInfoFallback(Context ctx) {
         StringBuilder sb = new StringBuilder();

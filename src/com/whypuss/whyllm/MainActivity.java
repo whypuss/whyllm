@@ -4007,7 +4007,76 @@ public class MainActivity extends Activity {
                     activeAgentStopRef = termStopped;
                     StringBuilder tLog = new StringBuilder();
 
-                    // 1. 決定要執行的安全 Shell 指令（0ms 確定性解析 → 備援 1 秒純文字 LLM 生成，絕不靠看圖猜鍵盤！）
+                    // 0. 若任務是「用 Termux 製作小網站」：直接走多步確定性建站管線（寫入 Termux + 啟動 whyllm 內建穩定預覽伺服器 + 自動打開 Chrome！）
+                    if (TermuxController.isMiniWebsiteTask(text)) {
+                        runOnUiThread(() -> {
+                            if (targetSession == activeSession) placeholder[0].setText("🌐 正在生成網站 HTML 並寫入 Termux…");
+                        });
+                        String html = TermuxController.buildStarterWebsiteHtml(text);
+                        String termCmd = TermuxController.buildTermuxWebsiteCommand(html);
+                        tLog.append("🌐 偵測到「製作小網站」任務，已自動切換多步驟建站流程（避免本地小模型幻覺指令 `termux::install` 中斷）：\n");
+
+                        // 步驟 1：寫入 Termux ~/mysite/index.html（Base64 零亂碼）並嘗試啟動 port 8080
+                        if (TermuxController.wantsTermuxUi(text) && !termStopped[0]) {
+                            WhyLLMAccessibilityService tSvc = WhyLLMAccessibilityService.getInstance();
+                            if (tSvc != null) {
+                                tSvc.showHud("🌐 寫入 Termux 網站中", new AgentFloatingHud.HudListener() {
+                                    @Override public void onStopRequested() { termStopped[0] = true; }
+                                    @Override public void onSteerMessage(String m) {}
+                                    @Override public void onFinishBurstNow() {}
+                                    @Override public void onTogglePause(boolean p) {}
+                                });
+                            }
+                            try {
+                                String uiRes = TermuxController.runInsideTermuxUi(MainActivity.this, tSvc, termCmd, termStopped);
+                                tLog.append("\n1️⃣ 【Termux 寫檔與啟動】\n").append(uiRes);
+                            } finally {
+                                if (tSvc != null) tSvc.dismissHud();
+                            }
+                        }
+
+                        // 步驟 2：同步啟動 whyllm 內建穩定 HTTP 預覽伺服器（即使 Termux 未裝 python3 或切背景被殺也能 100% 瀏覽）
+                        String previewUrl = null;
+                        if (!termStopped[0]) {
+                            try {
+                                previewUrl = UniversalReActAgent.publishLocalPreviewSite(MainActivity.this, "index.html", html);
+                                tLog.append("\n\n2️⃣ 【本機穩定預覽伺服器】\n已同步保存並啟動：").append(previewUrl);
+                            } catch (Throwable pt) {
+                                tLog.append("\n\n2️⃣ 【本機預覽伺服器】啟動失敗：").append(pt.getMessage());
+                            }
+                        }
+
+                        // 步驟 3：自動用 Chrome / 瀏覽器開啟剛建好的網站
+                        if (previewUrl != null && !termStopped[0]) {
+                            try {
+                                android.content.Intent viewIntent = new android.content.Intent(
+                                    android.content.Intent.ACTION_VIEW, android.net.Uri.parse(previewUrl)
+                                );
+                                viewIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                startActivity(viewIntent);
+                                tLog.append("\n\n3️⃣ 【瀏覽器預覽】\n已自動開啟網站預覽頁面！");
+                            } catch (Throwable vt) {
+                                tLog.append("\n\n3️⃣ 請手動在瀏覽器開啟：").append(previewUrl);
+                            }
+                        }
+
+                        double sec = (System.nanoTime() - t0) / 1e9;
+                        String finalAns = tLog.toString().trim();
+                        String finalMeta = String.format("🌐 Termux 建站流程 · %.1f 秒 · 完成", sec);
+                        runOnUiThread(() -> {
+                            targetSession.messages.add(new ChatMsg(false, finalAns, finalMeta));
+                            saveChatHistoryToDisk();
+                            if (targetSession == activeSession) {
+                                placeholder[0].setText(finalAns);
+                                placeholder[1].setText(finalMeta);
+                                placeholder[1].setVisibility(View.VISIBLE);
+                                scrollToBottom();
+                            }
+                        });
+                        return;
+                    }
+
+                    // 1. 決定要執行的安全 Shell 指令（0ms 確定性解析 → 備援純文字 LLM 生成＋幻覺指令攔截）
                     String cmd = TermuxController.resolveDeterministicCommand(text);
                     if (cmd == null || cmd.isEmpty()) {
                         runOnUiThread(() -> {
@@ -4017,19 +4086,38 @@ public class MainActivity extends Activity {
                         cmdCfg.nPredict = 96;
                         cmdCfg.temperature = 0f;
                         String gen = activeAgentInfer(TermuxController.SHELL_GEN_SYSTEM_PROMPT,
-                            "使用者需求：" + text + "\n請輸出單行安全指令（包在 <cmd>...</cmd> 內）：", null, cmdCfg, null).trim();
+                            "使用者需求：" + text + "\n請輸出單行合法 bash / sh 指令（禁止編造 termux::install 等不存在指令），包在 <cmd>...</cmd> 內：", null, cmdCfg, null).trim();
                         String parsedCmd = extractXmlTag(gen, "cmd");
                         if (parsedCmd != null && !parsedCmd.isEmpty()) {
                             cmd = parsedCmd.replaceAll("[\\r\\n]+", " ").trim();
                         }
                     }
 
-                    if (cmd == null || cmd.isEmpty()) {
-                        cmd = "uname -a && getprop ro.product.model";
+                    if (TermuxController.isLikelyHallucinatedCommand(cmd)) {
+                        String badCmd = cmd == null ? "（空）" : cmd;
+                        String helpAns = "⚠️ 本地小模型產生了不存在或無效的終端指令：`" + badCmd + "`\n"
+                            + "已主動攔截，避免卡在 `exit=127`。\n\n"
+                            + "💡 你可以：\n"
+                            + "• 直接用反引號指定指令（例如：`pkg update` 或 `ls -la`）\n"
+                            + "• 或啟用右上角 ⋮ →「☁️ 雲端大腦 API」，交給高智能多輪 ReAct Agent 自主規劃與除錯。";
+                        double sec = (System.nanoTime() - t0) / 1e9;
+                        String finalMeta = String.format("💻 Termux 指令防護 · %.1f 秒", sec);
+                        runOnUiThread(() -> {
+                            targetSession.messages.add(new ChatMsg(false, helpAns, finalMeta));
+                            saveChatHistoryToDisk();
+                            if (targetSession == activeSession) {
+                                placeholder[0].setText(helpAns);
+                                placeholder[1].setText(finalMeta);
+                                placeholder[1].setVisibility(View.VISIBLE);
+                                scrollToBottom();
+                            }
+                        });
+                        return;
                     }
                     tLog.append("💻 執行指令：\n").append(cmd);
 
                     // 2. 若使用者要求「打開 Termux 操控」，自動打開 Termux 並貼上＋換行執行（免設 allow-external-apps！）
+                    boolean ranInTermuxUi = false;
                     if (TermuxController.wantsTermuxUi(text) && !termStopped[0]) {
                         WhyLLMAccessibilityService tSvc = WhyLLMAccessibilityService.getInstance();
                         if (tSvc != null) {
@@ -4043,17 +4131,22 @@ public class MainActivity extends Activity {
                         try {
                             String uiRes = TermuxController.runInsideTermuxUi(MainActivity.this, tSvc, cmd, termStopped);
                             tLog.append("\n\n【Termux 畫面操控】\n").append(uiRes);
+                            ranInTermuxUi = true;
                         } finally {
                             if (tSvc != null) tSvc.dismissHud();
                         }
                     }
 
-                    // 3. 若 Shizuku 已授權：同步以 ADB Shell (uid=2000) 直接拿回完整即時輸出！
+                    // 3. 若 Shizuku 已授權且指令適用於 Android /system/bin/sh（排除 Termux 專屬指令，避免 exit=127 誤報！）
                     if (ShizukuBridge.isReady() && !termStopped[0]) {
-                        ShizukuBridge.ExecResult res = ShizukuBridge.execShell(cmd, 12000);
-                        tLog.append("\n\n【Shizuku ADB Shell 實時回傳（").append(res.elapsedMs).append("ms · exit=").append(res.exitCode).append("）】\n");
-                        String outStr = res.combinedOutput();
-                        tLog.append(outStr.isEmpty() ? "（指令已執行完成，無文字輸出）" : outStr);
+                        if (ranInTermuxUi && TermuxController.isTermuxOnlyCommand(cmd)) {
+                            tLog.append("\n\nℹ️ 此指令屬於 Termux 環境專屬指令，已僅於 Termux 執行（略過 Shizuku Android sh 避免 exit=127）。");
+                        } else {
+                            ShizukuBridge.ExecResult res = ShizukuBridge.execShell(cmd, 12000);
+                            tLog.append("\n\n【Shizuku ADB Shell 實時回傳（").append(res.elapsedMs).append("ms · exit=").append(res.exitCode).append("）】\n");
+                            String outStr = res.combinedOutput();
+                            tLog.append(outStr.isEmpty() ? "（指令已執行完成，無文字輸出）" : outStr);
+                        }
                     } else if (!termStopped[0]) {
                         // 尚未授權 Shizuku 時：若查詢的是本機資訊，立即用系統公開 API 補上本機詳細資訊並引導一鍵授權 Shizuku
                         if (lowT.contains("本機") || lowT.contains("本机") || lowT.contains("信息") || lowT.contains("資訊") || lowT.contains("配置")) {
