@@ -321,7 +321,7 @@ public class TermuxController {
         return !wantsSearchNew;
     }
 
-    /** 判斷使用者是否要求修改／美化／換色剛才建立的網站（避免本地模型嘴上說改好了卻沒改檔！）。 */
+    /** 判斷使用者是否要求修改／美化／換色／改標題／改字體既有網站（避免本地模型嘴上說改好了卻沒改檔！）。 */
     public static boolean isWebsiteEditTask(String text, boolean hasExistingSite) {
         if (text == null || text.trim().isEmpty()) return false;
         String low = text.toLowerCase(Locale.US);
@@ -330,8 +330,16 @@ public class TermuxController {
             || low.contains("背景") || low.contains("主題") || low.contains("主题")
             || low.contains("配色") || low.contains("排版") || low.contains("介面") || low.contains("界面")
             || low.contains("樣式") || low.contains("样式") || low.contains("css");
+        boolean mentionsElement = low.contains("標題") || low.contains("标题")
+            || low.contains("副標題") || low.contains("副标题")
+            || low.contains("字體") || low.contains("字体") || low.contains("文字")
+            || low.contains("描邊") || low.contains("描边") || low.contains("陰影") || low.contains("阴影")
+            || low.contains("字號") || low.contains("字号") || low.contains("字變") || low.contains("字变")
+            || low.contains("卡片") || low.contains("圖片") || low.contains("图片") || low.contains("邊框") || low.contains("边框")
+            || low.contains("動畫") || low.contains("动画") || low.contains("圓角") || low.contains("圆角");
         boolean wantsEdit = low.contains("美化") || low.contains("改") || low.contains("換") || low.contains("换")
             || low.contains("優化") || low.contains("优化") || low.contains("調整") || low.contains("调整")
+            || low.contains("加上") || low.contains("加個") || low.contains("加个") || low.contains("設定") || low.contains("设定")
             || low.contains("重新設計") || low.contains("重新设计") || low.contains("太簡單") || low.contains("太简单")
             || low.contains("太醜") || low.contains("太丑") || low.contains("漂亮") || low.contains("好看")
             || low.contains("白色") || low.contains("淺色") || low.contains("浅色") || low.contains("亮色")
@@ -340,9 +348,150 @@ public class TermuxController {
             || low.contains("綠") || low.contains("绿") || low.contains("極簡") || low.contains("极简")
             || low.contains("圓角") || low.contains("圆角") || low.contains("大圖") || low.contains("大图")
             || low.contains("兩欄") || low.contains("两栏") || low.contains("三欄") || low.contains("三栏")
-            || low.contains("主題") || low.contains("主题") || low.contains("風格") || low.contains("风格");
+            || low.contains("主題") || low.contains("主题") || low.contains("風格") || low.contains("风格")
+            || low.contains("描邊") || low.contains("描边") || low.contains("陰影") || low.contains("阴影");
         if (mentionsSite && wantsEdit) return true;
+        if (hasExistingSite && mentionsElement && wantsEdit) return true;
         return hasExistingSite && (low.contains("改白") || low.contains("改黑") || low.contains("美化一下") || low.contains("換個風格"));
+    }
+
+    public static class HtmlPatchResult {
+        public final String updatedHtml;
+        public final String summary;
+        public final boolean applied;
+
+        public HtmlPatchResult(String updatedHtml, String summary, boolean applied) {
+            this.updatedHtml = updatedHtml;
+            this.summary = summary;
+            this.applied = applied;
+        }
+    }
+
+    /** 在既有 index.html 上進行累加式真實修改（改標題／改字體描邊／陰影／大小／欄數／配色），絕不洗掉先前已修改的內容或圖片！ */
+    public static HtmlPatchResult patchExistingWebsiteHtml(String existingHtml, String userRequest) {
+        if (existingHtml == null || existingHtml.trim().isEmpty() || userRequest == null) {
+            return new HtmlPatchResult(existingHtml, "", false);
+        }
+        String html = existingHtml;
+        String req = userRequest.trim();
+        String low = req.toLowerCase(Locale.US);
+        StringBuilder changes = new StringBuilder();
+        StringBuilder cssToAppend = new StringBuilder();
+        boolean changed = false;
+
+        // 1. 標題修改（支援「標題改三隻小貓」、「把標題改成XXX」、「標題換成「XXX」」）
+        Matcher tm = Pattern.compile("(?:副)?(?:標題|标题)(?:改成|改為|改为|換成|换成|設為|设为|改|是|：|:)\\s*[「『\"'“]?([^」』\"'”\\r\\n，,。！？!?]{1,36})[」』\"'”]?").matcher(req);
+        if (tm.find()) {
+            boolean isSub = req.substring(0, tm.start() + 2).contains("副");
+            String newVal = tm.group(1).trim()
+                .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+            if (!newVal.isEmpty()) {
+                if (isSub) {
+                    String next = html.replaceFirst("(?is)(<header[^>]*>.*?<p[^>]*>).*?(</p>)", "$1" + Matcher.quoteReplacement(newVal) + "$2");
+                    if (!next.equals(html)) {
+                        html = next;
+                        changed = true;
+                        changes.append("• 已修改副標題為「").append(newVal).append("」\n");
+                    }
+                } else {
+                    String next = html.replaceFirst("(?is)(<title[^>]*>).*?(</title>)", "$1" + Matcher.quoteReplacement(newVal) + "$2");
+                    next = next.replaceFirst("(?is)(<h1[^>]*>).*?(</h1>)", "$1" + Matcher.quoteReplacement(newVal) + "$2");
+                    if (!next.equals(html)) {
+                        html = next;
+                        changed = true;
+                        changes.append("• 已修改網頁 `<title>` 與主標題 `<h1>` 為「").append(newVal).append("」\n");
+                    }
+                }
+            }
+        }
+
+        // 2. 主題配色切換（不重寫整個 HTML，直接切換 data-theme 與 setTheme）
+        String newTheme = null;
+        String newThemeLabel = null;
+        if (low.contains("改白") || low.contains("白色") || low.contains("淺色") || low.contains("浅色") || low.contains("亮色")) {
+            newTheme = "white"; newThemeLabel = "純白極簡";
+        } else if (low.contains("改黑") || low.contains("黑色") || low.contains("深色") || low.contains("暗黑") || low.contains("夜間")) {
+            newTheme = "dark"; newThemeLabel = "深邃夜空";
+        } else if (low.contains("粉") || low.contains("櫻花") || low.contains("浪漫")) {
+            newTheme = "rose"; newThemeLabel = "柔和粉櫻";
+        } else if (low.contains("暖") || low.contains("奶油") || low.contains("米色")) {
+            newTheme = "warm"; newThemeLabel = "暖陽奶油";
+        }
+        if (newTheme != null && html.contains("data-theme=")) {
+            html = html.replaceFirst("data-theme=\"[^\"]+\"", "data-theme=\"" + newTheme + "\"");
+            html = html.replaceFirst("setTheme\\('[^']+'\\)", "setTheme('" + newTheme + "')");
+            changed = true;
+            changes.append("• 已切換網站主題配色為「").append(newThemeLabel).append("」\n");
+        }
+
+        // 3. 字體描邊 / 陰影 / 粗細 / 大小 / 欄數 / 圓角等 CSS 累加樣式
+        if (low.contains("描邊") || low.contains("描边") || low.contains("stroke")) {
+            cssToAppend.append("h1{-webkit-text-stroke:1.6px #1E293B;color:#FFFFFF !important;paint-order:stroke fill;text-shadow:0 3px 10px rgba(15,23,42,.22),1px 1px 0 #1E293B,-1px -1px 0 #1E293B !important;}\n")
+                       .append("header p,.item figcaption span{-webkit-text-stroke:.45px rgba(15,23,42,.45);text-shadow:0 1px 2px rgba(15,23,42,.15);}\n");
+            changes.append("• 已為標題與頁面文字加上立體描邊效果（`-webkit-text-stroke` + `text-shadow`）\n");
+        }
+        if (low.contains("陰影") || low.contains("阴影") || low.contains("shadow")) {
+            cssToAppend.append("h1{text-shadow:0 4px 14px rgba(15,23,42,.28) !important;}\n.item{box-shadow:0 16px 38px rgba(15,23,42,.16) !important;}\n");
+            changes.append("• 已強化標題與卡片立體陰影\n");
+        }
+        if (low.contains("字變大") || low.contains("字变大") || low.contains("放大字") || low.contains("大字")) {
+            cssToAppend.append("h1{font-size:38px !important;}\nheader p{font-size:16.5px !important;}\n.item figcaption{font-size:15.5px !important;}\n");
+            changes.append("• 已放大網頁標題與內文字體\n");
+        } else if (low.contains("字變小") || low.contains("字变小") || low.contains("小字")) {
+            cssToAppend.append("h1{font-size:22px !important;}\nheader p{font-size:13px !important;}\n");
+            changes.append("• 已縮小網頁字體\n");
+        }
+        if (low.contains("斜體") || low.contains("斜体")) {
+            cssToAppend.append("h1,header p,.item figcaption{font-style:italic !important;}\n");
+            changes.append("• 已將字體改為斜體\n");
+        }
+        if (low.contains("襯線") || low.contains("衬线") || low.contains("宋體") || low.contains("明體")) {
+            cssToAppend.append("body,h1{font-family:Georgia,'Noto Serif TC','Songti TC',serif !important;}\n");
+            changes.append("• 已切換為優雅襯線字體\n");
+        }
+        if (low.contains("兩欄") || low.contains("两栏") || low.contains("2欄")) {
+            cssToAppend.append(".grid{grid-template-columns:repeat(2,minmax(0,1fr)) !important;}\n");
+            changes.append("• 已改為兩欄卡片排版\n");
+        } else if (low.contains("三欄") || low.contains("三栏") || low.contains("3欄")) {
+            cssToAppend.append(".grid{grid-template-columns:repeat(3,minmax(0,1fr)) !important;}\n");
+            changes.append("• 已改為三欄卡片排版\n");
+        } else if (low.contains("單欄") || low.contains("单栏") || low.contains("一欄") || low.contains("1欄")) {
+            cssToAppend.append(".grid{grid-template-columns:1fr !important;}\n.item img{height:360px !important;}\n");
+            changes.append("• 已改為單欄大圖排版\n");
+        }
+        if (low.contains("圓角") || low.contains("圆角")) {
+            cssToAppend.append(".item{border-radius:28px !important;}\n");
+            changes.append("• 已加大卡片圓角\n");
+        } else if (low.contains("直角") || low.contains("方形")) {
+            cssToAppend.append(".item{border-radius:4px !important;}\n");
+            changes.append("• 已改為俐落直角卡片\n");
+        }
+
+        if (cssToAppend.length() > 0) {
+            html = appendCustomCssBlock(html, cssToAppend.toString());
+            changed = true;
+        }
+        return new HtmlPatchResult(html, changes.toString().trim(), changed);
+    }
+
+    /** 將自訂 CSS 累加注入 HTML 的 <style id="whyllm-custom-css"> 區塊中。 */
+    public static String appendCustomCssBlock(String html, String css) {
+        if (html == null || css == null || css.trim().isEmpty()) return html;
+        String cleanCss = css.replace("</style>", "").trim();
+        String marker = "<style id=\"whyllm-custom-css\">";
+        int idx = html.indexOf(marker);
+        if (idx >= 0) {
+            int endIdx = html.indexOf("</style>", idx);
+            if (endIdx > idx) {
+                return html.substring(0, endIdx) + "\n" + cleanCss + "\n" + html.substring(endIdx);
+            }
+        }
+        String block = "\n" + marker + "\n" + cleanCss + "\n</style>\n";
+        int headEnd = html.toLowerCase(Locale.US).indexOf("</head>");
+        if (headEnd >= 0) {
+            return html.substring(0, headEnd) + block + html.substring(headEnd);
+        }
+        return html + block;
     }
 
     /** 產生高質感、支援即時主題切換與放大預覽（Lightbox）的響應式相簿網站 HTML5，依自然語言自動套用配色與版型。 */

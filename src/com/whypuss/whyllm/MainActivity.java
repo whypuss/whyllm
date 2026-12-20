@@ -4061,27 +4061,52 @@ public class MainActivity extends Activity {
                             }
                         });
                         java.util.List<String> galleryImgs;
+                        String html = null;
                         if (isEditSite && hasPrevSite) {
-                            galleryImgs = UniversalReActAgent.listExistingGalleryImages(MainActivity.this);
-                            if (galleryImgs.isEmpty() && TermuxController.wantsUseLocalImagesForSite(text)) {
-                                galleryImgs = UniversalReActAgent.copyRecentImagesToPreviewGallery(
-                                    MainActivity.this, Math.max(6, PhoneTools.parseRequestedImageCount(text)), 0L);
+                            String existingHtml = UniversalReActAgent.readExistingPreviewHtml(MainActivity.this);
+                            TermuxController.HtmlPatchResult patched = TermuxController.patchExistingWebsiteHtml(existingHtml, text);
+                            if (patched.applied) {
+                                html = patched.updatedHtml;
+                                tLog.append("🎨 已在現有 `index.html` 上完成真實修改（保留既有圖片與先前所有樣式）：\n")
+                                    .append(patched.summary).append("\n");
+                            } else {
+                                // 若為自由樣式要求（非預設關鍵字），請本地模型只輸出 <css>...</css> 真實注入並寫檔！
+                                runOnUiThread(() -> {
+                                    if (targetSession == activeSession) placeholder[0].setText("🎨 正在請本地模型產生 CSS 補丁並寫入 index.html…");
+                                });
+                                GenerationConfig cssCfg = cfgCopy.copy();
+                                cssCfg.nPredict = 220;
+                                cssCfg.temperature = 0.2f;
+                                String cssRaw = activeAgentInfer(
+                                    "你是前端 CSS 專家。頁面的主要選擇器為 body、header、h1、header p、.grid、.item、.item img、.item figcaption。請只輸出一段可直接注入的純 CSS，嚴格用 <css>...</css> 包起來，不要解釋。",
+                                    "使用者修改需求：" + text + "\n請輸出 <css>...</css>：", null, cssCfg, null
+                                ).trim();
+                                String cssCode = extractXmlTag(cssRaw, "css");
+                                if (cssCode != null && !cssCode.trim().isEmpty()) {
+                                    html = TermuxController.appendCustomCssBlock(existingHtml, cssCode);
+                                    tLog.append("🎨 已由本地模型產生真實 CSS 補丁並寫入 `index.html`：\n```css\n")
+                                        .append(cssCode.trim()).append("\n```\n");
+                                }
                             }
+                            galleryImgs = UniversalReActAgent.listExistingGalleryImages(MainActivity.this);
                         } else if (TermuxController.wantsUseLocalImagesForSite(text)) {
                             galleryImgs = UniversalReActAgent.copyRecentImagesToPreviewGallery(
                                 MainActivity.this, Math.max(6, PhoneTools.parseRequestedImageCount(text)), 0L);
                         } else {
                             galleryImgs = java.util.Collections.emptyList();
                         }
-                        String html = TermuxController.buildGalleryWebsiteHtml(text, galleryImgs);
-                        String termCmd = TermuxController.buildTermuxWebsiteCommand(html);
-                        if (isEditSite) {
-                            tLog.append("🎨 已真實更新本機網站 `index.html`（套用你指定的新配色與高質感卡片排版，並完整保留 ").append(galleryImgs.size()).append(" 張圖片＋新增一鍵主題切換列）！\n");
-                        } else if (!galleryImgs.isEmpty()) {
-                            tLog.append("🖼️ 已自動從手機下載資料夾載入 ").append(galleryImgs.size()).append(" 張真實圖片並生成響應式相簿網站（支援點擊放大與主題切換）！\n");
-                        } else {
-                            tLog.append("🌐 偵測到「製作小網站」任務，已建立高質感響應式網頁：\n");
+
+                        if (html == null) {
+                            html = TermuxController.buildGalleryWebsiteHtml(text, galleryImgs);
+                            if (isEditSite) {
+                                tLog.append("🎨 已真實重建本機網站 `index.html`（套用你指定的新風格，並保留 ").append(galleryImgs.size()).append(" 張圖片＋主題切換列）！\n");
+                            } else if (!galleryImgs.isEmpty()) {
+                                tLog.append("🖼️ 已自動從手機下載資料夾載入 ").append(galleryImgs.size()).append(" 張真實圖片並生成響應式相簿網站（支援點擊放大與主題切換）！\n");
+                            } else {
+                                tLog.append("🌐 偵測到「製作小網站」任務，已建立高質感響應式網頁：\n");
+                            }
                         }
+                        String termCmd = TermuxController.buildTermuxWebsiteCommand(html);
 
                         // 步驟 1：寫入 Termux ~/mysite/index.html（Base64 零亂碼）並嘗試啟動 port 8080
                         if (TermuxController.wantsTermuxUi(text) && !termStopped[0]) {
