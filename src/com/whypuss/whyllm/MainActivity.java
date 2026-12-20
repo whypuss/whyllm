@@ -1367,18 +1367,34 @@ public class MainActivity extends Activity {
     // ==================== 4. 右上角 ⋮ 選單（1:1 PocketPal） ====================
 
     private void showTopRightMenu(View anchor) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(8), dp(8), dp(8), dp(8));
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        int menuW = Math.min(dp(268), dm.widthPixels - dp(24));
+        int maxH = Math.round(dm.heightPixels * 0.76f);
+
+        FrameLayout outer = new FrameLayout(this);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.WHITE);
         bg.setCornerRadius(dp(14));
         bg.setStroke(1, Color.parseColor("#ECEEEF"));
-        card.setBackground(bg);
-        card.setElevation(dpF(10));
+        outer.setBackground(bg);
+        outer.setElevation(dpF(10));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(true);
+        scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(6), dp(6), dp(6), dp(6));
+        scroll.addView(card, new ScrollView.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+        outer.addView(scroll, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
 
         PopupWindow popup = new PopupWindow(
-            card, dp(210), ViewGroup.LayoutParams.WRAP_CONTENT, true
+            outer, menuW, ViewGroup.LayoutParams.WRAP_CONTENT, true
         );
         popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         popup.setElevation(dpF(10));
@@ -1548,26 +1564,37 @@ public class MainActivity extends Activity {
             }
         ));
 
-        popup.showAsDropDown(anchor, -dp(168), dp(4));
+        // 動態量測總高度，超過螢幕 76% 時自動鎖定高度並啟用平滑滾動，避免底部選項被裁切
+        outer.measure(
+            View.MeasureSpec.makeMeasureSpec(menuW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        );
+        int desiredH = outer.getMeasuredHeight();
+        popup.setHeight(Math.min(desiredH, maxH));
+
+        int xOff = anchor.getWidth() - menuW;
+        popup.showAsDropDown(anchor, xOff, dp(4));
     }
 
     private View makePopupRow(Drawable icon, String label, boolean chevron, Runnable action) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(12), dp(13), dp(12), dp(13));
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
         row.setOnClickListener(v -> action.run());
 
         View iv = new View(this);
         iv.setBackground(icon);
-        LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(dp(20), dp(20));
-        ivLp.rightMargin = dp(14);
+        LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(dp(19), dp(19));
+        ivLp.rightMargin = dp(12);
         row.addView(iv, ivLp);
 
         TextView tv = new TextView(this);
         tv.setText(label);
         tv.setTextColor(Color.parseColor("#1F2937"));
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
         tv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         row.addView(tv);
 
