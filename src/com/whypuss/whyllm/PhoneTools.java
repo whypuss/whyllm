@@ -127,7 +127,10 @@ public class PhoneTools {
             String q = s.replaceFirst("^(搜尋|搜索|[Ss]earch)\\s+", "").trim();
             if (!q.isEmpty()) return webSearch(ctx, q);
         }
-        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+        // 僅當整句「純粹只是一條網址」（沒有任何中文說明、空白或後續任務）時才直接開啟瀏覽器；
+        // 若網址後方帶有提問、解釋、研究、下載等指令，必須交給雲端/本地模型完整處理！
+        if ((lower.startsWith("http://") || lower.startsWith("https://"))
+            && s.matches("^https?://[\\x21-\\x7E]+$")) {
             return openUrl(ctx, s);
         }
 

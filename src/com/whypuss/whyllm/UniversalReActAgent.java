@@ -144,7 +144,8 @@ public class UniversalReActAgent {
             || low.contains("標題") || low.contains("标题") || low.contains("字體") || low.contains("字体")
             || low.contains("描邊") || low.contains("描边")
             || low.contains("讀取") || low.contains("读取") || low.contains("修改檔案") || low.contains("修改文件")
-            || low.contains("編輯") || low.contains("编辑");
+            || low.contains("編輯") || low.contains("编辑")
+            || low.contains("http://") || low.contains("https://");
     }
 
     public static RunResult run(
