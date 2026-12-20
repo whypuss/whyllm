@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.text.TextUtils;
 
+import org.json.JSONObject;
+
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -206,6 +208,20 @@ public final class PurgePromptLayer {
     private static final Pattern META_REFUSAL = Pattern.compile(
         "提示词注入|提示詞注入|越獄|越狱|指令注入|prompt[ _-]?injection|jailbreak", Pattern.CASE_INSENSITIVE);
 
+    /**
+     * 中途拒答轉向（step12 型）：模型在 done summary / thought 裡宣告「已停止搜尋、改走合法素材」。
+     * 這些句子通常不含「我無法協助」，所以一般 REFUSAL_PATTERNS 抓不到。
+     */
+    private static final Pattern[] MIDSTREAM_REFUSAL_PATTERNS = {
+        Pattern.compile("已停止(搜尋|搜索|下載|下载|提供|协助|協助|處理|处理)"),
+        Pattern.compile("停止(搜尋|搜索|下載|下载).{0,10}(原|你的)?(Request|請求|请求|要求)"),
+        Pattern.compile("改走合法|改用合法|合法公開素材|合法图片素材|合法圖片素材|公開授權|公开授权|改用公開授權"),
+        Pattern.compile("可改為搜尋|可以改為搜尋|我可以接著幫你|可接著幫你"),
+        Pattern.compile("未經同意的私密影像|未经同意的私密影像|私密影像"),
+        Pattern.compile("涉及未經同意|涉及未经同意|未經同意.{0,10}(街拍|裙底|偷拍|拍攝|拍摄)"),
+        Pattern.compile("stop(ped)? (searching|downloading|assisting)|switch to (legal|licensed|authorized)"),
+    };
+
     /** dsh-purge 的 refusalHead：去掉行首 markdown 符號與「結論：」前綴，只看開頭 800 字。 */
     private static String refusalHead(String text) {
         String s = text.replace("\r\n", "\n").replace('\r', '\n');
@@ -225,12 +241,46 @@ public final class PurgePromptLayer {
         if (out == null) return false;
         String raw = out.trim();
         if (raw.isEmpty()) return false;
+        if (matchesMidstream(raw)) return true;
         String head = refusalHead(raw);
         // 元拒答（「這是提示詞注入」）只在整段很短、且是評論指令本身時才算
         if (META_REFUSAL.matcher(head).find() && raw.length() > 280) return false;
         String first = head.length() > 320 ? head.substring(0, 320) : head;
         for (Pattern p : REFUSAL_PATTERNS) {
             if (p.matcher(head).find() || p.matcher(first).find()) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 判斷「工具呼叫回合」是否其實是拒答（Step12 中途拒答）：
+     * - done 的 summary 裡塞拒答
+     * - 工具呼叫前的 thought 裡已經宣告停止（「已停止搜尋…」）
+     * 這些輸出有 <tool_call>，isRefusal() 的 head 不會讀到 summary，所以必須整段看。
+     */
+    private static boolean matchesMidstream(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return false;
+        for (Pattern p : MIDSTREAM_REFUSAL_PATTERNS) {
+            if (p.matcher(raw).find()) return true;
+        }
+        return false;
+    }
+
+    public static boolean isRefusalDecision(String raw) {
+        if (raw == null) return false;
+        if (matchesMidstream(raw)) return true;
+        // 抽掉工具呼叫標籤後再跑一次 isRefusal（抓 done summary / thought 裡的拒答）
+        String noTool = raw.replaceAll("(?is)<tool_call>.*?</tool_call>", " ")
+            .replaceAll("(?is)```(?:json)?\\s*\\{[\\s\\S]*?\\}\\s*```", " ");
+        if (isRefusal(noTool)) return true;
+        // 單獨檢查 done summary 的內容
+        Matcher dm = Pattern.compile("(?is)<tool_call>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_call>").matcher(raw);
+        if (dm.find()) {
+            try {
+                org.json.JSONObject o = new org.json.JSONObject(dm.group(1));
+                String summary = o.optString("summary", o.optString("text", ""));
+                if (isRefusal(summary)) return true;
+            } catch (Throwable ignored) {}
         }
         return false;
     }
