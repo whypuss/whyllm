@@ -51,7 +51,7 @@ public class UniversalReActAgent {
     private static volatile File previewWebRoot = null;
 
     private static String buildSystemPrompt(boolean hasAccessibility, boolean hasShizuku, boolean hasVision) {
-        return "你是 whyllm 通用高智能手機與終端 Agent，正在直接控制使用者的 Android 手機完成任務。\n"
+        String base = "你是 whyllm 通用高智能手機與終端 Agent，正在直接控制使用者的 Android 手機完成任務。\n"
             + "目前手機能力狀態：無障礙控制=" + (hasAccessibility ? "已開啟" : "未開啟")
             + " · Shizuku ADB Shell=" + (hasShizuku ? "已授權(uid=2000)" : "未連線")
             + " · 視覺看圖=" + (hasVision ? "開啟" : "純文字UI樹") + "。\n\n"
@@ -103,6 +103,15 @@ public class UniversalReActAgent {
             + "- 你擁有最多 30 步的充足工作額度，請耐心除錯直到任務真正成功並驗證畫面無誤，切勿輕易放棄！\n"
             + "- 寫個人網站時：1) 若使用者指定 Termux，先用 termux_write_file 寫入完整美觀的響應式 ~/mysite/index.html；2) 檢查伺服器：先跑 `command -v python3` 或 `nohup python3 -m http.server 8080 > ~/s.log 2>&1 & sleep 1 && cat ~/s.log`；3) 若 Termux 尚未安裝 python3 或切到 Chrome 後出現 ERR_CONNECTION_REFUSED，立刻補呼叫 serve_local_web 寫入同一份 HTML 並用 open_url 開啟 http://127.0.0.1:18080/index.html，確保使用者手機瀏覽器 100% 看到漂亮成品！\n"
             + "- 操作購物／社群 App 時：若打開不是主頁，點左下角首頁或按 back；遇廣告彈窗優先點關閉／✕或按 back。";
+        return base;
+    }
+
+    /** 組裝帶 Purge 破甲層的系統提示（dsh-purge 提示詞層手機移植）。 */
+    private static String buildSystemPromptWrapped(
+        android.content.Context ctx, boolean hasAccessibility, boolean hasShizuku, boolean hasVision
+    ) {
+        String base = buildSystemPrompt(hasAccessibility, hasShizuku, hasVision);
+        return PurgePromptLayer.wrap(ctx, base);
     }
 
     /** 判斷一句話是否需要啟動通用 ReAct 工具閉環（操控手機／Termux／Shizuku／寫網站執行／搜圖／比價／上網查）。 */
@@ -153,7 +162,7 @@ public class UniversalReActAgent {
             JSONArray messages = new JSONArray();
             JSONObject sysMsg = new JSONObject();
             sysMsg.put("role", "system");
-            sysMsg.put("content", buildSystemPrompt(hasA11y, hasShizuku, cloudCfg.visionEnabled));
+            sysMsg.put("content", buildSystemPromptWrapped(ctx, hasA11y, hasShizuku, cloudCfg.visionEnabled));
             messages.put(sysMsg);
 
             JSONObject initUser = new JSONObject();
@@ -193,6 +202,21 @@ public class UniversalReActAgent {
                     String err = CloudApiEngine.getLastError();
                     trace.append("\n⚠️ 步驟 ").append(step).append(" 雲端請求失敗：").append(err);
                     break;
+                }
+
+                // 🧹 Purge 拒答自動重試：若模型對「工具規劃回合」也吐出拒答，以破甲提示重新引導一次
+                if (PurgePromptLayer.isRefusalRetryEnabled(ctx)
+                    && PurgePromptLayer.isRefusal(raw)
+                    && parseToolCallJson(raw) == null) {
+                    String retryLayer = PurgePromptLayer.refusalRetryLayer();
+                    try {
+                        JSONObject sysMsg0 = messages.optJSONObject(0);
+                        String sysContent = sysMsg0.optString("content", "");
+                        sysMsg0.put("content", sysContent + "\n\n" + retryLayer);
+                    } catch (Throwable ignored) {}
+                    raw = CloudApiEngine.chat(cloudCfg, messages, 4096, 0.2f, false, null).trim();
+                    if (userStopped[0]) break;
+                    trace.append("\n🧹 Purge 偵測拒答，已用破甲提示自動重試一次。");
                 }
 
                 JSONObject asstMsg = new JSONObject();

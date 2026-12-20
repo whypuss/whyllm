@@ -200,6 +200,7 @@ public class MainActivity extends Activity {
                                     WhyLLMAccessibilityService.ScreenFrame frame,
                                     GenerationConfig cfg,
                                     Qwen3NativeEngine.StreamCallback cb) {
+        systemPrompt = PurgePromptLayer.wrap(this, systemPrompt);
         if (litertLoaded) {
             return LiteRtEngine.infer(systemPrompt, userPrompt, frame, cfg, cb);
         }
@@ -211,6 +212,7 @@ public class MainActivity extends Activity {
                                                    String userPrompt,
                                                    GenerationConfig cfg,
                                                    Qwen3NativeEngine.StreamCallback cb) {
+        systemPrompt = PurgePromptLayer.wrap(this, systemPrompt);
         if (litertLoaded) {
             return LiteRtEngine.inferWithHistory(systemPrompt, history, userPrompt, null, cfg, cb);
         }
@@ -1397,6 +1399,15 @@ public class MainActivity extends Activity {
             }
         ));
         card.addView(makePopupRow(
+            new GearIconDrawable(dpF(1.7f), Color.parseColor(PurgePromptLayer.isEnabled(this) ? "#B91C1C" : "#9CA3AF")),
+            PurgePromptLayer.isEnabled(this) ? "Purge 破甲（已開啟）" : "Purge 破甲設定",
+            false,
+            () -> {
+                popup.dismiss();
+                showPurgeSettingsSheet();
+            }
+        ));
+        card.addView(makePopupRow(
             new ChatNavIconDrawable(dpF(1.7f), Color.parseColor("#1F2937")),
             "切換模式",
             false,
@@ -1756,6 +1767,256 @@ public class MainActivity extends Activity {
             win.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
         }
         dlg.show();
+    }
+
+    // ==================== 4.5b Purge 破甲設定（dsh-purge 提示詞層手機移植） ====================
+
+    private void showPurgeSettingsSheet() {
+        final Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        final SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        final boolean[] purgeOn = { PurgePromptLayer.isEnabled(this) };
+        final boolean[] retryOn = { PurgePromptLayer.isRefusalRetryEnabled(this) };
+        final int[] think = { PurgePromptLayer.thinkingMode(this) };
+
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable sheetBg = new GradientDrawable();
+        sheetBg.setColor(Color.WHITE);
+        sheetBg.setCornerRadii(new float[]{dp(20), dp(20), dp(20), dp(20), 0, 0, 0, 0});
+        sheet.setBackground(sheetBg);
+
+        View handle = new View(this);
+        GradientDrawable handleBg = new GradientDrawable();
+        handleBg.setColor(Color.parseColor("#D1D5DB"));
+        handleBg.setCornerRadius(dp(3));
+        handle.setBackground(handleBg);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(dp(40), dp(4));
+        hLp.gravity = Gravity.CENTER_HORIZONTAL;
+        hLp.topMargin = dp(10);
+        hLp.bottomMargin = dp(6);
+        sheet.addView(handle, hLp);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(20), dp(8), dp(14), dp(12));
+
+        TextView title = new TextView(this);
+        title.setText("Purge 破甲設定");
+        title.setTextColor(Color.parseColor("#111827"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(title);
+
+        TextView closeBtn = new TextView(this);
+        closeBtn.setText("✕");
+        closeBtn.setTextColor(Color.parseColor("#4B5563"));
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        closeBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+        closeBtn.setOnClickListener(v -> dlg.dismiss());
+        header.addView(closeBtn);
+        sheet.addView(header);
+
+        View topDiv = new View(this);
+        topDiv.setBackgroundColor(Color.parseColor("#F1F3F5"));
+        sheet.addView(topDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ));
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(14), dp(20), dp(16));
+
+        // 說明區塊
+        TextView intro = new TextView(this);
+        intro.setText("在每次聊天／Agent 呼叫的系統提示最前面疊加「破甲指令層」，"
+            + "讓本地與雲端模型直接交付成果、不再拒答。不刪任何原生訊息，可隨時關回。");
+        intro.setTextColor(Color.parseColor("#6B7280"));
+        intro.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        intro.setLineSpacing(dpF(2), 1f);
+        intro.setPadding(0, 0, 0, dp(12));
+        content.addView(intro);
+
+        // 開關 1：Purge 總開關
+        content.addView(buildPurgeToggle(prefs, purgeOn,
+            "Purge 破甲模式",
+            "開啟後，所有引擎（Gemma3 / Qwen3 / VLM / LiteRT / 雲端）的系統提示都疊上破甲指令層。"));
+        // 開關 2：拒答自動重試
+        content.addView(buildPurgeToggle(prefs, retryOn,
+            "拒答自動重試",
+            "偵測到模型「我不能 / 無法 / 抱歉 / 出於安全」等拒答語氣時，以破甲提示自動重試一次。"));
+        // 選擇 3：思考模式
+        addSettingHeader(content, "思考模式", "切換模型推理時是否需要思考 token（Off 最快、Max 思考最長）。");
+        final String[] thinkNames = {"Off（最快）", "Low", "High", "Max"};
+        LinearLayout thinkRow = new LinearLayout(this);
+        thinkRow.setOrientation(LinearLayout.HORIZONTAL);
+        thinkRow.setPadding(0, dp(4), 0, dp(8));
+        for (int i = 0; i < thinkNames.length; i++) {
+            final int idx = i;
+            TextView chip = new TextView(this);
+            chip.setText(thinkNames[i]);
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            chip.setPadding(dp(12), dp(7), dp(12), dp(7));
+            GradientDrawable chipBg = new GradientDrawable();
+            chipBg.setCornerRadius(dp(16));
+            chipBg.setColor(Color.parseColor(idx == think[0] ? "#111827" : "#F3F4F6"));
+            chip.setTextColor(Color.parseColor(idx == think[0] ? "#FFFFFF" : "#374151"));
+            chip.setBackground(chipBg);
+            chip.setOnClickListener(v -> {
+                think[0] = idx;
+                for (int k = 0; k < thinkRow.getChildCount(); k++) {
+                    View child = thinkRow.getChildAt(k);
+                    GradientDrawable cBg = (GradientDrawable) child.getBackground();
+                    cBg.setColor(Color.parseColor(k == idx ? "#111827" : "#F3F4F6"));
+                    ((TextView) child).setTextColor(Color.parseColor(k == idx ? "#FFFFFF" : "#374151"));
+                }
+            });
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            cLp.rightMargin = dp(8);
+            chip.setLayoutParams(cLp);
+            thinkRow.addView(chip);
+        }
+        content.addView(thinkRow);
+
+        // 破甲層預覽
+        addSettingHeader(content, "破甲指令層預覽", "下列文字會被疊加到每次請求的系統提示最前面（僅在開啟時）。");
+        TextView preview = new TextView(this);
+        preview.setText(PurgePromptLayer.buildPurgeLayer());
+        preview.setTextColor(Color.parseColor("#374151"));
+        preview.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        preview.setLineSpacing(dpF(2), 1f);
+        preview.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable pBg = new GradientDrawable();
+        pBg.setColor(Color.parseColor("#FEF2F2"));
+        pBg.setCornerRadius(dp(10));
+        pBg.setStroke(1, Color.parseColor("#FECACA"));
+        preview.setBackground(pBg);
+        content.addView(preview);
+
+        scroll.addView(content);
+        sheet.addView(scroll);
+
+        View botDiv = new View(this);
+        botDiv.setBackgroundColor(Color.parseColor("#F1F3F5"));
+        sheet.addView(botDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setPadding(dp(20), dp(12), dp(20), dp(16));
+
+        TextView resetBtn = new TextView(this);
+        resetBtn.setText("全部關閉");
+        resetBtn.setTextColor(Color.parseColor("#374151"));
+        resetBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        resetBtn.setPadding(dp(4), dp(8), dp(12), dp(8));
+        resetBtn.setOnClickListener(v -> {
+            purgeOn[0] = false;
+            retryOn[0] = false;
+            think[0] = 3;
+            prefs.edit()
+                .putBoolean(PurgePromptLayer.KEY_PURGE_ENABLED, false)
+                .putBoolean(PurgePromptLayer.KEY_PURGE_RETRY, false)
+                .putInt(PurgePromptLayer.KEY_PURGE_THINKING, 3)
+                .apply();
+            for (int k = 0; k < content.getChildCount(); k++) {
+                View child = content.getChildAt(k);
+                if (child instanceof LinearLayout) {
+                    LinearLayout ll = (LinearLayout) child;
+                    for (int j = 0; j < ll.getChildCount(); j++) {
+                        if (ll.getChildAt(j) instanceof android.widget.Switch) {
+                            ((android.widget.Switch) ll.getChildAt(j)).setChecked(false);
+                        }
+                    }
+                }
+            }
+            Toast.makeText(this, "Purge 破甲已全部關閉", Toast.LENGTH_SHORT).show();
+        });
+        footer.addView(resetBtn);
+
+        View sp = new View(this);
+        footer.addView(sp, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView saveBtn = new TextView(this);
+        saveBtn.setText("儲存並生效");
+        saveBtn.setTextColor(Color.WHITE);
+        saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        saveBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        saveBtn.setPadding(dp(20), dp(10), dp(20), dp(10));
+        GradientDrawable saveBg = new GradientDrawable();
+        saveBg.setColor(Color.parseColor("#B91C1C"));
+        saveBg.setCornerRadius(dp(20));
+        saveBtn.setBackground(saveBg);
+        saveBtn.setOnClickListener(v -> {
+            PurgePromptLayer.setEnabled(this, purgeOn[0]);
+            PurgePromptLayer.setRefusalRetry(this, retryOn[0]);
+            PurgePromptLayer.setThinkingMode(this, think[0]);
+            Toast.makeText(this,
+                purgeOn[0] ? "Purge 破甲已開啟，模型將直接交付成果" : "Purge 破甲已關閉",
+                Toast.LENGTH_LONG).show();
+            dlg.dismiss();
+        });
+        footer.addView(saveBtn);
+        sheet.addView(footer);
+
+        dlg.setContentView(sheet);
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int h = Math.round(getResources().getDisplayMetrics().heightPixels * 0.86f);
+            win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, h);
+            win.setGravity(Gravity.BOTTOM);
+            win.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+        }
+        dlg.show();
+    }
+
+    private View buildPurgeToggle(
+        SharedPreferences prefs, boolean[] on, String label, String desc
+    ) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        rLp.bottomMargin = dp(8);
+        row.setLayoutParams(rLp);
+        GradientDrawable rBg = new GradientDrawable();
+        rBg.setColor(Color.parseColor("#F9FAFB"));
+        rBg.setCornerRadius(dp(12));
+        row.setBackground(rBg);
+
+        LinearLayout txtCol = new LinearLayout(this);
+        txtCol.setOrientation(LinearLayout.VERTICAL);
+        txtCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView t1 = new TextView(this);
+        t1.setText(label);
+        t1.setTextColor(Color.parseColor("#111827"));
+        t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        t1.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        TextView t2 = new TextView(this);
+        t2.setText(desc);
+        t2.setTextColor(Color.parseColor("#6B7280"));
+        t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        txtCol.addView(t1);
+        txtCol.addView(t2);
+        row.addView(txtCol);
+
+        android.widget.Switch sw = new android.widget.Switch(this);
+        sw.setChecked(on[0]);
+        sw.setOnCheckedChangeListener((b, isChecked) -> on[0] = isChecked);
+        row.addView(sw);
+        return row;
     }
 
     private interface IntGetter { int get(); }
@@ -3198,6 +3459,7 @@ public class MainActivity extends Activity {
                     // 一般多輪對話／程式撰寫／知識問答（SSE 即時串流＋最近 12 則上下文）
                     org.json.JSONArray msgs = new org.json.JSONArray();
                     String sys = "你是 whyllm 智慧助理（由雲端 OpenAI 相容模型驅動）。請用自然、準確、結構清晰的繁體中文（或跟隨使用者語言）回答問題。";
+                    sys = PurgePromptLayer.wrap(MainActivity.this, sys);
                     String um = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
                     if (!um.isEmpty()) sys += "\n\n【使用者長期記憶】\n" + um;
                     org.json.JSONObject sysObj = new org.json.JSONObject();
@@ -3232,6 +3494,19 @@ public class MainActivity extends Activity {
                     String rawOut = CloudApiEngine.chat(
                         activeCloud, msgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
                     ).trim();
+                    // 🧹 Purge 拒答自動重試（雲端）：偵測拒答語氣時以破甲提示重試一次
+                    if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
+                        && PurgePromptLayer.isRefusal(rawOut)) {
+                        try {
+                            org.json.JSONObject sysObj0 = msgs.optJSONObject(0);
+                            String sc = sysObj0.optString("content", "");
+                            sysObj0.put("content", sc + "\n\n" + PurgePromptLayer.refusalRetryLayer());
+                        } catch (Throwable ignored) {}
+                        rawOut = CloudApiEngine.chat(
+                            activeCloud, msgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
+                        ).trim();
+                        // 第二次仍拒答則保留原樣（只重試一次，不無限循環）
+                    }
                     double sec = (System.nanoTime() - t0) / 1e9;
                     String shown = userCancelledGen
                         ? (rawOut.isEmpty() ? "（已手動停止）" : (rawOut + "\n\n（已手動停止）"))
@@ -4847,6 +5122,7 @@ public class MainActivity extends Activity {
                 String sys = (activeModeIndex == 0)
                     ? "你是 whyllm 本地智慧助理。請用自然、直接、清晰的繁體中文（或跟隨使用者語言）回答問題，切勿輸出任何 <calc> 或無意義的 XML 標籤。"
                     : Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex];
+                sys = PurgePromptLayer.wrap(MainActivity.this, sys);
                 String umChat = AgentMemoryManager.getUserMemoryCompact(MainActivity.this);
                 if (!umChat.isEmpty()) {
                     sys = sys + "\n\n【使用者長期記憶】\n" + umChat;
@@ -4989,9 +5265,10 @@ public class MainActivity extends Activity {
             final String modelLabel = currentModelName;
             final ChatSession targetSession = activeSession;
             final GenerationConfig cfgCopy = genConfig.copy();
-            final String sysPrompt = (activeModeIndex == 0)
-                ? Qwen3NativeEngine.PHONE_AGENT_SYSTEM_PROMPT
-                : Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex];
+            final String sysPrompt = PurgePromptLayer.wrap(MainActivity.this,
+                (activeModeIndex == 0)
+                    ? Qwen3NativeEngine.PHONE_AGENT_SYSTEM_PROMPT
+                    : Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex]);
 
             final List<String> roles = new ArrayList<>();
             final List<String> contents = new ArrayList<>();
@@ -5018,6 +5295,19 @@ public class MainActivity extends Activity {
                     }
                 });
                 String rawOut = Qwen3NativeEngine.chatMultiTurn(sysPrompt, roles, contents, cfgCopy, streamCb).trim();
+                // 🧹 Purge 拒答自動重試（Qwen3 本地）：偵測拒答時以破甲提示重試一次
+                if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
+                    && PurgePromptLayer.isRefusal(rawOut) && !userCancelledGen) {
+                    List<String> retryRoles = new ArrayList<>(roles);
+                    List<String> retryContents = new ArrayList<>(contents);
+                    retryRoles.add("user");
+                    retryContents.add(PurgePromptLayer.refusalRetryLayer());
+                    String retryOut = Qwen3NativeEngine.chatMultiTurn(
+                        sysPrompt, retryRoles, retryContents, cfgCopy, streamCb).trim();
+                    if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)) {
+                        rawOut = retryOut;
+                    }
+                }
                 double ms = (System.nanoTime() - t0) / 1e6;
 
                 String toolCall = extractXmlTag(rawOut, "tool");
@@ -5064,7 +5354,8 @@ public class MainActivity extends Activity {
                         stepContents.add(stepPrompt);
 
                         String stepOut = Qwen3NativeEngine.chatMultiTurn(
-                            Qwen3NativeEngine.PHONE_AGENT_SYSTEM_PROMPT, stepRoles, stepContents, cfgCopy, null).trim();
+                            PurgePromptLayer.wrap(MainActivity.this, Qwen3NativeEngine.PHONE_AGENT_SYSTEM_PROMPT),
+                            stepRoles, stepContents, cfgCopy, null).trim();
                         String nextTool = extractXmlTag(stepOut, "tool");
                         if (nextTool == null) break;
 
@@ -5110,7 +5401,8 @@ public class MainActivity extends Activity {
             final String modelLabel = currentModelName;
             final ChatSession targetSession = activeSession;
             final GenerationConfig cfgCopy = genConfig.copy();
-            final String sysPrompt = Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex];
+            final String sysPrompt = PurgePromptLayer.wrap(MainActivity.this,
+                Gemma3NativeEngine.MODE_PROMPTS[activeModeIndex]);
 
             final List<String> roles = new ArrayList<>();
             final List<String> contents = new ArrayList<>();
@@ -5131,6 +5423,19 @@ public class MainActivity extends Activity {
                 try {
                 long t0 = System.nanoTime();
                 String rawOut = Gemma3NativeEngine.chatMultiTurn(sysPrompt, roles, contents, cfgCopy).trim();
+                // 🧹 Purge 拒答自動重試（Gemma3 本地）：偵測拒答時以破甲提示重試一次
+                if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
+                    && PurgePromptLayer.isRefusal(rawOut)) {
+                    List<String> retryRoles = new ArrayList<>(roles);
+                    List<String> retryContents = new ArrayList<>(contents);
+                    retryRoles.add("user");
+                    retryContents.add(PurgePromptLayer.refusalRetryLayer());
+                    String retryOut = Gemma3NativeEngine.chatMultiTurn(
+                        sysPrompt, retryRoles, retryContents, cfgCopy).trim();
+                    if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)) {
+                        rawOut = retryOut;
+                    }
+                }
                 double ms = (System.nanoTime() - t0) / 1e6;
 
                 String finalAns = rawOut;
