@@ -3973,8 +3973,8 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                // 💻 Termux ＋ Shizuku 雙通道終端操控管線（1~3 秒秒級執行，告別對著黑底終端空等 43 秒！）
-                if (TermuxController.isTermuxOrShizukuTask(text)) {
+                // 💻 Termux ＋ Shizuku 雙通道終端操控管線（含「用下載圖片寫成網站」免誤觸搜圖！）
+                if (TermuxController.isTermuxOrShizukuTask(text) || TermuxController.isLocalGallerySiteOnlyTask(text)) {
                     String lowT = text.toLowerCase();
                     // 若純粹要求連線／授權 Shizuku
                     if (lowT.contains("shizuku") && (lowT.contains("連") || lowT.contains("连") || lowT.contains("授權") || lowT.contains("授权") || lowT.contains("狀態") || lowT.contains("状态"))) {
@@ -4010,11 +4010,21 @@ public class MainActivity extends Activity {
                     // 0. 若任務是「用 Termux 製作小網站」：直接走多步確定性建站管線（寫入 Termux + 啟動 whyllm 內建穩定預覽伺服器 + 自動打開 Chrome！）
                     if (TermuxController.isMiniWebsiteTask(text)) {
                         runOnUiThread(() -> {
-                            if (targetSession == activeSession) placeholder[0].setText("🌐 正在生成網站 HTML 並寫入 Termux…");
+                            if (targetSession == activeSession) placeholder[0].setText("🌐 正在掃描已下載圖片並生成相簿網站…");
                         });
-                        String html = TermuxController.buildStarterWebsiteHtml(text);
+                        java.util.List<String> galleryImgs = TermuxController.wantsUseLocalImagesForSite(text)
+                            ? UniversalReActAgent.copyRecentImagesToPreviewGallery(
+                                MainActivity.this, Math.max(6, PhoneTools.parseRequestedImageCount(text)), 0L)
+                            : java.util.Collections.emptyList();
+                        String html = galleryImgs.isEmpty()
+                            ? TermuxController.buildStarterWebsiteHtml(text)
+                            : TermuxController.buildGalleryWebsiteHtml(text, galleryImgs);
                         String termCmd = TermuxController.buildTermuxWebsiteCommand(html);
-                        tLog.append("🌐 偵測到「製作小網站」任務，已自動切換多步驟建站流程（避免本地小模型幻覺指令 `termux::install` 中斷）：\n");
+                        if (!galleryImgs.isEmpty()) {
+                            tLog.append("🖼️ 已自動從手機下載資料夾載入 ").append(galleryImgs.size()).append(" 張真實圖片並生成響應式相簿網站（支援點擊放大）！\n");
+                        } else {
+                            tLog.append("🌐 偵測到「製作小網站」任務，已自動切換多步驟建站流程（若要嵌入本地圖片，請先確認 Download 資料夾內有圖片）：\n");
+                        }
 
                         // 步驟 1：寫入 Termux ~/mysite/index.html（Base64 零亂碼）並嘗試啟動 port 8080
                         if (TermuxController.wantsTermuxUi(text) && !termStopped[0]) {
@@ -4813,6 +4823,36 @@ public class MainActivity extends Activity {
                                         "已觸發下載 " + downloadedCount + "/" + targetImgCount + " 張", 100.0);
                                     taskSucceeded = true;
                                     finalDoneMsg = "已透過 Chrome Google 圖片搜尋並觸發下載 " + downloadedCount + "/" + targetImgCount + " 張圖片";
+
+                                    // 若使用者同時要求「下載後寫成一個網站」，自動串接：等檔案落盤 → 建相簿網頁 → 開本機伺服器 → 打開瀏覽器預覽！
+                                    if (TermuxController.isMiniWebsiteTask(text) && !userStopped[0]) {
+                                        fastSvc.updateHud("🌐 正在生成相簿網站", "等待圖片寫入相冊後自動建站並預覽…", AgentFloatingHud.Mood.THINKING, true);
+                                        for (int w = 0; w < 18 && !userStopped[0]; w++) {
+                                            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                                        }
+                                        if (!userStopped[0]) {
+                                            int wantN = Math.max(downloadedCount, Math.max(3, targetImgCount));
+                                            java.util.List<String> gal = UniversalReActAgent.copyRecentImagesToPreviewGallery(
+                                                MainActivity.this, wantN, System.currentTimeMillis() - 180_000L
+                                            );
+                                            String siteHtml = gal.isEmpty()
+                                                ? TermuxController.buildStarterWebsiteHtml(text)
+                                                : TermuxController.buildGalleryWebsiteHtml(text, gal);
+                                            try {
+                                                String siteUrl = UniversalReActAgent.publishLocalPreviewSite(MainActivity.this, "index.html", siteHtml);
+                                                log.append("\n\n🌐 [自動接續建站完成]：已收錄 ").append(gal.size())
+                                                   .append(" 張本地圖片並啟動相簿網站 → ").append(siteUrl);
+                                                android.content.Intent viewIntent = new android.content.Intent(
+                                                    android.content.Intent.ACTION_VIEW, android.net.Uri.parse(siteUrl)
+                                                );
+                                                viewIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                                startActivity(viewIntent);
+                                                finalDoneMsg += "，並已自動建成相簿網站：" + siteUrl;
+                                            } catch (Throwable st) {
+                                                log.append("\n\n⚠️ [自動建站失敗]：").append(st.getMessage());
+                                            }
+                                        }
+                                    }
                                     AgentMemoryManager.upsertSkill(
                                         MainActivity.this,
                                         wm.activePackage.isEmpty() ? "com.android.chrome" : wm.activePackage,

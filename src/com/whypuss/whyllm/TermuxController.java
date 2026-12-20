@@ -299,6 +299,72 @@ public class TermuxController {
             + "</main>\n</body>\n</html>";
     }
 
+    /** 判斷使用者是否要求「把已下載的圖片做成網站」（避免誤觸發 Google 搜尋，直接讀取本地圖片建相簿網頁）。 */
+    public static boolean wantsUseLocalImagesForSite(String text) {
+        if (text == null) return false;
+        String low = text.toLowerCase(Locale.US);
+        boolean mentionsImg = low.contains("圖") || low.contains("图") || low.contains("相片")
+            || low.contains("照片") || low.contains("相冊") || low.contains("相册") || low.contains("image") || low.contains("photo");
+        return isMiniWebsiteTask(text) && mentionsImg;
+    }
+
+    /** 判斷是否單純「用現有下載圖片建站」（不需要先上網搜新圖）。 */
+    public static boolean isLocalGallerySiteOnlyTask(String text) {
+        if (!wantsUseLocalImagesForSite(text)) return false;
+        String low = text.toLowerCase(Locale.US);
+        boolean wantsSearchNew = low.contains("網上") || low.contains("网上")
+            || low.contains("上網") || low.contains("上网")
+            || low.contains("打開網站") || low.contains("打开网站")
+            || low.contains("搜圖") || low.contains("搜图")
+            || low.contains("搜尋") || low.contains("搜索")
+            || low.contains("找") || low.contains("搵") || low.contains("搜");
+        return !wantsSearchNew;
+    }
+
+    /** 產生帶真實本地圖片的響應式相簿網站 HTML5（含點擊放大 Lightbox 預覽）。 */
+    public static String buildGalleryWebsiteHtml(String userRequest, java.util.List<String> imageRelPaths) {
+        if (imageRelPaths == null || imageRelPaths.isEmpty()) {
+            return buildStarterWebsiteHtml(userRequest);
+        }
+        String safeTitle = (userRequest == null ? "我的圖片相簿網站" : userRequest)
+            .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace("使用termux", "").replace("用termux", "").replace("Termux", "")
+            .replace("termux", "").replace("幫我", "").replace("帮我", "")
+            .replace("打開網站", "").replace("寫成一個網站", "").replace("做成網站", "").trim();
+        if (safeTitle.isEmpty() || safeTitle.length() > 30) safeTitle = "我的圖片相簿網站";
+
+        StringBuilder cards = new StringBuilder();
+        for (int i = 0; i < imageRelPaths.size(); i++) {
+            String src = imageRelPaths.get(i);
+            cards.append("<figure class=\"item\" onclick=\"openLb('").append(src).append("')\">")
+                 .append("<img src=\"").append(src).append("\" alt=\"Image ").append(i + 1).append("\" loading=\"lazy\">")
+                 .append("<figcaption>圖片 #").append(i + 1).append("</figcaption></figure>\n");
+        }
+        return "<!DOCTYPE html>\n<html lang=\"zh-Hant\">\n<head>\n"
+            + "<meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\">\n"
+            + "<title>" + safeTitle + "</title>\n<style>\n"
+            + "*{box-sizing:border-box;margin:0;padding:0}\n"
+            + "body{font-family:-apple-system,BlinkMacSystemFont,'Noto Sans TC',sans-serif;background:#0f172a;color:#f8fafc;min-height:100vh;padding:24px 16px}\n"
+            + ".wrap{max-width:960px;margin:0 auto}\n"
+            + "header{text-align:center;margin-bottom:24px}\n"
+            + "h1{font-size:26px;margin-bottom:6px;background:linear-gradient(90deg,#60a5fa,#c084fc);-webkit-background-clip:text;-webkit-text-fill-color:transparent}\n"
+            + "header p{color:#94a3b8;font-size:14px}\n"
+            + ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}\n"
+            + ".item{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);border-radius:16px;overflow:hidden;cursor:pointer;transition:transform .2s}\n"
+            + ".item:hover{transform:translateY(-3px)}\n"
+            + ".item img{width:100%;height:240px;object-fit:cover;display:block}\n"
+            + ".item figcaption{padding:10px 12px;font-size:13px;color:#cbd5e1;text-align:center}\n"
+            + "#lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.9);z-index:99;align-items:center;justify-content:center;padding:16px}\n"
+            + "#lb img{max-width:100%;max-height:92vh;border-radius:12px}\n"
+            + "</style>\n</head>\n<body>\n<div class=\"wrap\">\n<header>\n"
+            + "<h1>🖼️ " + safeTitle + "</h1>\n"
+            + "<p>共載入 " + imageRelPaths.size() + " 張手機本地下載圖片（點擊圖片可全螢幕放大）</p>\n"
+            + "</header>\n<section class=\"grid\">\n" + cards + "</section>\n</div>\n"
+            + "<div id=\"lb\" onclick=\"this.style.display='none'\"><img id=\"lbImg\" src=\"\" alt=\"preview\"></div>\n"
+            + "<script>function openLb(s){document.getElementById('lbImg').src=s;document.getElementById('lb').style.display='flex';}</script>\n"
+            + "</body>\n</html>";
+    }
+
     /** 產生在 Termux 內以 Base64 安全寫入 ~/mysite/index.html 並嘗試啟動 HTTP 伺服器的指令。 */
     public static String buildTermuxWebsiteCommand(String html) {
         String b64 = android.util.Base64.encodeToString(

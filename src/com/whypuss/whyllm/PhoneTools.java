@@ -532,10 +532,18 @@ public class PhoneTools {
         }
 
         // 3. 若未指名具體 App，但要求「網上搵 / 上網找 / 搜尋 / 下載圖片」，直接用瀏覽器打開圖片或網頁搜尋（省下 2~3 步！）
+        // 注意：若只是「用下載的圖片寫成一個網站」（未要求先上網搜尋新圖），切勿誤觸發 Google 搜圖！
+        boolean wantsSearchNew = lowerText.contains("網上") || lowerText.contains("网上")
+            || lowerText.contains("上網") || lowerText.contains("上网")
+            || lowerText.contains("打開網站") || lowerText.contains("打开网站")
+            || lowerText.contains("搜圖") || lowerText.contains("搜图")
+            || lowerText.contains("搜尋") || lowerText.contains("搜索")
+            || lowerText.contains("找") || lowerText.contains("搵") || lowerText.contains("搜");
+        boolean isSiteBuildOnly = TermuxController.isMiniWebsiteTask(userText) && !wantsSearchNew;
         boolean wantsImage = lowerText.contains("圖") || lowerText.contains("图")
             || lowerText.contains("照片") || lowerText.contains("相片") || lowerText.contains("壁紙") || lowerText.contains("壁纸")
             || lowerText.contains("頭像") || lowerText.contains("头像");
-        boolean wantsWeb = lowerText.contains("網上") || lowerText.contains("网上")
+        boolean wantsWeb = !isSiteBuildOnly && (lowerText.contains("網上") || lowerText.contains("网上")
             || lowerText.contains("上網") || lowerText.contains("上网")
             || lowerText.contains("網頁") || lowerText.contains("网页")
             || lowerText.contains("瀏覽器") || lowerText.contains("浏览器")
@@ -543,7 +551,7 @@ public class PhoneTools {
             || lowerText.contains("搜圖") || lowerText.contains("搜图")
             || lowerText.contains("搜尋") || lowerText.contains("搜索")
             || (wantsImage && (lowerText.contains("找") || lowerText.contains("下載") || lowerText.contains("下载")
-                || lowerText.contains("保存") || lowerText.contains("搜")));
+                || lowerText.contains("保存") || lowerText.contains("搜"))));
         if (wantsWeb) {
             // 只取第一句（避開後面「，我教過你了，但你還是不會」等吐槽污染搜尋關鍵字）
             String firstClause = userText.split("[，,。！？!?\\n]")[0];

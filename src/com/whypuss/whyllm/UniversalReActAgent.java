@@ -778,6 +778,77 @@ public class UniversalReActAgent {
         }
     }
 
+    /** 掃描手機下載資料夾中最新的圖片，複製進預覽伺服器 gallery/ 子目錄並回傳相簿相對路徑（保證 ASCII 檔名零 404）。 */
+    public static java.util.List<String> copyRecentImagesToPreviewGallery(Context ctx, int maxCount, long minModifiedMs) {
+        java.util.List<String> relPaths = new java.util.ArrayList<>();
+        try {
+            java.util.List<File> found = new java.util.ArrayList<>();
+            File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            collectImageFiles(dl, found, 2);
+            if (found.isEmpty()) {
+                File pics = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES);
+                collectImageFiles(pics, found, 2);
+            }
+            // 先篩選時間戳符合（如剛剛下載的新圖），若不足再放寬回全部最新圖
+            java.util.List<File> fresh = new java.util.ArrayList<>();
+            if (minModifiedMs > 0) {
+                for (File f : found) {
+                    if (f.lastModified() >= minModifiedMs) fresh.add(f);
+                }
+            }
+            java.util.List<File> pool = !fresh.isEmpty() ? fresh : found;
+            pool.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+
+            File webDir = getOrCreatePreviewWebDir(ctx);
+            File galDir = new File(webDir, "gallery");
+            if (!galDir.exists()) galDir.mkdirs();
+            // 清掉舊的 gallery 暫存圖避免殘留
+            File[] old = galDir.listFiles();
+            if (old != null) {
+                for (File o : old) {
+                    try { o.delete(); } catch (Throwable ignored) {}
+                }
+            }
+
+            int limit = Math.max(1, Math.min(20, maxCount));
+            for (int i = 0; i < pool.size() && relPaths.size() < limit; i++) {
+                File src = pool.get(i);
+                String low = src.getName().toLowerCase(Locale.US);
+                String ext = low.endsWith(".png") ? ".png" : (low.endsWith(".webp") ? ".webp" : ".jpg");
+                String dstName = "img_" + (relPaths.size() + 1) + ext;
+                File dst = new File(galDir, dstName);
+                try {
+                    byte[] data = java.nio.file.Files.readAllBytes(src.toPath());
+                    if (data.length < 1024) continue;
+                    try (FileOutputStream fos = new FileOutputStream(dst)) {
+                        fos.write(data);
+                    }
+                    relPaths.add("gallery/" + dstName);
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        return relPaths;
+    }
+
+    private static void collectImageFiles(File dir, java.util.List<File> out, int depthLeft) {
+        if (dir == null || !dir.exists() || !dir.isDirectory() || depthLeft < 0 || out.size() > 200) return;
+        File[] list = dir.listFiles();
+        if (list == null) return;
+        for (File f : list) {
+            if (f.isDirectory()) {
+                String nm = f.getName();
+                if (!nm.startsWith(".") && !"gallery".equals(nm)) {
+                    collectImageFiles(f, out, depthLeft - 1);
+                }
+            } else if (f.isFile() && f.length() > 2048) {
+                String low = f.getName().toLowerCase(Locale.US);
+                if (low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png") || low.endsWith(".webp")) {
+                    out.add(f);
+                }
+            }
+        }
+    }
+
     public static String publishLocalPreviewSite(Context ctx, String filename, String html) throws Exception {
         String fname = (filename == null ? "index.html" : filename).replaceAll("[^a-zA-Z0-9_.\\-]", "");
         if (fname.isEmpty()) fname = "index.html";
@@ -859,6 +930,7 @@ public class UniversalReActAgent {
             else if (low.endsWith(".json")) mime = "application/json; charset=utf-8";
             else if (low.endsWith(".svg")) mime = "image/svg+xml";
             else if (low.endsWith(".png")) mime = "image/png";
+            else if (low.endsWith(".webp")) mime = "image/webp";
             else if (low.endsWith(".jpg") || low.endsWith(".jpeg")) mime = "image/jpeg";
 
             String hdr = "HTTP/1.1 200 OK\r\nContent-Type: " + mime + "\r\nContent-Length: "
