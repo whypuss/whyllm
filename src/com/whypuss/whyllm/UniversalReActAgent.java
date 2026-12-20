@@ -980,6 +980,34 @@ public class UniversalReActAgent {
         }
     }
 
+    public static boolean hasExistingPreviewSite(Context ctx) {
+        try {
+            File webDir = getOrCreatePreviewWebDir(ctx);
+            File idx = new File(webDir, "index.html");
+            return idx.exists() && idx.length() > 100;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static java.util.List<String> listExistingGalleryImages(Context ctx) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        try {
+            File webDir = getOrCreatePreviewWebDir(ctx);
+            File galDir = new File(webDir, "gallery");
+            File[] files = galDir.listFiles();
+            if (files != null) {
+                java.util.Arrays.sort(files, java.util.Comparator.comparing(File::getName));
+                for (File f : files) {
+                    if (f.isFile() && f.length() > 512) {
+                        out.add("gallery/" + f.getName());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
     public static String publishLocalPreviewSite(Context ctx, String filename, String html) throws Exception {
         String fname = (filename == null ? "index.html" : filename).replaceAll("[^a-zA-Z0-9_.\\-]", "");
         if (fname.isEmpty()) fname = "index.html";

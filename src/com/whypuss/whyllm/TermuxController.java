@@ -321,48 +321,157 @@ public class TermuxController {
         return !wantsSearchNew;
     }
 
-    /** 產生帶真實本地圖片的響應式相簿網站 HTML5（含點擊放大 Lightbox 預覽）。 */
+    /** 判斷使用者是否要求修改／美化／換色剛才建立的網站（避免本地模型嘴上說改好了卻沒改檔！）。 */
+    public static boolean isWebsiteEditTask(String text, boolean hasExistingSite) {
+        if (text == null || text.trim().isEmpty()) return false;
+        String low = text.toLowerCase(Locale.US);
+        boolean mentionsSite = isMiniWebsiteTask(text)
+            || low.contains("頁面") || low.contains("页面")
+            || low.contains("背景") || low.contains("主題") || low.contains("主题")
+            || low.contains("配色") || low.contains("排版") || low.contains("介面") || low.contains("界面")
+            || low.contains("樣式") || low.contains("样式") || low.contains("css");
+        boolean wantsEdit = low.contains("美化") || low.contains("改") || low.contains("換") || low.contains("换")
+            || low.contains("優化") || low.contains("优化") || low.contains("調整") || low.contains("调整")
+            || low.contains("重新設計") || low.contains("重新设计") || low.contains("太簡單") || low.contains("太简单")
+            || low.contains("太醜") || low.contains("太丑") || low.contains("漂亮") || low.contains("好看")
+            || low.contains("白色") || low.contains("淺色") || low.contains("浅色") || low.contains("亮色")
+            || low.contains("黑色") || low.contains("深色") || low.contains("暗黑") || low.contains("暖色")
+            || low.contains("奶油") || low.contains("粉") || low.contains("藍") || low.contains("蓝")
+            || low.contains("綠") || low.contains("绿") || low.contains("極簡") || low.contains("极简")
+            || low.contains("圓角") || low.contains("圆角") || low.contains("大圖") || low.contains("大图")
+            || low.contains("兩欄") || low.contains("两栏") || low.contains("三欄") || low.contains("三栏")
+            || low.contains("主題") || low.contains("主题") || low.contains("風格") || low.contains("风格");
+        if (mentionsSite && wantsEdit) return true;
+        return hasExistingSite && (low.contains("改白") || low.contains("改黑") || low.contains("美化一下") || low.contains("換個風格"));
+    }
+
+    /** 產生高質感、支援即時主題切換與放大預覽（Lightbox）的響應式相簿網站 HTML5，依自然語言自動套用配色與版型。 */
     public static String buildGalleryWebsiteHtml(String userRequest, java.util.List<String> imageRelPaths) {
-        if (imageRelPaths == null || imageRelPaths.isEmpty()) {
-            return buildStarterWebsiteHtml(userRequest);
+        String req = userRequest == null ? "" : userRequest;
+        String low = req.toLowerCase(Locale.US);
+
+        // 依使用者要求自動挑選配色主題（預設白／極簡美化或保留精緻暗色）
+        String themeKey = "white";
+        String bg = "#F7F8FA", surface = "#FFFFFF", border = "#E5E7EB", textMain = "#0F172A", textSub = "#64748B",
+               accent = "#2563EB", accent2 = "#7C3AED", shadow = "0 10px 30px rgba(15,23,42,0.08)",
+               chipBg = "#EEF2FF", chipFg = "#1E40AF", themeLabel = "純白極簡";
+
+        if (low.contains("黑") || low.contains("深色") || low.contains("暗黑") || low.contains("夜間") || low.contains("赛博") || low.contains("賽博")) {
+            themeKey = "dark";
+            bg = "#0B1120"; surface = "#111A2E"; border = "rgba(255,255,255,0.10)"; textMain = "#F8FAFC"; textSub = "#94A3B8";
+            accent = "#60A5FA"; accent2 = "#C084FC"; shadow = "0 14px 36px rgba(0,0,0,0.45)";
+            chipBg = "rgba(96,165,250,0.15)"; chipFg = "#BFDBFE"; themeLabel = "深邃夜空";
+        } else if (low.contains("粉") || low.contains("櫻花") || low.contains("浪漫") || low.contains("可愛") || low.contains("可爱")) {
+            themeKey = "rose";
+            bg = "#FFF5F7"; surface = "#FFFFFF"; border = "#FCE7F3"; textMain = "#4A1D2F"; textSub = "#9D5A72";
+            accent = "#EC4899"; accent2 = "#F472B6"; shadow = "0 12px 30px rgba(236,72,153,0.10)";
+            chipBg = "#FCE7F3"; chipFg = "#BE185D"; themeLabel = "柔和粉櫻";
+        } else if (low.contains("暖") || low.contains("奶油") || low.contains("米") || low.contains("溫馨") || low.contains("温馨") || low.contains("復古")) {
+            themeKey = "warm";
+            bg = "#FAF6F0"; surface = "#FFFFFF"; border = "#ECE3D5"; textMain = "#2D241C"; textSub = "#7B6B5A";
+            accent = "#D97706"; accent2 = "#EA580C"; shadow = "0 12px 30px rgba(120,80,30,0.08)";
+            chipBg = "#FEF3C7"; chipFg = "#92400E"; themeLabel = "暖陽奶油";
+        } else if (low.contains("藍") || low.contains("蓝") || low.contains("海洋") || low.contains("清新")) {
+            themeKey = "sky";
+            bg = "#F0F9FF"; surface = "#FFFFFF"; border = "#E0F2FE"; textMain = "#0C4A6E"; textSub = "#477593";
+            accent = "#0284C7"; accent2 = "#38BDF8"; shadow = "0 12px 30px rgba(2,132,199,0.10)";
+            chipBg = "#E0F2FE"; chipFg = "#0369A1"; themeLabel = "晴空湛藍";
+        } else if (low.contains("綠") || low.contains("绿") || low.contains("森林") || low.contains("自然")) {
+            themeKey = "sage";
+            bg = "#F2FAF5"; surface = "#FFFFFF"; border = "#DCFCE7"; textMain = "#14532D"; textSub = "#4D7C5F";
+            accent = "#16A34A"; accent2 = "#34D399"; shadow = "0 12px 30px rgba(22,163,74,0.09)";
+            chipBg = "#DCFCE7"; chipFg = "#166534"; themeLabel = "清新森綠";
         }
-        String safeTitle = (userRequest == null ? "我的圖片相簿網站" : userRequest)
-            .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+        int minCardPx = (low.contains("大圖") || low.contains("大图") || low.contains("兩欄") || low.contains("两栏")) ? 260
+            : ((low.contains("三欄") || low.contains("三栏") || low.contains("緊湊")) ? 180 : 230);
+        int imgHeight = (minCardPx >= 260) ? 290 : (minCardPx <= 180 ? 190 : 250);
+        int radius = (low.contains("方") || low.contains("直角")) ? 8 : 20;
+
+        boolean hasImgs = imageRelPaths != null && !imageRelPaths.isEmpty();
+        String safeTitle = req.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             .replace("使用termux", "").replace("用termux", "").replace("Termux", "")
             .replace("termux", "").replace("幫我", "").replace("帮我", "")
+            .replace("網站太簡單了美化一下", "").replace("美化一下", "").replace("改白色", "")
             .replace("打開網站", "").replace("寫成一個網站", "").replace("做成網站", "").trim();
-        if (safeTitle.isEmpty() || safeTitle.length() > 30) safeTitle = "我的圖片相簿網站";
-
-        StringBuilder cards = new StringBuilder();
-        for (int i = 0; i < imageRelPaths.size(); i++) {
-            String src = imageRelPaths.get(i);
-            cards.append("<figure class=\"item\" onclick=\"openLb('").append(src).append("')\">")
-                 .append("<img src=\"").append(src).append("\" alt=\"Image ").append(i + 1).append("\" loading=\"lazy\">")
-                 .append("<figcaption>圖片 #").append(i + 1).append("</figcaption></figure>\n");
+        if (safeTitle.isEmpty() || safeTitle.startsWith("，") || safeTitle.startsWith(",") || safeTitle.length() > 26) {
+            safeTitle = hasImgs ? "精選圖片畫廊" : "我的個人小網站";
         }
-        return "<!DOCTYPE html>\n<html lang=\"zh-Hant\">\n<head>\n"
+
+        StringBuilder contentHtml = new StringBuilder();
+        if (hasImgs) {
+            contentHtml.append("<section class=\"grid\">\n");
+            for (int i = 0; i < imageRelPaths.size(); i++) {
+                String src = imageRelPaths.get(i);
+                contentHtml.append("<figure class=\"item\" onclick=\"openLb('").append(src).append("','精選圖片 #").append(i + 1).append("')\">")
+                    .append("<div class=\"img-wrap\"><img src=\"").append(src).append("\" alt=\"Gallery ").append(i + 1).append("\" loading=\"lazy\"></div>")
+                    .append("<figcaption><span>精選圖片 #").append(i + 1).append("</span><small>點擊放大 ↗</small></figcaption></figure>\n");
+            }
+            contentHtml.append("</section>\n");
+        } else {
+            contentHtml.append("<section class=\"empty-grid\">\n")
+                .append("<div class=\"feature\"><b>⚡ 本機即時預覽</b><p>已啟動 127.0.0.1:18080 伺服器，改完立即刷新。</p></div>\n")
+                .append("<div class=\"feature\"><b>🎨 一鍵切換配色</b><p>上方提供純白、暖陽、粉櫻、夜空即時切換。</p></div>\n")
+                .append("<div class=\"feature\"><b>📱 響應式畫廊</b><p>支援手機與平板排版及全螢幕燈箱預覽。</p></div>\n")
+                .append("</section>\n");
+        }
+
+        return "<!DOCTYPE html>\n<html lang=\"zh-Hant\" data-theme=\"" + themeKey + "\">\n<head>\n"
             + "<meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\">\n"
             + "<title>" + safeTitle + "</title>\n<style>\n"
+            + ":root{--bg:" + bg + ";--surface:" + surface + ";--border:" + border + ";--text:" + textMain + ";--sub:" + textSub
+            + ";--accent:" + accent + ";--accent2:" + accent2 + ";--shadow:" + shadow + ";--chipBg:" + chipBg + ";--chipFg:" + chipFg
+            + ";--radius:" + radius + "px;--minCard:" + minCardPx + "px;--imgH:" + imgHeight + "px}\n"
+            + "[data-theme=white]{--bg:#F7F8FA;--surface:#FFFFFF;--border:#E5E7EB;--text:#0F172A;--sub:#64748B;--accent:#2563EB;--accent2:#7C3AED;--shadow:0 10px 30px rgba(15,23,42,.08);--chipBg:#EEF2FF;--chipFg:#1E40AF}\n"
+            + "[data-theme=warm]{--bg:#FAF6F0;--surface:#FFFFFF;--border:#ECE3D5;--text:#2D241C;--sub:#7B6B5A;--accent:#D97706;--accent2:#EA580C;--shadow:0 12px 30px rgba(120,80,30,.08);--chipBg:#FEF3C7;--chipFg:#92400E}\n"
+            + "[data-theme=rose]{--bg:#FFF5F7;--surface:#FFFFFF;--border:#FCE7F3;--text:#4A1D2F;--sub:#9D5A72;--accent:#EC4899;--accent2:#F472B6;--shadow:0 12px 30px rgba(236,72,153,.10);--chipBg:#FCE7F3;--chipFg:#BE185D}\n"
+            + "[data-theme=dark]{--bg:#0B1120;--surface:#111A2E;--border:rgba(255,255,255,.10);--text:#F8FAFC;--sub:#94A3B8;--accent:#60A5FA;--accent2:#C084FC;--shadow:0 14px 36px rgba(0,0,0,.45);--chipBg:rgba(96,165,250,.15);--chipFg:#BFDBFE}\n"
             + "*{box-sizing:border-box;margin:0;padding:0}\n"
-            + "body{font-family:-apple-system,BlinkMacSystemFont,'Noto Sans TC',sans-serif;background:#0f172a;color:#f8fafc;min-height:100vh;padding:24px 16px}\n"
-            + ".wrap{max-width:960px;margin:0 auto}\n"
-            + "header{text-align:center;margin-bottom:24px}\n"
-            + "h1{font-size:26px;margin-bottom:6px;background:linear-gradient(90deg,#60a5fa,#c084fc);-webkit-background-clip:text;-webkit-text-fill-color:transparent}\n"
-            + "header p{color:#94a3b8;font-size:14px}\n"
-            + ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}\n"
-            + ".item{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);border-radius:16px;overflow:hidden;cursor:pointer;transition:transform .2s}\n"
-            + ".item:hover{transform:translateY(-3px)}\n"
-            + ".item img{width:100%;height:240px;object-fit:cover;display:block}\n"
-            + ".item figcaption{padding:10px 12px;font-size:13px;color:#cbd5e1;text-align:center}\n"
-            + "#lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.9);z-index:99;align-items:center;justify-content:center;padding:16px}\n"
-            + "#lb img{max-width:100%;max-height:92vh;border-radius:12px}\n"
-            + "</style>\n</head>\n<body>\n<div class=\"wrap\">\n<header>\n"
-            + "<h1>🖼️ " + safeTitle + "</h1>\n"
-            + "<p>共載入 " + imageRelPaths.size() + " 張手機本地下載圖片（點擊圖片可全螢幕放大）</p>\n"
-            + "</header>\n<section class=\"grid\">\n" + cards + "</section>\n</div>\n"
-            + "<div id=\"lb\" onclick=\"this.style.display='none'\"><img id=\"lbImg\" src=\"\" alt=\"preview\"></div>\n"
-            + "<script>function openLb(s){document.getElementById('lbImg').src=s;document.getElementById('lb').style.display='flex';}</script>\n"
-            + "</body>\n</html>";
+            + "body{font-family:-apple-system,BlinkMacSystemFont,'Noto Sans TC',sans-serif;background:var(--bg);color:var(--text);min-height:100vh;padding:28px 18px 48px;transition:background .25s,color .25s}\n"
+            + ".wrap{max-width:1040px;margin:0 auto}\n"
+            + "header{text-align:center;margin-bottom:26px}\n"
+            + ".badge{display:inline-block;background:var(--chipBg);color:var(--chipFg);font-size:12px;font-weight:600;padding:5px 12px;border-radius:999px;margin-bottom:12px;letter-spacing:.3px}\n"
+            + "h1{font-size:30px;font-weight:800;letter-spacing:-.5px;margin-bottom:8px}\n"
+            + "header p{color:var(--sub);font-size:14.5px;line-height:1.6}\n"
+            + ".toolbar{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:16px}\n"
+            + ".tbtn{border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:999px;padding:7px 14px;font-size:12.5px;font-weight:600;cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,.04);transition:transform .15s,border-color .15s}\n"
+            + ".tbtn:active{transform:scale(.96)}\n"
+            + ".tbtn.active{border-color:var(--accent);color:var(--accent)}\n"
+            + ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(var(--minCard),1fr));gap:18px}\n"
+            + ".item{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;box-shadow:var(--shadow);cursor:pointer;transition:transform .22s ease,box-shadow .22s ease}\n"
+            + ".item:hover{transform:translateY(-4px)}\n"
+            + ".img-wrap{overflow:hidden;background:var(--bg)}\n"
+            + ".item img{width:100%;height:var(--imgH);object-fit:cover;display:block;transition:transform .35s ease}\n"
+            + ".item:hover img{transform:scale(1.04)}\n"
+            + ".item figcaption{display:flex;align-items:center;justify-content:space-between;padding:12px 15px;font-size:13.5px;font-weight:600;color:var(--text)}\n"
+            + ".item figcaption small{color:var(--sub);font-weight:500;font-size:12px}\n"
+            + ".empty-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px}\n"
+            + ".feature{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:22px;box-shadow:var(--shadow)}\n"
+            + ".feature b{display:block;font-size:15.5px;margin-bottom:6px;color:var(--accent)}\n"
+            + ".feature p{font-size:13.5px;color:var(--sub);line-height:1.6}\n"
+            + "footer{text-align:center;color:var(--sub);font-size:12px;margin-top:34px}\n"
+            + "#lb{display:none;position:fixed;inset:0;background:rgba(15,23,42,.92);backdrop-filter:blur(8px);z-index:99;flex-direction:column;align-items:center;justify-content:center;padding:18px}\n"
+            + "#lb img{max-width:100%;max-height:84vh;border-radius:16px;box-shadow:0 20px 60px rgba(0,0,0,.5)}\n"
+            + "#lbCap{color:#E2E8F0;font-size:14px;margin-top:12px;font-weight:600}\n"
+            + "</style>\n</head>\n<body>\n<main class=\"wrap\">\n<header>\n"
+            + "<div class=\"badge\">✨ " + themeLabel + " · 共 " + (hasImgs ? imageRelPaths.size() : 0) + " 張作品</div>\n"
+            + "<h1>" + safeTitle + "</h1>\n"
+            + "<p>" + (hasImgs ? "點擊任意卡片即可開啟全螢幕燈箱預覽，或於下方一鍵切換畫廊風格" : "已在手機本機啟動預覽，可隨時告訴 whyllm 繼續美化或加入圖片") + "</p>\n"
+            + "<div class=\"toolbar\">"
+            + "<button class=\"tbtn\" data-t=\"white\" onclick=\"setTheme('white')\">🤍 純白</button>"
+            + "<button class=\"tbtn\" data-t=\"warm\" onclick=\"setTheme('warm')\">☕ 暖陽</button>"
+            + "<button class=\"tbtn\" data-t=\"rose\" onclick=\"setTheme('rose')\">🌸 粉櫻</button>"
+            + "<button class=\"tbtn\" data-t=\"dark\" onclick=\"setTheme('dark')\">🌙 夜空</button>"
+            + "</div>\n</header>\n"
+            + contentHtml
+            + "<footer>Built locally by whyllm · 127.0.0.1:18080</footer>\n"
+            + "</main>\n"
+            + "<div id=\"lb\" onclick=\"this.style.display='none'\"><img id=\"lbImg\" src=\"\" alt=\"preview\"><div id=\"lbCap\"></div></div>\n"
+            + "<script>\n"
+            + "function openLb(s,c){document.getElementById('lbImg').src=s;document.getElementById('lbCap').textContent=c||'';document.getElementById('lb').style.display='flex';}\n"
+            + "function setTheme(t){document.documentElement.setAttribute('data-theme',t);document.querySelectorAll('.tbtn').forEach(b=>b.classList.toggle('active',b.dataset.t===t));}\n"
+            + "setTheme('" + themeKey + "');\n"
+            + "</script>\n</body>\n</html>";
     }
 
     /** 產生在 Termux 內以 Base64 安全寫入 ~/mysite/index.html 並嘗試啟動 HTTP 伺服器的指令。 */

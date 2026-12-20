@@ -7,7 +7,7 @@ import android.content.SharedPreferences;
  */
 public class GenerationConfig {
 
-    public int nPredict = 56;
+    public int nPredict = 512;
     public float temperature = 0.0f;
     public int topK = 40;
     public float topP = 0.95f;
@@ -39,7 +39,11 @@ public class GenerationConfig {
 
     public static GenerationConfig load(SharedPreferences p) {
         GenerationConfig c = new GenerationConfig();
-        c.nPredict = p.getInt("gen_n_predict", 56);
+        c.nPredict = p.getInt("gen_n_predict", 512);
+        // 自動升級舊版 57K 數學模型遺留的過短上限（<=64），避免 Gemma 4 / Qwen 對話與網址被腰斬
+        if (c.nPredict <= 64) {
+            c.nPredict = 512;
+        }
         c.temperature = p.getFloat("gen_temperature", 0.0f);
         c.topK = p.getInt("gen_top_k", 40);
         c.topP = p.getFloat("gen_top_p", 0.95f);

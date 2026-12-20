@@ -4017,8 +4017,10 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                // 💻 Termux ＋ Shizuku 雙通道終端操控管線（含「用下載圖片寫成網站」免誤觸搜圖！）
-                if (TermuxController.isTermuxOrShizukuTask(text) || TermuxController.isLocalGallerySiteOnlyTask(text)) {
+                // 💻 Termux ＋ Shizuku 雙通道終端操控管線（含「用下載圖片建站」與「美化／改色／重設計既有網站」！）
+                boolean hasPrevSite = UniversalReActAgent.hasExistingPreviewSite(MainActivity.this);
+                boolean isEditSite = TermuxController.isWebsiteEditTask(text, hasPrevSite);
+                if (TermuxController.isTermuxOrShizukuTask(text) || TermuxController.isLocalGallerySiteOnlyTask(text) || isEditSite) {
                     String lowT = text.toLowerCase();
                     // 若純粹要求連線／授權 Shizuku
                     if (lowT.contains("shizuku") && (lowT.contains("連") || lowT.contains("连") || lowT.contains("授權") || lowT.contains("授权") || lowT.contains("狀態") || lowT.contains("状态"))) {
@@ -4051,23 +4053,34 @@ public class MainActivity extends Activity {
                     activeAgentStopRef = termStopped;
                     StringBuilder tLog = new StringBuilder();
 
-                    // 0. 若任務是「用 Termux 製作小網站」：直接走多步確定性建站管線（寫入 Termux + 啟動 whyllm 內建穩定預覽伺服器 + 自動打開 Chrome！）
-                    if (TermuxController.isMiniWebsiteTask(text)) {
+                    // 0. 若任務是「製作小網站」或「美化／改色／修改既有網站」：真實改寫 index.html（保留既有圖片）＋ cache-bust 立即重開瀏覽器！
+                    if (TermuxController.isMiniWebsiteTask(text) || isEditSite) {
                         runOnUiThread(() -> {
-                            if (targetSession == activeSession) placeholder[0].setText("🌐 正在掃描已下載圖片並生成相簿網站…");
+                            if (targetSession == activeSession) {
+                                placeholder[0].setText(isEditSite ? "🎨 正在修改並美化網站樣式…" : "🌐 正在掃描已下載圖片並生成相簿網站…");
+                            }
                         });
-                        java.util.List<String> galleryImgs = TermuxController.wantsUseLocalImagesForSite(text)
-                            ? UniversalReActAgent.copyRecentImagesToPreviewGallery(
-                                MainActivity.this, Math.max(6, PhoneTools.parseRequestedImageCount(text)), 0L)
-                            : java.util.Collections.emptyList();
-                        String html = galleryImgs.isEmpty()
-                            ? TermuxController.buildStarterWebsiteHtml(text)
-                            : TermuxController.buildGalleryWebsiteHtml(text, galleryImgs);
-                        String termCmd = TermuxController.buildTermuxWebsiteCommand(html);
-                        if (!galleryImgs.isEmpty()) {
-                            tLog.append("🖼️ 已自動從手機下載資料夾載入 ").append(galleryImgs.size()).append(" 張真實圖片並生成響應式相簿網站（支援點擊放大）！\n");
+                        java.util.List<String> galleryImgs;
+                        if (isEditSite && hasPrevSite) {
+                            galleryImgs = UniversalReActAgent.listExistingGalleryImages(MainActivity.this);
+                            if (galleryImgs.isEmpty() && TermuxController.wantsUseLocalImagesForSite(text)) {
+                                galleryImgs = UniversalReActAgent.copyRecentImagesToPreviewGallery(
+                                    MainActivity.this, Math.max(6, PhoneTools.parseRequestedImageCount(text)), 0L);
+                            }
+                        } else if (TermuxController.wantsUseLocalImagesForSite(text)) {
+                            galleryImgs = UniversalReActAgent.copyRecentImagesToPreviewGallery(
+                                MainActivity.this, Math.max(6, PhoneTools.parseRequestedImageCount(text)), 0L);
                         } else {
-                            tLog.append("🌐 偵測到「製作小網站」任務，已自動切換多步驟建站流程（若要嵌入本地圖片，請先確認 Download 資料夾內有圖片）：\n");
+                            galleryImgs = java.util.Collections.emptyList();
+                        }
+                        String html = TermuxController.buildGalleryWebsiteHtml(text, galleryImgs);
+                        String termCmd = TermuxController.buildTermuxWebsiteCommand(html);
+                        if (isEditSite) {
+                            tLog.append("🎨 已真實更新本機網站 `index.html`（套用你指定的新配色與高質感卡片排版，並完整保留 ").append(galleryImgs.size()).append(" 張圖片＋新增一鍵主題切換列）！\n");
+                        } else if (!galleryImgs.isEmpty()) {
+                            tLog.append("🖼️ 已自動從手機下載資料夾載入 ").append(galleryImgs.size()).append(" 張真實圖片並生成響應式相簿網站（支援點擊放大與主題切換）！\n");
+                        } else {
+                            tLog.append("🌐 偵測到「製作小網站」任務，已建立高質感響應式網頁：\n");
                         }
 
                         // 步驟 1：寫入 Termux ~/mysite/index.html（Base64 零亂碼）並嘗試啟動 port 8080
@@ -4089,12 +4102,13 @@ public class MainActivity extends Activity {
                             }
                         }
 
-                        // 步驟 2：同步啟動 whyllm 內建穩定 HTTP 預覽伺服器（即使 Termux 未裝 python3 或切背景被殺也能 100% 瀏覽）
+                        // 步驟 2：同步啟動 whyllm 內建穩定 HTTP 預覽伺服器（加上時間戳避免 Chrome 顯示舊快取！）
                         String previewUrl = null;
                         if (!termStopped[0]) {
                             try {
-                                previewUrl = UniversalReActAgent.publishLocalPreviewSite(MainActivity.this, "index.html", html);
-                                tLog.append("\n\n2️⃣ 【本機穩定預覽伺服器】\n已同步保存並啟動：").append(previewUrl);
+                                String baseUrl = UniversalReActAgent.publishLocalPreviewSite(MainActivity.this, "index.html", html);
+                                previewUrl = baseUrl + "?v=" + (System.currentTimeMillis() / 1000L);
+                                tLog.append("\n\n2️⃣ 【本機穩定預覽伺服器】\n已真實寫入並刷新：").append(previewUrl);
                             } catch (Throwable pt) {
                                 tLog.append("\n\n2️⃣ 【本機預覽伺服器】啟動失敗：").append(pt.getMessage());
                             }
