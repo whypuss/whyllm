@@ -49,12 +49,13 @@ public class CloudApiEngine {
 
     private static final int MAX_TRANSIENT_RETRIES = 2;
     private static final int MAX_REDIRECTS = 3;
-    private static final String USER_AGENT = "whyllm-android/8.3.0";
+    private static final String USER_AGENT = "whyllm-android/8.4.0";
 
     private static final AtomicBoolean cancelFlag = new AtomicBoolean(false);
     private static volatile HttpURLConnection activeConn = null;
     private static volatile String lastError = "";
     private static volatile String lastUsageSummary = "";
+    private static volatile String lastFinishReason = "";
 
     public static class Config {
         public boolean enabled;
@@ -474,6 +475,7 @@ public class CloudApiEngine {
         cancelFlag.set(false);
         lastError = "";
         lastUsageSummary = "";
+        lastFinishReason = "";
         if (cfg == null || !cfg.isReady()) {
             lastError = "雲端 API 尚未設定完成（請填入 Base URL 與模型名稱）";
             return "";
@@ -499,6 +501,34 @@ public class CloudApiEngine {
             if (res.isEmpty() && lastError.isEmpty()) {
                 lastError = streamErr;
             }
+        }
+
+        // 若因 max_tokens 長度上限中斷（finish_reason=length），自動在獨立副本無縫續寫（最多 2 次）
+        if (!res.isEmpty() && !cancelFlag.get() && "length".equals(lastFinishReason)) {
+            StringBuilder combined = new StringBuilder(res);
+            JSONArray working;
+            try { working = new JSONArray(messages.toString()); } catch (Throwable ignored) { working = null; }
+            for (int cont = 0; cont < 2 && working != null && !cancelFlag.get() && "length".equals(lastFinishReason); cont++) {
+                try {
+                    JSONObject aMsg = new JSONObject();
+                    aMsg.put("role", "assistant");
+                    aMsg.put("content", combined.length() > 6000 ? combined.substring(combined.length() - 6000) : combined.toString());
+                    working.put(aMsg);
+                    JSONObject uMsg = new JSONObject();
+                    uMsg.put("role", "user");
+                    uMsg.put("content", "你剛才的回覆因長度上限被截斷，請直接從中斷處無縫接續寫完，不要重複前面的內容。");
+                    working.put(uMsg);
+                } catch (Throwable ignored) { break; }
+                final String prefix = combined.toString();
+                Qwen3NativeEngine.StreamCallback contCb = (cb == null) ? null : (partial -> {
+                    if (partial != null && !partial.isEmpty()) cb.onUpdate(prefix + partial);
+                });
+                String nextChunk = callWithRetries(cfg, working, maxTokens, temperature, wantStream, contCb);
+                if (nextChunk.isEmpty()) break;
+                combined.append(nextChunk);
+            }
+            if (cb != null) cb.onUpdate(combined.toString());
+            return combined.toString();
         }
         return res;
     }
@@ -630,6 +660,10 @@ public class CloudApiEngine {
                                 JSONArray choices = obj.optJSONArray("choices");
                                 if (choices != null && choices.length() > 0) {
                                     JSONObject c0 = choices.optJSONObject(0);
+                                    if (c0 != null) {
+                                        String fr = c0.optString("finish_reason", "");
+                                        if (!fr.isEmpty() && !"null".equals(fr)) lastFinishReason = fr;
+                                    }
                                     JSONObject delta = c0 != null ? c0.optJSONObject("delta") : null;
                                     if (delta != null) {
                                         String piece = delta.optString("content", "");
@@ -721,6 +755,10 @@ public class CloudApiEngine {
             String content = "";
             if (choices != null && choices.length() > 0) {
                 JSONObject c0 = choices.optJSONObject(0);
+                if (c0 != null) {
+                    String fr = c0.optString("finish_reason", "");
+                    if (!fr.isEmpty() && !"null".equals(fr)) lastFinishReason = fr;
+                }
                 JSONObject msg = c0 != null ? c0.optJSONObject("message") : null;
                 if (msg != null) {
                     content = msg.optString("content", "");

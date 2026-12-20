@@ -262,6 +262,7 @@ public class MainActivity extends Activity {
             refreshActiveModelHeader();
             refreshModelsList();
             refreshDrawerHistory();
+            checkAndPromptResumeCheckpoint();
         } catch (Throwable t) {
             TextView err = new TextView(this);
             err.setPadding(32, 96, 32, 32);
@@ -1399,6 +1400,27 @@ public class MainActivity extends Activity {
         popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         popup.setElevation(dpF(10));
 
+        TaskCompactionManager.Checkpoint pendingCp = TaskCompactionManager.loadPendingCheckpoint(this);
+        if (pendingCp != null) {
+            card.addView(makePopupRow(
+                new PaperPlaneIconDrawable(dpF(1.7f), Color.parseColor("#047857")),
+                "▶ 繼續未完成任務（第 " + pendingCp.lastStep + " 步）",
+                false,
+                () -> {
+                    popup.dismiss();
+                    resumePendingCheckpoint(pendingCp);
+                }
+            ));
+        }
+        card.addView(makePopupRow(
+            new ChatNavIconDrawable(dpF(1.7f), Color.parseColor("#0284C7")),
+            "🗜️ 壓縮目前對話上下文",
+            false,
+            () -> {
+                popup.dismiss();
+                compactActiveChatSession();
+            }
+        ));
         card.addView(makePopupRow(
             new GearIconDrawable(dpF(1.7f), Color.parseColor(isCloudBrainActive() ? "#2563EB" : "#6B7280")),
             isCloudBrainActive() ? ("☁️ 雲端大腦：" + cloudApiConfig.model) : "☁️ 雲端大腦 API（未啟用）",
@@ -2661,6 +2683,121 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void checkAndPromptResumeCheckpoint() {
+        TaskCompactionManager.Checkpoint cp = TaskCompactionManager.loadPendingCheckpoint(this);
+        if (cp == null || !isCloudBrainActive()) return;
+        String preview = cp.userTask.length() > 50 ? cp.userTask.substring(0, 50) + "…" : cp.userTask;
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("💾 偵測到未完成任務")
+            .setMessage("任務：「" + preview + "」\n已執行 " + cp.lastStep + " 步（狀態：" + cp.status + "）。\n要從斷點自動接續執行嗎？")
+            .setPositiveButton("▶ 繼續執行", (d, w) -> resumePendingCheckpoint(cp))
+            .setNeutralButton("稍後", null)
+            .setNegativeButton("捨棄斷點", (d, w) -> {
+                TaskCompactionManager.clearCheckpoint(this);
+                Toast.makeText(this, "已清除未完成任務斷點", Toast.LENGTH_SHORT).show();
+            })
+            .show();
+    }
+
+    private void resumePendingCheckpoint(TaskCompactionManager.Checkpoint cp) {
+        if (cp == null) return;
+        if (!isCloudBrainActive()) {
+            Toast.makeText(this, "請先在 ⋮ → ☁️ 雲端大腦 API 啟用雲端模型以續跑任務", Toast.LENGTH_LONG).show();
+            showCloudApiSheet();
+            return;
+        }
+        if (isGenerating) {
+            Toast.makeText(this, "目前有任務正在執行中，請先停止後再續跑", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final CloudApiEngine.Config activeCloud = new CloudApiEngine.Config(
+            cloudApiConfig.enabled, cloudApiConfig.baseUrl, cloudApiConfig.apiKey,
+            cloudApiConfig.model, cloudApiConfig.visionEnabled, cloudApiConfig.streamEnabled
+        );
+        final ChatSession targetSession = activeSession;
+        String resumeNotice = "▶ 斷點續跑（接續第 " + cp.lastStep + " 步）：" + cp.userTask;
+        targetSession.messages.add(new ChatMsg(true, resumeNotice, null));
+        renderUserBubble(resumeNotice);
+        final TextView[] placeholder = renderAssistantBubble("🔄 正在從斷點恢復並續跑任務…", null);
+        userCancelledGen = false;
+        setGeneratingState(true);
+
+        worker.execute(() -> {
+            final boolean[] cloudStopped = {false};
+            final boolean[] cloudPaused = {false};
+            final String[] cloudSteer = {null};
+            activeAgentStopRef = cloudStopped;
+            long t0 = System.nanoTime();
+            try {
+                UniversalReActAgent.RunResult rr = UniversalReActAgent.run(
+                    MainActivity.this, activeCloud, cp.userTask,
+                    cloudStopped, cloudPaused, cloudSteer,
+                    live -> runOnUiThread(() -> {
+                        if (targetSession == activeSession && live != null && !live.isEmpty()) {
+                            placeholder[0].setText(live);
+                            scrollToBottom();
+                        }
+                    }),
+                    cp
+                );
+                double sec = (System.nanoTime() - t0) / 1e9;
+                String meta = String.format("☁️ 斷點續跑 (%d步) · %.1f 秒 · %s", rr.stepsUsed, sec, activeCloud.model);
+                runOnUiThread(() -> {
+                    targetSession.messages.add(new ChatMsg(false, rr.finalReply, meta));
+                    saveChatHistoryToDisk();
+                    if (targetSession == activeSession) {
+                        placeholder[0].setText(rr.finalReply);
+                        placeholder[1].setText(meta);
+                        placeholder[1].setVisibility(View.VISIBLE);
+                        scrollToBottom();
+                    }
+                });
+            } catch (Throwable t) {
+                runOnUiThread(() -> {
+                    if (targetSession == activeSession) {
+                        placeholder[0].setText("斷點續跑失敗：" + t.getMessage());
+                    }
+                });
+            } finally {
+                activeAgentStopRef = null;
+                runOnUiThread(() -> setGeneratingState(false));
+            }
+        });
+    }
+
+    private void compactActiveChatSession() {
+        if (activeSession == null || activeSession.messages.size() < 6) {
+            Toast.makeText(this, "目前對話還很短（少於 6 則），暫不需要壓縮", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int total = activeSession.messages.size();
+        int keepTail = 4;
+        int foldCount = total - keepTail;
+        StringBuilder digest = new StringBuilder();
+        for (int i = 0; i < foldCount; i++) {
+            ChatMsg m = activeSession.messages.get(i);
+            if (m == null || m.text == null || m.text.trim().isEmpty()) continue;
+            String sn = m.text.replaceAll("\\s+", " ").trim();
+            if (sn.length() > 160) sn = sn.substring(0, 160) + "…";
+            digest.append(m.isUser ? "• [使用者] " : "• [助手] ").append(sn).append("\n");
+            if (digest.length() > 2000) break;
+        }
+        List<ChatMsg> tail = new ArrayList<>();
+        for (int i = foldCount; i < total; i++) {
+            tail.add(activeSession.messages.get(i));
+        }
+        activeSession.messages.clear();
+        activeSession.messages.add(new ChatMsg(
+            false,
+            "🗜️ 【已壓縮前 " + foldCount + " 則對話摘要】\n" + digest.toString().trim(),
+            "上下文壓縮 · 釋放舊歷史"
+        ));
+        activeSession.messages.addAll(tail);
+        saveChatHistoryToDisk();
+        openSession(activeSession);
+        Toast.makeText(this, "已壓縮前 " + foldCount + " 則對話，保留最近 " + keepTail + " 則原文！", Toast.LENGTH_LONG).show();
+    }
+
     private void requestMediaReadPermissionIfNeeded() {
         try {
             if (Build.VERSION.SDK_INT >= 33) {
@@ -3556,6 +3693,22 @@ public class MainActivity extends Activity {
                     int totalM = targetSession.messages.size();
                     int endM = Math.max(0, totalM - 1);
                     int startM = Math.max(0, endM - 12);
+                    // 若對話超過 12 則，將更早的歷史壓縮成精簡脈絡摘要，避免長聊忘記前面約定
+                    if (startM > 0) {
+                        StringBuilder oldCtx = new StringBuilder("【較早對話自動壓縮脈絡（共 " + startM + " 則）】\n");
+                        for (int oi = 0; oi < startM; oi++) {
+                            ChatMsg ocm = targetSession.messages.get(oi);
+                            if (ocm == null || ocm.text == null || ocm.text.trim().isEmpty()) continue;
+                            String sn = ocm.text.replaceAll("\\s+", " ").trim();
+                            if (sn.length() > 140) sn = sn.substring(0, 140) + "…";
+                            oldCtx.append(ocm.isUser ? "U: " : "A: ").append(sn).append("\n");
+                            if (oldCtx.length() > 1800) break;
+                        }
+                        org.json.JSONObject compObj = new org.json.JSONObject();
+                        compObj.put("role", "user");
+                        compObj.put("content", oldCtx.toString().trim());
+                        msgs.put(compObj);
+                    }
                     for (int i = startM; i < endM; i++) {
                         ChatMsg cm = targetSession.messages.get(i);
                         if (cm == null || cm.text == null || cm.text.trim().isEmpty()) continue;

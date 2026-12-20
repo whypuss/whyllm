@@ -156,6 +156,19 @@ public class UniversalReActAgent {
         String[] pendingSteer,
         ProgressListener listener
     ) {
+        return run(ctx, cloudCfg, userTask, userStopped, userPaused, pendingSteer, listener, null);
+    }
+
+    public static RunResult run(
+        Context ctx,
+        CloudApiEngine.Config cloudCfg,
+        String userTask,
+        boolean[] userStopped,
+        boolean[] userPaused,
+        String[] pendingSteer,
+        ProgressListener listener,
+        TaskCompactionManager.Checkpoint resumeCp
+    ) {
         StringBuilder trace = new StringBuilder();
         WhyLLMAccessibilityService svc = WhyLLMAccessibilityService.getInstance();
         boolean hasA11y = (svc != null);
@@ -183,18 +196,27 @@ public class UniversalReActAgent {
 
             JSONObject initUser = new JSONObject();
             initUser.put("role", "user");
-            initUser.put("content",
-                PurgePromptLayer.wrapUserTurn(ctx,
-                    "使用者任務：" + userTask + "\n請開始規劃並呼叫第一個工具。"));
+            String initUserText = (resumeCp != null)
+                ? TaskCompactionManager.buildResumePrompt(resumeCp)
+                : ("使用者任務：" + userTask + "\n請開始規劃並呼叫第一個工具。");
+            initUser.put("content", PurgePromptLayer.wrapUserTurn(ctx, initUserText));
             messages.put(initUser);
 
             String finalSummary = "";
             boolean doneCalled = false;
             int step = 0;
-            final String teacherEpId = RlDatasetRecorder.newEpisodeId();
+            final String teacherEpId = (resumeCp != null && !resumeCp.taskId.isEmpty())
+                ? resumeCp.taskId : RlDatasetRecorder.newEpisodeId();
             final java.util.List<RlDatasetRecorder.StepSample> teacherSamples = new java.util.ArrayList<>();
             final java.util.List<String> recipeSteps = new java.util.ArrayList<>();
             String primaryPkg = "";
+            String lastStateSummary = "";
+            if (resumeCp != null) {
+                recipeSteps.addAll(resumeCp.completedSteps);
+                primaryPkg = resumeCp.primaryPkg != null ? resumeCp.primaryPkg : "";
+                lastStateSummary = resumeCp.stateSummary != null ? resumeCp.stateSummary : "";
+                trace.append("🔄 已從斷點恢復任務（接續先前第 ").append(resumeCp.lastStep).append(" 步進度）\n");
+            }
             String lastObsPrompt = "任務：" + userTask;
             WhyLLMAccessibilityService.ScreenFrame lastObsFrame = null;
             boolean useNativeTools = true;
@@ -206,6 +228,18 @@ public class UniversalReActAgent {
                     try { Thread.sleep(150); } catch (InterruptedException ignored) {}
                 }
                 if (userStopped[0]) break;
+
+                // 🗜️ 自動上下文壓縮：訊息過長時自動把舊輪工具輸出濃縮成狀態摘要，不爆 token 也不忘記目標！
+                TaskCompactionManager.CompactionResult comp = TaskCompactionManager.compactReActMessagesIfNeeded(
+                    cloudCfg, messages, recipeSteps
+                );
+                if (comp != null) {
+                    messages = comp.compactedMessages;
+                    lastStateSummary = comp.summaryText;
+                    trace.append("\n🗜️ [自動壓縮上下文]：~").append(comp.beforeTokens)
+                         .append(" → ~").append(comp.afterTokens).append(" tok");
+                    emitProgress(listener, trace.toString().trim());
+                }
 
                 WhyLLMAccessibilityService curSvc = WhyLLMAccessibilityService.getInstance();
                 if (curSvc != null) {
@@ -322,6 +356,13 @@ public class UniversalReActAgent {
                             toolMsg.put("name", tool);
                             toolMsg.put("content", outcome.observation);
                             messages.put(toolMsg);
+
+                            // 💾 每完成一步即持久化斷點，App 被殺／斷網／滿步數都可一鍵續跑
+                            int totalStepNow = (resumeCp != null ? resumeCp.lastStep : 0) + step;
+                            TaskCompactionManager.saveCheckpoint(
+                                ctx, teacherEpId, userTask, cloudCfg.model, totalStepNow,
+                                lastStateSummary, recipeSteps, primaryPkg, "running"
+                            );
                         }
                         if (doneCalled || userStopped[0]) break;
 
@@ -480,6 +521,19 @@ public class UniversalReActAgent {
 
             if (userStopped[0]) {
                 trace.append("\n⏹ [使用者已手動停止任務]");
+            }
+
+            if (doneCalled) {
+                TaskCompactionManager.clearCheckpoint(ctx);
+            } else if (!recipeSteps.isEmpty()) {
+                int totalStepNow = (resumeCp != null ? resumeCp.lastStep : 0) + Math.max(0, step - 1);
+                String endStatus = userStopped[0] ? "stopped" : (step > MAX_TURNS ? "max_steps" : "interrupted");
+                TaskCompactionManager.saveCheckpoint(
+                    ctx, teacherEpId, userTask, cloudCfg.model, totalStepNow,
+                    lastStateSummary, recipeSteps, primaryPkg, endStatus
+                );
+                trace.append("\n💾 [已儲存任務斷點（已完成 ").append(totalStepNow)
+                     .append(" 步）]：點右上角 ⋮ →「▶ 繼續未完成任務」即可無縫接續！");
             }
 
             // 🎓 路線 C 核心閉環：線上老師（雲端大模型）完成任務後，自動雙軌教導本地學生！
