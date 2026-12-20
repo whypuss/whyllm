@@ -778,18 +778,135 @@ public class UniversalReActAgent {
         }
     }
 
-    /** 掃描手機下載資料夾中最新的圖片，複製進預覽伺服器 gallery/ 子目錄並回傳相簿相對路徑（保證 ASCII 檔名零 404）。 */
+    /**
+     * 三層保底掃描手機下載／相冊最新圖片，複製進預覽伺服器 gallery/ 子目錄並回傳相簿相對路徑（保證 ASCII 檔名零 404）：
+     *   1) Android 官方 MediaStore（Images + Downloads 表，支援 Scoped Storage Android 10~17）
+     *   2) 直接 File 掃描 Download / Pictures / DCIM
+     *   3) 若尚未授予媒體權限但 Shizuku 已連線，透過 Shizuku ADB 直接複製最新圖片至預覽目錄
+     */
     public static java.util.List<String> copyRecentImagesToPreviewGallery(Context ctx, int maxCount, long minModifiedMs) {
         java.util.List<String> relPaths = new java.util.ArrayList<>();
+        int limit = Math.max(1, Math.min(20, maxCount));
+        File webDir = getOrCreatePreviewWebDir(ctx);
+        previewWebRoot = webDir;
+        File galDir = new File(webDir, "gallery");
+        if (!galDir.exists()) galDir.mkdirs();
+        File[] old = galDir.listFiles();
+        if (old != null) {
+            for (File o : old) {
+                try { o.delete(); } catch (Throwable ignored) {}
+            }
+        }
+
+        // Tier 1: Android MediaStore.Images (+ Downloads 表備援，相容 Scoped Storage)
+        try {
+            android.content.ContentResolver cr = ctx.getContentResolver();
+            String[] proj = new String[]{
+                android.provider.MediaStore.MediaColumns._ID,
+                android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                android.provider.MediaStore.MediaColumns.DATE_MODIFIED,
+                android.provider.MediaStore.MediaColumns.RELATIVE_PATH
+            };
+            String sort = android.provider.MediaStore.MediaColumns.DATE_MODIFIED + " DESC";
+            java.util.List<android.net.Uri> uris = new java.util.ArrayList<>();
+            java.util.List<String> names = new java.util.ArrayList<>();
+            java.util.List<Long> times = new java.util.ArrayList<>();
+            java.util.List<String> paths = new java.util.ArrayList<>();
+
+            // 1a. MediaStore.Images
+            try (android.database.Cursor c = cr.query(
+                    android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, proj, null, null, sort)) {
+                if (c != null) {
+                    int idCol = c.getColumnIndex(android.provider.MediaStore.MediaColumns._ID);
+                    int nmCol = c.getColumnIndex(android.provider.MediaStore.MediaColumns.DISPLAY_NAME);
+                    int dtCol = c.getColumnIndex(android.provider.MediaStore.MediaColumns.DATE_MODIFIED);
+                    int rpCol = c.getColumnIndex(android.provider.MediaStore.MediaColumns.RELATIVE_PATH);
+                    while (c.moveToNext() && uris.size() < 80) {
+                        long id = idCol >= 0 ? c.getLong(idCol) : -1L;
+                        String nm = nmCol >= 0 ? c.getString(nmCol) : "img.jpg";
+                        long dtMs = (dtCol >= 0 ? c.getLong(dtCol) : 0L) * 1000L;
+                        String rp = rpCol >= 0 && c.getString(rpCol) != null ? c.getString(rpCol) : "";
+                        if (id < 0 || rp.contains("whyllm/gallery")) continue;
+                        uris.add(android.content.ContentUris.withAppendedId(
+                            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id));
+                        names.add(nm != null ? nm : "img.jpg");
+                        times.add(dtMs);
+                        paths.add(rp);
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            // 1b. Android 10+ MediaStore.Downloads（Chrome 下載剛完成時有時先出現在 Downloads 表）
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                try (android.database.Cursor c = cr.query(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj, null, null, sort)) {
+                    if (c != null) {
+                        int idCol = c.getColumnIndex(android.provider.MediaStore.MediaColumns._ID);
+                        int nmCol = c.getColumnIndex(android.provider.MediaStore.MediaColumns.DISPLAY_NAME);
+                        int dtCol = c.getColumnIndex(android.provider.MediaStore.MediaColumns.DATE_MODIFIED);
+                        int rpCol = c.getColumnIndex(android.provider.MediaStore.MediaColumns.RELATIVE_PATH);
+                        while (c.moveToNext() && uris.size() < 120) {
+                            long id = idCol >= 0 ? c.getLong(idCol) : -1L;
+                            String nm = nmCol >= 0 ? c.getString(nmCol) : "";
+                            String low = nm != null ? nm.toLowerCase(Locale.US) : "";
+                            if (!(low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png")
+                                || low.endsWith(".webp") || low.endsWith(".gif"))) continue;
+                            long dtMs = (dtCol >= 0 ? c.getLong(dtCol) : 0L) * 1000L;
+                            String rp = rpCol >= 0 && c.getString(rpCol) != null ? c.getString(rpCol) : "";
+                            if (id < 0 || rp.contains("whyllm/gallery")) continue;
+                            uris.add(android.content.ContentUris.withAppendedId(
+                                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, id));
+                            names.add(nm);
+                            times.add(dtMs);
+                            paths.add(rp);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            // 優先挑符合 minModifiedMs 的新下載圖，不足再放寬回所有相冊／Download 最新圖
+            for (int pass = 0; pass < 2 && relPaths.size() < limit; pass++) {
+                boolean strictFresh = (pass == 0 && minModifiedMs > 0);
+                for (int i = 0; i < uris.size() && relPaths.size() < limit; i++) {
+                    if (strictFresh && times.get(i) < minModifiedMs) continue;
+                    String low = names.get(i).toLowerCase(Locale.US);
+                    String ext = low.endsWith(".png") ? ".png"
+                        : (low.endsWith(".webp") ? ".webp" : (low.endsWith(".gif") ? ".gif" : ".jpg"));
+                    String dstName = "img_" + (relPaths.size() + 1) + ext;
+                    File dst = new File(galDir, dstName);
+                    try (java.io.InputStream is = cr.openInputStream(uris.get(i))) {
+                        if (is == null) continue;
+                        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = is.read(buf)) != -1) {
+                            bos.write(buf, 0, n);
+                            if (bos.size() > 15_000_000) break;
+                        }
+                        byte[] data = bos.toByteArray();
+                        if (data.length < 1024) continue;
+                        try (FileOutputStream fos = new FileOutputStream(dst)) {
+                            fos.write(data);
+                        }
+                        relPaths.add("gallery/" + dstName);
+                    } catch (Throwable ignored) {}
+                }
+                if (!relPaths.isEmpty()) break;
+            }
+        } catch (Throwable ignored) {}
+
+        if (!relPaths.isEmpty()) return relPaths;
+
+        // Tier 2: 直接檔案系統掃描（Download / Pictures / DCIM）
         try {
             java.util.List<File> found = new java.util.ArrayList<>();
-            File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-            collectImageFiles(dl, found, 2);
+            collectImageFiles(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), found, 2);
             if (found.isEmpty()) {
-                File pics = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES);
-                collectImageFiles(pics, found, 2);
+                collectImageFiles(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), found, 2);
             }
-            // 先篩選時間戳符合（如剛剛下載的新圖），若不足再放寬回全部最新圖
+            if (found.isEmpty()) {
+                collectImageFiles(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), found, 2);
+            }
             java.util.List<File> fresh = new java.util.ArrayList<>();
             if (minModifiedMs > 0) {
                 for (File f : found) {
@@ -799,22 +916,11 @@ public class UniversalReActAgent {
             java.util.List<File> pool = !fresh.isEmpty() ? fresh : found;
             pool.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
 
-            File webDir = getOrCreatePreviewWebDir(ctx);
-            File galDir = new File(webDir, "gallery");
-            if (!galDir.exists()) galDir.mkdirs();
-            // 清掉舊的 gallery 暫存圖避免殘留
-            File[] old = galDir.listFiles();
-            if (old != null) {
-                for (File o : old) {
-                    try { o.delete(); } catch (Throwable ignored) {}
-                }
-            }
-
-            int limit = Math.max(1, Math.min(20, maxCount));
             for (int i = 0; i < pool.size() && relPaths.size() < limit; i++) {
                 File src = pool.get(i);
                 String low = src.getName().toLowerCase(Locale.US);
-                String ext = low.endsWith(".png") ? ".png" : (low.endsWith(".webp") ? ".webp" : ".jpg");
+                String ext = low.endsWith(".png") ? ".png"
+                    : (low.endsWith(".webp") ? ".webp" : (low.endsWith(".gif") ? ".gif" : ".jpg"));
                 String dstName = "img_" + (relPaths.size() + 1) + ext;
                 File dst = new File(galDir, dstName);
                 try {
@@ -827,6 +933,31 @@ public class UniversalReActAgent {
                 } catch (Throwable ignored) {}
             }
         } catch (Throwable ignored) {}
+
+        if (!relPaths.isEmpty()) return relPaths;
+
+        // Tier 3: 若使用者尚未授予媒體權限但 Shizuku 已連線，透過 Shizuku ADB 直接撈取最新圖片！
+        if (ShizukuBridge.isReady()) {
+            try {
+                String dstPath = galDir.getAbsolutePath().replace("'", "'\\''");
+                String cmd = "DST='" + dstPath + "'; mkdir -p \"$DST\"; i=0; "
+                    + "ls -1t /sdcard/Download/*.jpg /sdcard/Download/*.jpeg /sdcard/Download/*.png /sdcard/Download/*.webp /sdcard/Download/*.gif "
+                    + "/sdcard/Pictures/*/*.jpg /sdcard/Pictures/*/*.png /sdcard/DCIM/*/*.jpg 2>/dev/null | head -n " + limit + " | "
+                    + "while IFS= read -r f; do "
+                    + "  [ -f \"$f\" ] || continue; i=$((i+1)); ext=\"${f##*.}\"; "
+                    + "  cp \"$f\" \"$DST/img_${i}.${ext}\" && chmod 644 \"$DST/img_${i}.${ext}\" && echo \"img_${i}.${ext}\"; "
+                    + "done";
+                ShizukuBridge.ExecResult er = ShizukuBridge.execShell(cmd, 8000);
+                if (er != null && er.stdout != null) {
+                    for (String line : er.stdout.split("\\r?\\n")) {
+                        String nm = line.trim();
+                        if (nm.startsWith("img_") && new File(galDir, nm).exists()) {
+                            relPaths.add("gallery/" + nm);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
         return relPaths;
     }
 
@@ -931,6 +1062,7 @@ public class UniversalReActAgent {
             else if (low.endsWith(".svg")) mime = "image/svg+xml";
             else if (low.endsWith(".png")) mime = "image/png";
             else if (low.endsWith(".webp")) mime = "image/webp";
+            else if (low.endsWith(".gif")) mime = "image/gif";
             else if (low.endsWith(".jpg") || low.endsWith(".jpeg")) mime = "image/jpeg";
 
             String hdr = "HTTP/1.1 200 OK\r\nContent-Type: " + mime + "\r\nContent-Length: "

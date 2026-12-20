@@ -247,6 +247,7 @@ public class MainActivity extends Activity {
             if (activeModeIndex < 0 || activeModeIndex >= Gemma3NativeEngine.MODE_NAMES.length) activeModeIndex = 0;
             buildUI();
             setupLightSystemBars();
+            requestMediaReadPermissionIfNeeded();
             ShizukuBridge.init((label, ready) -> {
                 if (ready) {
                     runOnUiThread(() -> Toast.makeText(MainActivity.this,
@@ -2633,6 +2634,22 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void requestMediaReadPermissionIfNeeded() {
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                if (checkSelfPermission(android.Manifest.permission.READ_MEDIA_IMAGES)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{android.Manifest.permission.READ_MEDIA_IMAGES}, 1099);
+                }
+            } else {
+                if (checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE}, 1099);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private void unloadCurrentModel() {
         LiteRtEngine.unload();
         Gemma3NativeEngine.unload();
@@ -4842,6 +4859,9 @@ public class MainActivity extends Activity {
                                                 String siteUrl = UniversalReActAgent.publishLocalPreviewSite(MainActivity.this, "index.html", siteHtml);
                                                 log.append("\n\n🌐 [自動接續建站完成]：已收錄 ").append(gal.size())
                                                    .append(" 張本地圖片並啟動相簿網站 → ").append(siteUrl);
+                                                if (gal.isEmpty()) {
+                                                    log.append("\n💡 尚未讀到圖片：請在手機彈窗允許「相片與媒體」權限（或確認 Shizuku 已授權、Chrome 已完成圖片下載）後再試一次。");
+                                                }
                                                 android.content.Intent viewIntent = new android.content.Intent(
                                                     android.content.Intent.ACTION_VIEW, android.net.Uri.parse(siteUrl)
                                                 );
