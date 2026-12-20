@@ -3379,7 +3379,7 @@ public class MainActivity extends Activity {
         if (isCloudBrainActive()) {
             final CloudApiEngine.Config activeCloud = new CloudApiEngine.Config(
                 cloudApiConfig.enabled, cloudApiConfig.baseUrl, cloudApiConfig.apiKey,
-                cloudApiConfig.model, cloudApiConfig.visionEnabled
+                cloudApiConfig.model, cloudApiConfig.visionEnabled, cloudApiConfig.streamEnabled
             );
             final ChatSession targetSession = activeSession;
             final GenerationConfig cfgCopy = genConfig.copy();
@@ -6038,6 +6038,7 @@ public class MainActivity extends Activity {
         CloudApiEngine.Config cur = (cloudApiConfig != null) ? cloudApiConfig : CloudApiEngine.loadConfig(this);
         final boolean[] enabledState = {cur.enabled};
         final boolean[] visionState = {cur.visionEnabled};
+        final boolean[] streamState = {cur.streamEnabled};
 
         ScrollView scroll = new ScrollView(this);
         LinearLayout root = new LinearLayout(this);
@@ -6100,9 +6101,32 @@ public class MainActivity extends Activity {
         toggleRow.addView(visPill, vlp);
         root.addView(toggleRow);
 
+        // 1b. HTTP / SSE 串流模式切換（代理或 Magpie 串流不穩時可切非串流 JSON，預設開串流＋失敗自動降級）
+        TextView streamPill = new TextView(this);
+        streamPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        streamPill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        streamPill.setPadding(dp(12), dp(7), dp(12), dp(7));
+        Runnable syncStreamUi = () -> {
+            streamPill.setText(streamState[0] ? "⚡ 串流模式：SSE（斷線自動降級 HTTP JSON）" : "🛡️ 穩定模式：非串流 HTTP JSON");
+            streamPill.setTextColor(Color.parseColor(streamState[0] ? "#1D4ED8" : "#92400E"));
+            GradientDrawable b = new GradientDrawable();
+            b.setColor(Color.parseColor(streamState[0] ? "#EFF6FF" : "#FEF3C7"));
+            b.setCornerRadius(dp(10));
+            streamPill.setBackground(b);
+        };
+        syncStreamUi.run();
+        streamPill.setOnClickListener(v -> {
+            streamState[0] = !streamState[0];
+            syncStreamUi.run();
+        });
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.bottomMargin = dp(8);
+        root.addView(streamPill, slp);
+
         // 2. 快速預設供應商晶片
         TextView preLbl = new TextView(this);
-        preLbl.setText("一鍵填入常用供應商（或自行貼上 Sub2API / 任意相容網址）");
+        preLbl.setText("一鍵填入常用供應商（支援 http:// 與 https://，含 Magpie / Ollama / Sub2API）");
         preLbl.setTextColor(Color.parseColor("#6B7280"));
         preLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         preLbl.setPadding(0, dp(2), 0, dp(6));
@@ -6116,12 +6140,14 @@ public class MainActivity extends Activity {
         root.addView(presetScroll);
 
         // 3. 三個輸入欄：Base URL / API Key / Model
-        EditText urlEdit = makeStyledDialogInput("https://api.openai.com/v1", cur.baseUrl);
-        EditText keyEdit = makeStyledDialogInput("sk-...", cur.apiKey);
+        EditText urlEdit = makeStyledDialogInput("http://192.168.1.10:3425/v1 或 https://api.openai.com/v1", cur.baseUrl);
+        EditText keyEdit = makeStyledDialogInput("sk-...（本地 HTTP API 若免驗證可留空）", cur.apiKey);
         keyEdit.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         EditText modelEdit = makeStyledDialogInput("例如 gpt-4o / gemini-2.5-flash / deepseek-chat", cur.model);
 
         String[][] presets = {
+            {"Magpie (HTTP)", "http://127.0.0.1:3425/v1", "gpt-4o", "1"},
+            {"Ollama (HTTP)", "http://127.0.0.1:11434/v1", "qwen3:8b", "0"},
             {"OpenAI", "https://api.openai.com/v1", "gpt-4o", "1"},
             {"Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash", "1"},
             {"DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat", "0"},
@@ -6154,7 +6180,7 @@ public class MainActivity extends Activity {
             presetRow.addView(chip, clp);
         }
 
-        root.addView(makeFieldLabel("API Base URL（自動相容帶或不帶 /v1）"));
+        root.addView(makeFieldLabel("API Base URL（支援 http:// / https://，可省 http:// 與 /v1）"));
         root.addView(urlEdit);
         root.addView(makeFieldLabel("API Key（Bearer Token，可選）"));
         root.addView(keyEdit);
@@ -6187,7 +6213,7 @@ public class MainActivity extends Activity {
             CloudApiEngine.Config probe = new CloudApiEngine.Config(
                 true, urlEdit.getText().toString(), keyEdit.getText().toString(),
                 modelEdit.getText().toString().trim().isEmpty() ? "gpt-4o" : modelEdit.getText().toString(),
-                visionState[0]
+                visionState[0], streamState[0]
             );
             statusTv.setText("⏳ 正在測試 " + CloudApiEngine.resolveModelsUrl(probe.baseUrl) + " …");
             statusTv.setTextColor(Color.parseColor("#2563EB"));
@@ -6227,7 +6253,8 @@ public class MainActivity extends Activity {
                     urlEdit.getText().toString(),
                     keyEdit.getText().toString(),
                     modelEdit.getText().toString(),
-                    visionState[0]
+                    visionState[0],
+                    streamState[0]
                 );
                 if (next.enabled && (next.baseUrl.isEmpty() || next.model.isEmpty())) {
                     Toast.makeText(this, "請先填寫 Base URL 與模型名稱才能啟用雲端大腦", Toast.LENGTH_LONG).show();

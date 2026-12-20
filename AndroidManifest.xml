@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.whypuss.whyllm"
-    android:versionCode="59"
-    android:versionName="8.2.3">
+    android:versionCode="60"
+    android:versionName="8.2.4">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
 
@@ -56,6 +56,8 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:extractNativeLibs="true"
         android:largeHeap="true"
+        android:usesCleartextTraffic="true"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
         <!-- Google LiteRT MediaTek NPU (Dimensity 9400 / NeuroPilot) system vendor libs -->
         <uses-native-library android:name="libneuron_sys_util.mtk.so" android:required="false" />

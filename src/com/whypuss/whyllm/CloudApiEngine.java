@@ -10,23 +10,32 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.ProtocolException;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * OpenAI 通用相容 API 雲端大腦引擎（支援 OpenAI / Gemini / Claude 代理 / DeepSeek / OpenRouter / 矽基流動 / Sub2API / Ollama）：
- *   - 支援真實多輪 messages 上下文
- *   - 支援 SSE 即時串流回覆（stream=true）
- *   - 支援多模態看圖（OpenAI image_url Base64 JPEG），遇純文字模型自動無縫降級純文字不崩潰
+ * OpenAI 通用相容 HTTP / HTTPS API 雲端大腦引擎
+ * 支援 OpenAI / Magpie / Gemini / Claude 代理 / DeepSeek / OpenRouter / 矽基流動 / Sub2API / Ollama / vLLM：
+ *   - 完整支援純 HTTP (http://) 與 HTTPS (https://)，自動補全區網 IP / host:port 的 http:// 前綴
+ *   - 自動處理 301/302/303/307/308 轉址（含 http→https）
+ *   - 瞬斷與閘道不穩自動退避重試（429/500/502/503/504/520/522/524、逾時、EOF/連線重置自動改用 Connection: close）
+ *   - SSE 即時串流＋智慧 JSON 回應自動偵測（閘道忽略 stream=true 或中途斷線時自動無縫降級非串流）
+ *   - 偵測 HTTP 200 內嵌 SSE {"error":...} 錯誤幀，避免靜默回傳空字串
+ *   - 分離 content 與 reasoning_content，避免推理模型思考文字與最終回答混雜
+ *   - 支援多模態看圖（image_url Base64 JPEG），遇純文字模型回 400/422 自動降級純文字重試
  *   - 支援按停止鍵 <50ms 立即斷開底層 HTTP 連線
- *   - 支援一鍵測試連線並拉取遠端 /v1/models 可用模型清單
  */
 public class CloudApiEngine {
 
@@ -36,6 +45,11 @@ public class CloudApiEngine {
     private static final String K_API_KEY = "cloud_api_key";
     private static final String K_MODEL = "cloud_api_model";
     private static final String K_VISION = "cloud_api_vision";
+    private static final String K_STREAM = "cloud_api_stream";
+
+    private static final int MAX_TRANSIENT_RETRIES = 2;
+    private static final int MAX_REDIRECTS = 3;
+    private static final String USER_AGENT = "whyllm-android/8.2.4";
 
     private static final AtomicBoolean cancelFlag = new AtomicBoolean(false);
     private static volatile HttpURLConnection activeConn = null;
@@ -48,13 +62,19 @@ public class CloudApiEngine {
         public String apiKey;
         public String model;
         public boolean visionEnabled;
+        public boolean streamEnabled;
 
         public Config(boolean enabled, String baseUrl, String apiKey, String model, boolean visionEnabled) {
+            this(enabled, baseUrl, apiKey, model, visionEnabled, true);
+        }
+
+        public Config(boolean enabled, String baseUrl, String apiKey, String model, boolean visionEnabled, boolean streamEnabled) {
             this.enabled = enabled;
             this.baseUrl = baseUrl != null ? baseUrl.trim() : "";
             this.apiKey = apiKey != null ? apiKey.trim() : "";
             this.model = model != null ? model.trim() : "";
             this.visionEnabled = visionEnabled;
+            this.streamEnabled = streamEnabled;
         }
 
         public boolean isReady() {
@@ -69,7 +89,8 @@ public class CloudApiEngine {
             sp.getString(K_BASE_URL, "https://api.openai.com/v1"),
             sp.getString(K_API_KEY, ""),
             sp.getString(K_MODEL, "gpt-4o-mini"),
-            sp.getBoolean(K_VISION, true)
+            sp.getBoolean(K_VISION, true),
+            sp.getBoolean(K_STREAM, true)
         );
     }
 
@@ -80,6 +101,7 @@ public class CloudApiEngine {
             .putString(K_API_KEY, cfg.apiKey)
             .putString(K_MODEL, cfg.model)
             .putBoolean(K_VISION, cfg.visionEnabled)
+            .putBoolean(K_STREAM, cfg.streamEnabled)
             .apply();
     }
 
@@ -99,26 +121,64 @@ public class CloudApiEngine {
         }
     }
 
-    /** 自動正規化使用者輸入的 Base URL（無論是否帶 /v1 或 /chat/completions 都能正確拼接）。 */
-    public static String resolveCompletionsUrl(String rawBase) {
+    /** 自動補全缺少的協定前綴（區網 IP / localhost / host:port 預設補 http://，其餘域名補 https://）。 */
+    public static String normalizeScheme(String rawBase) {
         String u = rawBase == null ? "" : rawBase.trim();
+        if (u.isEmpty()) return "";
+        if (u.startsWith("http://") || u.startsWith("https://")) return u;
+        String low = u.toLowerCase(Locale.US);
+        String hostPart = low.split("[/?#]", 2)[0];
+        boolean isLocalLike = hostPart.startsWith("localhost")
+            || hostPart.startsWith("127.")
+            || hostPart.startsWith("10.")
+            || hostPart.startsWith("192.168.")
+            || hostPart.startsWith("0.0.0.0")
+            || hostPart.matches("^172\\.(1[6-9]|2[0-9]|3[0-1])\\..*")
+            || hostPart.endsWith(".local")
+            || hostPart.matches("^[^/:]+\\.local:\\d+$")
+            || hostPart.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+(:\\d+)?$")
+            || hostPart.matches("^[^/:]+:\\d+$");
+        return (isLocalLike ? "http://" : "https://") + u;
+    }
+
+    /** 自動正規化使用者輸入的 Base URL（支援 http://、https://、保留 query 參數、帶或不帶 /v1 或 /chat/completions）。 */
+    public static String resolveCompletionsUrl(String rawBase) {
+        String u = normalizeScheme(rawBase);
+        if (u.isEmpty()) return "";
+        String query = "";
+        int qIdx = u.indexOf('?');
+        if (qIdx >= 0) {
+            query = u.substring(qIdx);
+            u = u.substring(0, qIdx);
+        }
         while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
-        if (u.endsWith("/chat/completions")) return u;
-        if (u.endsWith("/v1") || u.endsWith("/openai") || u.endsWith("/v1beta/openai") || u.endsWith("/compatible-mode/v1")) {
-            return u + "/chat/completions";
+        if (u.endsWith("/chat/completions")) return u + query;
+        if (u.endsWith("/v1")
+            || u.endsWith("/openai")
+            || u.endsWith("/v1beta/openai")
+            || u.endsWith("/compatible-mode/v1")
+            || u.endsWith("/api/v1")) {
+            return u + "/chat/completions" + query;
         }
         if (u.matches("https?://[^/]+")) {
-            return u + "/v1/chat/completions";
+            return u + "/v1/chat/completions" + query;
         }
-        return u + "/chat/completions";
+        return u + "/chat/completions" + query;
     }
 
     public static String resolveModelsUrl(String rawBase) {
         String comp = resolveCompletionsUrl(rawBase);
-        if (comp.endsWith("/chat/completions")) {
-            return comp.substring(0, comp.length() - "/chat/completions".length()) + "/models";
+        if (comp.isEmpty()) return "";
+        String query = "";
+        int qIdx = comp.indexOf('?');
+        if (qIdx >= 0) {
+            query = comp.substring(qIdx);
+            comp = comp.substring(0, qIdx);
         }
-        return comp;
+        if (comp.endsWith("/chat/completions")) {
+            return comp.substring(0, comp.length() - "/chat/completions".length()) + "/models" + query;
+        }
+        return comp + query;
     }
 
     /** 將純記憶體 RGB ScreenFrame 轉成高壓縮比 Base64 JPEG（約 20~45KB，上傳僅需 ~0.1 秒）。 */
@@ -171,35 +231,60 @@ public class CloudApiEngine {
         return msg;
     }
 
-    /** 測試 API 連線並嘗試拉取 /models 清單（最多回傳前 40 個模型 ID）。 */
+    /** 測試 HTTP/HTTPS API 連線並嘗試拉取 /models 清單（相容 {"data":[...]} 與純陣列 [...]，最多 200 個模型）。 */
     public static List<String> testAndFetchModels(Config cfg) throws Exception {
         String modelsUrl = resolveModelsUrl(cfg.baseUrl);
-        HttpURLConnection conn = openPostOrGet(modelsUrl, "GET", cfg.apiKey, 12000, 15000);
+        if (modelsUrl.isEmpty()) {
+            throw new IllegalArgumentException("Base URL 不可為空");
+        }
+        HttpURLConnection conn = null;
         try {
+            conn = openWithRedirects(modelsUrl, "GET", null, cfg.apiKey, 12000, 20000, false, true);
             int code = conn.getResponseCode();
             String body = readAll(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
+            if (code == 404 || code == 405) {
+                throw new IllegalStateException("端點未提供 /models（HTTP " + code + "），請直接手動填寫 Model ID 測試對話");
+            }
             if (code < 200 || code >= 300) {
                 throw new IllegalStateException("HTTP " + code + "：" + trimErr(body));
             }
             List<String> out = new ArrayList<>();
-            JSONObject root = new JSONObject(body);
-            JSONArray data = root.optJSONArray("data");
+            String trimmed = body.trim();
+            JSONArray data = null;
+            if (trimmed.startsWith("[")) {
+                data = new JSONArray(trimmed);
+            } else if (trimmed.startsWith("{")) {
+                JSONObject root = new JSONObject(trimmed);
+                if (root.has("error") && !root.isNull("error")) {
+                    throw new IllegalStateException("遠端回傳錯誤：" + trimErr(root.opt("error").toString()));
+                }
+                data = root.optJSONArray("data");
+                if (data == null) data = root.optJSONArray("models");
+            }
             if (data != null) {
-                for (int i = 0; i < data.length() && out.size() < 40; i++) {
-                    JSONObject item = data.optJSONObject(i);
-                    if (item != null) {
-                        String id = item.optString("id", "").trim();
-                        if (!id.isEmpty()) out.add(id);
+                for (int i = 0; i < data.length() && out.size() < 200; i++) {
+                    Object raw = data.opt(i);
+                    if (raw instanceof JSONObject) {
+                        JSONObject item = (JSONObject) raw;
+                        String id = item.optString("id", item.optString("name", "")).trim();
+                        if (!id.isEmpty() && !out.contains(id)) out.add(id);
+                    } else if (raw instanceof String) {
+                        String id = ((String) raw).trim();
+                        if (!id.isEmpty() && !out.contains(id)) out.add(id);
                     }
                 }
             }
             return out;
+        } catch (Throwable t) {
+            throw new IllegalStateException(formatNetError(modelsUrl, t));
         } finally {
-            conn.disconnect();
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+            }
         }
     }
 
-    /** 多輪聊天／推理呼叫（支援 SSE 串流與自動純文字降級）。 */
+    /** 多輪聊天／推理呼叫（支援 HTTP/HTTPS、瞬斷重試、SSE/JSON 自動辨識與降級、純文字降級）。 */
     public static String chat(
         Config cfg,
         JSONArray messages,
@@ -216,12 +301,58 @@ public class CloudApiEngine {
             return "";
         }
 
-        String res = executeChatRequest(cfg, messages, maxTokens, temperature, stream, cb);
-        // 若帶圖片時遇到純文字模型回 400（不支援 image_url），自動剝離圖片重試純文字一次！
-        if (res.isEmpty() && !cancelFlag.get() && lastError.contains("HTTP 400") && containsImagePart(messages)) {
+        boolean wantStream = stream && cfg.streamEnabled;
+        String res = callWithRetries(cfg, messages, maxTokens, temperature, wantStream, cb);
+
+        // 若帶圖片遇到純文字模型回 400 / 422（不支援 image_url），自動剝離圖片重試純文字一次
+        if (res.isEmpty() && !cancelFlag.get()
+            && (lastError.contains("HTTP 400") || lastError.contains("HTTP 422"))
+            && containsImagePart(messages)) {
             JSONArray stripped = stripImageParts(messages);
             lastError = "";
-            res = executeChatRequest(cfg, stripped, maxTokens, temperature, stream, cb);
+            res = callWithRetries(cfg, stripped, maxTokens, temperature, wantStream, cb);
+        }
+
+        // 若 SSE 串流完全沒拿到任何字就失敗，自動降級非串流 HTTP JSON 重試一次（解決代理/Magpie SSE 不穩）
+        if (res.isEmpty() && wantStream && !cancelFlag.get() && !isAuthOrBadRequest(lastError)) {
+            String streamErr = lastError;
+            lastError = "";
+            res = executeChatRequest(cfg, messages, maxTokens, temperature, false, true, cb);
+            if (res.isEmpty() && lastError.isEmpty()) {
+                lastError = streamErr;
+            }
+        }
+        return res;
+    }
+
+    private static boolean isAuthOrBadRequest(String err) {
+        if (err == null) return false;
+        return err.contains("HTTP 400")
+            || err.contains("HTTP 401")
+            || err.contains("HTTP 403")
+            || err.contains("HTTP 404")
+            || err.contains("HTTP 422");
+    }
+
+    private static String callWithRetries(
+        Config cfg,
+        JSONArray messages,
+        int maxTokens,
+        float temperature,
+        boolean stream,
+        Qwen3NativeEngine.StreamCallback cb
+    ) {
+        String res = "";
+        for (int attempt = 0; attempt <= MAX_TRANSIENT_RETRIES && !cancelFlag.get(); attempt++) {
+            boolean forceClose = (attempt > 0);
+            AttemptOutcome out = executeChatAttempt(cfg, messages, maxTokens, temperature, stream, forceClose, cb);
+            res = out.text;
+            if (!res.isEmpty() || cancelFlag.get() || !out.retryable || attempt == MAX_TRANSIENT_RETRIES) {
+                break;
+            }
+            long waitMs = out.retryAfterMs > 0 ? out.retryAfterMs : (attempt == 0 ? 800L : 1800L);
+            sleepCancelable(waitMs);
+            lastError = "";
         }
         return res;
     }
@@ -232,12 +363,38 @@ public class CloudApiEngine {
         int maxTokens,
         float temperature,
         boolean stream,
+        boolean forceClose,
+        Qwen3NativeEngine.StreamCallback cb
+    ) {
+        return executeChatAttempt(cfg, messages, maxTokens, temperature, stream, forceClose, cb).text;
+    }
+
+    private static class AttemptOutcome {
+        final String text;
+        final boolean retryable;
+        final long retryAfterMs;
+
+        AttemptOutcome(String text, boolean retryable, long retryAfterMs) {
+            this.text = text != null ? text : "";
+            this.retryable = retryable;
+            this.retryAfterMs = retryAfterMs;
+        }
+    }
+
+    private static AttemptOutcome executeChatAttempt(
+        Config cfg,
+        JSONArray messages,
+        int maxTokens,
+        float temperature,
+        boolean stream,
+        boolean forceClose,
         Qwen3NativeEngine.StreamCallback cb
     ) {
         long t0 = System.nanoTime();
         HttpURLConnection conn = null;
+        String endpoint = resolveCompletionsUrl(cfg.baseUrl);
+        boolean emittedAny = false;
         try {
-            String endpoint = resolveCompletionsUrl(cfg.baseUrl);
             JSONObject payload = new JSONObject();
             payload.put("model", cfg.model);
             payload.put("messages", messages);
@@ -247,102 +404,122 @@ public class CloudApiEngine {
             }
             payload.put("stream", stream);
 
-            conn = openPostOrGet(endpoint, "POST", cfg.apiKey, 20000, 90000);
-            activeConn = conn;
             byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
-            conn.setFixedLengthStreamingMode(bytes.length);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(bytes);
-                os.flush();
-            }
+            conn = openWithRedirects(endpoint, "POST", bytes, cfg.apiKey, 20000, 120000, stream, forceClose);
+            activeConn = conn;
 
-            if (cancelFlag.get()) return "";
+            if (cancelFlag.get()) return new AttemptOutcome("", false, 0L);
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
                 String errBody = readAll(conn.getErrorStream());
+                long raMs = parseRetryAfterMs(conn.getHeaderField("Retry-After"));
                 lastError = "HTTP " + code + "：" + trimErr(errBody);
-                return "";
+                boolean retryable = isRetryableHttpCode(code);
+                return new AttemptOutcome("", retryable, raMs);
             }
 
-            if (stream) {
-                StringBuilder acc = new StringBuilder();
+            String contentType = conn.getContentType();
+            boolean looksJson = contentType != null && contentType.toLowerCase(Locale.US).contains("application/json");
+
+            if (stream && !looksJson) {
+                StringBuilder contentAcc = new StringBuilder();
+                StringBuilder reasoningAcc = new StringBuilder();
+                StringBuilder rawFallback = new StringBuilder();
+                boolean sawSseMarker = false;
                 long lastUiMs = 0L;
+
                 try (BufferedReader br = new BufferedReader(
                         new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
                     while ((line = br.readLine()) != null) {
                         if (cancelFlag.get()) break;
                         String tr = line.trim();
-                        if (!tr.startsWith("data:")) continue;
-                        String data = tr.substring(5).trim();
-                        if (data.isEmpty() || "[DONE]".equals(data)) break;
-                        try {
-                            JSONObject obj = new JSONObject(data);
-                            JSONArray choices = obj.optJSONArray("choices");
-                            if (choices != null && choices.length() > 0) {
-                                JSONObject c0 = choices.optJSONObject(0);
-                                JSONObject delta = c0 != null ? c0.optJSONObject("delta") : null;
-                                if (delta != null) {
-                                    String piece = delta.optString("content", "");
-                                    if (piece.isEmpty() || "null".equals(piece)) {
-                                        // 推理模型（如 DeepSeek reasoner 類）內容可能只出現在 reasoning_content
+                        if (tr.isEmpty()) continue;
+
+                        if (tr.startsWith("data:")) {
+                            sawSseMarker = true;
+                            String data = tr.substring(5).trim();
+                            if (data.isEmpty() || "[DONE]".equals(data)) break;
+                            try {
+                                JSONObject obj = new JSONObject(data);
+                                if (obj.has("error") && !obj.isNull("error")) {
+                                    lastError = "遠端串流錯誤：" + trimErr(obj.opt("error").toString());
+                                    if (contentAcc.length() == 0 && reasoningAcc.length() == 0) {
+                                        return new AttemptOutcome("", true, 0L);
+                                    }
+                                    break;
+                                }
+                                JSONArray choices = obj.optJSONArray("choices");
+                                if (choices != null && choices.length() > 0) {
+                                    JSONObject c0 = choices.optJSONObject(0);
+                                    JSONObject delta = c0 != null ? c0.optJSONObject("delta") : null;
+                                    if (delta != null) {
+                                        String piece = delta.optString("content", "");
+                                        if (!piece.isEmpty() && !"null".equals(piece)) {
+                                            contentAcc.append(piece);
+                                            emittedAny = true;
+                                            long now = System.currentTimeMillis();
+                                            if (cb != null && (now - lastUiMs >= 65 || contentAcc.length() <= 8)) {
+                                                lastUiMs = now;
+                                                cb.onUpdate(contentAcc.toString());
+                                            }
+                                        }
                                         String rc = delta.optString("reasoning_content", "");
                                         if (rc.isEmpty() || "null".equals(rc)) rc = delta.optString("reasoning", "");
-                                        if (!rc.isEmpty() && !"null".equals(rc)) piece = rc;
-                                    }
-                                    if (!piece.isEmpty() && !"null".equals(piece)) {
-                                        acc.append(piece);
-                                        long now = System.currentTimeMillis();
-                                        if (cb != null && (now - lastUiMs >= 65 || acc.length() <= 8)) {
-                                            lastUiMs = now;
-                                            cb.onUpdate(acc.toString());
+                                        if (!rc.isEmpty() && !"null".equals(rc)) {
+                                            reasoningAcc.append(rc);
                                         }
                                     }
                                 }
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-                }
-                if (cb != null && acc.length() > 0) {
-                    cb.onUpdate(acc.toString());
-                }
-                double sec = (System.nanoTime() - t0) / 1e9;
-                lastUsageSummary = String.format("☁️ %.1fs", sec);
-                return acc.toString();
-            } else {
-                String body = readAll(conn.getInputStream());
-                JSONObject root = new JSONObject(body);
-                JSONArray choices = root.optJSONArray("choices");
-                String content = "";
-                if (choices != null && choices.length() > 0) {
-                    JSONObject msg = choices.optJSONObject(0).optJSONObject("message");
-                    if (msg != null) {
-                        content = msg.optString("content", "");
-                        if (content == null || content.isEmpty() || "null".equals(content)) {
-                            // 推理模型可能只回 reasoning_content / reasoning
-                            String rc = msg.optString("reasoning_content", "");
-                            if (rc.isEmpty() || "null".equals(rc)) rc = msg.optString("reasoning", "");
-                            if (!rc.isEmpty() && !"null".equals(rc)) content = rc;
+                            } catch (Throwable ignored) {}
+                        } else if (tr.startsWith("event:") || tr.startsWith(":") || tr.startsWith("id:") || tr.startsWith("retry:")) {
+                            sawSseMarker = true;
+                        } else if (!sawSseMarker) {
+                            // 某些 HTTP 代理忽略 stream=true 直接回傳純 JSON，收集後統一解析
+                            if (rawFallback.length() > 0) rawFallback.append("\n");
+                            rawFallback.append(line);
+                            if (rawFallback.length() > 250_000) break;
                         }
                     }
                 }
-                JSONObject usage = root.optJSONObject("usage");
-                double sec = (System.nanoTime() - t0) / 1e9;
-                if (usage != null) {
-                    int pt = usage.optInt("prompt_tokens", 0);
-                    int ct = usage.optInt("completion_tokens", 0);
-                    lastUsageSummary = String.format("☁️ %.1fs · %d→%d tok", sec, pt, ct);
-                } else {
-                    lastUsageSummary = String.format("☁️ %.1fs", sec);
+
+                if (!sawSseMarker && rawFallback.length() > 0) {
+                    String parsed = parseNonStreamJson(rawFallback.toString(), t0);
+                    if (cb != null && !parsed.isEmpty()) cb.onUpdate(parsed);
+                    return new AttemptOutcome(parsed, parsed.isEmpty() && !cancelFlag.get(), 0L);
                 }
+
+                String finalOut = contentAcc.length() > 0 ? contentAcc.toString() : reasoningAcc.toString();
+                if (cb != null && !finalOut.isEmpty()) {
+                    cb.onUpdate(finalOut);
+                }
+                double sec = (System.nanoTime() - t0) / 1e9;
+                lastUsageSummary = String.format(Locale.US, "☁️ %.1fs", sec);
+                if (finalOut.isEmpty() && !cancelFlag.get()) {
+                    lastError = "串流連線已結束但未收到任何文字（可能遭閘道中斷或模型無回應）";
+                    return new AttemptOutcome("", true, 0L);
+                }
+                return new AttemptOutcome(finalOut, false, 0L);
+            } else {
+                String body = readAll(conn.getInputStream());
+                String content = parseNonStreamJson(body, t0);
                 if (cb != null && !content.isEmpty()) cb.onUpdate(content);
-                return content;
+                if (content.isEmpty() && !cancelFlag.get() && lastError.isEmpty()) {
+                    lastError = "遠端回傳空內容：" + trimErr(body);
+                    return new AttemptOutcome("", true, 0L);
+                }
+                return new AttemptOutcome(content, false, 0L);
             }
         } catch (Throwable t) {
-            if (!cancelFlag.get()) {
-                lastError = "連線失敗：" + t.getMessage();
-            }
-            return "";
+            if (cancelFlag.get()) return new AttemptOutcome("", false, 0L);
+            lastError = formatNetError(endpoint, t);
+            boolean retryable = !emittedAny && (
+                t instanceof SocketTimeoutException
+                    || t instanceof EOFException
+                    || t instanceof SocketException
+                    || t instanceof ProtocolException
+            );
+            return new AttemptOutcome("", retryable, 0L);
         } finally {
             activeConn = null;
             if (conn != null) {
@@ -351,21 +528,158 @@ public class CloudApiEngine {
         }
     }
 
-    private static HttpURLConnection openPostOrGet(String urlStr, String method, String apiKey, int connTimeout, int readTimeout) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setRequestMethod(method);
-        conn.setConnectTimeout(connTimeout);
-        conn.setReadTimeout(readTimeout);
-        conn.setRequestProperty("Accept", "application/json, text/event-stream");
-        conn.setRequestProperty("User-Agent", "whyllm-android/8.0");
-        if (apiKey != null && !apiKey.isEmpty()) {
-            conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+    private static String parseNonStreamJson(String body, long t0) {
+        if (body == null || body.trim().isEmpty()) {
+            lastError = "遠端回傳空白回應";
+            return "";
         }
-        if ("POST".equals(method)) {
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        try {
+            JSONObject root = new JSONObject(body.trim());
+            if (root.has("error") && !root.isNull("error")) {
+                lastError = "遠端錯誤：" + trimErr(root.opt("error").toString());
+                return "";
+            }
+            JSONArray choices = root.optJSONArray("choices");
+            String content = "";
+            if (choices != null && choices.length() > 0) {
+                JSONObject c0 = choices.optJSONObject(0);
+                JSONObject msg = c0 != null ? c0.optJSONObject("message") : null;
+                if (msg != null) {
+                    content = msg.optString("content", "");
+                    if (content == null || content.isEmpty() || "null".equals(content)) {
+                        String rc = msg.optString("reasoning_content", "");
+                        if (rc.isEmpty() || "null".equals(rc)) rc = msg.optString("reasoning", "");
+                        if (!rc.isEmpty() && !"null".equals(rc)) content = rc;
+                    }
+                } else if (c0 != null) {
+                    content = c0.optString("text", "");
+                }
+            }
+            JSONObject usage = root.optJSONObject("usage");
+            double sec = (System.nanoTime() - t0) / 1e9;
+            if (usage != null) {
+                int pt = usage.optInt("prompt_tokens", 0);
+                int ct = usage.optInt("completion_tokens", 0);
+                lastUsageSummary = String.format(Locale.US, "☁️ %.1fs · %d→%d tok", sec, pt, ct);
+            } else {
+                lastUsageSummary = String.format(Locale.US, "☁️ %.1fs", sec);
+            }
+            return content != null && !"null".equals(content) ? content : "";
+        } catch (Throwable e) {
+            lastError = "JSON 解析失敗：" + trimErr(body);
+            return "";
         }
-        return conn;
+    }
+
+    /** 支援 HTTP/HTTPS 轉址（含 307/308 保留 POST body 與 http→https 升級），並視情況強制 Connection: close 避開 Android 舊連線池問題。 */
+    private static HttpURLConnection openWithRedirects(
+        String initialUrl,
+        String method,
+        byte[] bodyBytes,
+        String apiKey,
+        int connTimeout,
+        int readTimeout,
+        boolean isStream,
+        boolean forceClose
+    ) throws Exception {
+        String curUrl = initialUrl;
+        String curMethod = method;
+        byte[] curBody = bodyBytes;
+        String originHost = new URL(initialUrl).getHost();
+
+        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            URL urlObj = new URL(curUrl);
+            HttpURLConnection conn = (HttpURLConnection) urlObj.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setUseCaches(false);
+            conn.setRequestMethod(curMethod);
+            conn.setConnectTimeout(connTimeout);
+            conn.setReadTimeout(readTimeout);
+            conn.setRequestProperty("Accept", isStream ? "text/event-stream, application/json" : "application/json");
+            conn.setRequestProperty("User-Agent", USER_AGENT);
+            if (isStream) {
+                conn.setRequestProperty("Accept-Encoding", "identity");
+            }
+            if (forceClose) {
+                conn.setRequestProperty("Connection", "close");
+            }
+            if (apiKey != null && !apiKey.isEmpty() && urlObj.getHost().equalsIgnoreCase(originHost)) {
+                conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+            }
+            if ("POST".equals(curMethod) && curBody != null) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                conn.setFixedLengthStreamingMode(curBody.length);
+                activeConn = conn;
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(curBody);
+                    os.flush();
+                }
+            } else {
+                activeConn = conn;
+            }
+
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.trim().isEmpty() || hop == MAX_REDIRECTS) {
+                    throw new ProtocolException("HTTP " + code + " 轉址無效或超過上限");
+                }
+                curUrl = new URL(urlObj, loc.trim()).toString();
+                if (code == 301 || code == 302 || code == 303) {
+                    curMethod = "GET";
+                    curBody = null;
+                }
+                continue;
+            }
+            return conn;
+        }
+        throw new ProtocolException("轉址次數過多");
+    }
+
+    private static boolean isRetryableHttpCode(int code) {
+        return code == 429 || code == 500 || code == 502 || code == 503 || code == 504
+            || code == 520 || code == 522 || code == 524;
+    }
+
+    private static long parseRetryAfterMs(String header) {
+        if (header == null || header.trim().isEmpty()) return 0L;
+        try {
+            long sec = Long.parseLong(header.trim());
+            return Math.min(5000L, Math.max(300L, sec * 1000L));
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    private static void sleepCancelable(long ms) {
+        long end = System.currentTimeMillis() + ms;
+        while (!cancelFlag.get() && System.currentTimeMillis() < end) {
+            try {
+                Thread.sleep(Math.min(100L, Math.max(10L, end - System.currentTimeMillis())));
+            } catch (InterruptedException ignored) {
+                break;
+            }
+        }
+    }
+
+    private static String formatNetError(String url, Throwable t) {
+        String msg = t != null && t.getMessage() != null ? t.getMessage() : String.valueOf(t);
+        String low = msg.toLowerCase(Locale.US);
+        if (low.contains("cleartext")) {
+            return "明文 HTTP 被系統阻擋（" + url + "）：請確認已更新至 v8.2.4+";
+        }
+        if (low.contains("econnrefused") || low.contains("connection refused")) {
+            return "連線被拒（" + url + "）：請確認服務已啟動、埠號正確且手機與電腦同區網";
+        }
+        if (low.contains("unable to resolve host")) {
+            return "無法解析網址（" + url + "）：請檢查網址拼寫與網路";
+        }
+        if (t instanceof SocketTimeoutException) {
+            return "連線或回應逾時（" + url + "）：建議可切換非串流模式或稍後重試";
+        }
+        return "連線失敗（" + url + "）：" + msg;
     }
 
     private static boolean containsImagePart(JSONArray msgs) {
@@ -414,7 +728,7 @@ public class CloudApiEngine {
             while ((line = br.readLine()) != null) {
                 if (sb.length() > 0) sb.append("\n");
                 sb.append(line);
-                if (sb.length() > 200_000) break;
+                if (sb.length() > 250_000) break;
             }
             return sb.toString();
         } catch (Throwable ignored) {
