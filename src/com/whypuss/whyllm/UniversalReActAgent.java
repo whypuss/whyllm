@@ -211,7 +211,7 @@ public class UniversalReActAgent {
                     && PurgePromptLayer.isRefusal(raw)
                     && parseToolCallJson(raw) == null) {
                     for (int arm = 1; arm <= 3 && !userStopped[0]; arm++) {
-                        String retryLayer = PurgePromptLayer.refusalRetryLayer(arm);
+                        String retryLayer = PurgePromptLayer.retryLayerFor(ctx, userTask, arm);
                         try {
                             JSONObject sysMsg0 = messages.optJSONObject(0);
                             String sysContent = sysMsg0.optString("content", "");
