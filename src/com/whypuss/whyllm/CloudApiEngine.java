@@ -49,7 +49,7 @@ public class CloudApiEngine {
 
     private static final int MAX_TRANSIENT_RETRIES = 2;
     private static final int MAX_REDIRECTS = 3;
-    private static final String USER_AGENT = "whyllm-android/8.2.4";
+    private static final String USER_AGENT = "whyllm-android/8.3.0";
 
     private static final AtomicBoolean cancelFlag = new AtomicBoolean(false);
     private static volatile HttpURLConnection activeConn = null;
@@ -281,6 +281,184 @@ public class CloudApiEngine {
             if (conn != null) {
                 try { conn.disconnect(); } catch (Throwable ignored) {}
             }
+        }
+    }
+
+    /** 原生 OpenAI tools Function Calling 單輪結構化回覆結果。 */
+    public static class ChatTurnResult {
+        public final String content;
+        public final String reasoning;
+        public final JSONArray toolCalls;
+        public final String finishReason;
+        public final boolean toolsUnsupported;
+
+        public ChatTurnResult(String content, String reasoning, JSONArray toolCalls, String finishReason, boolean toolsUnsupported) {
+            this.content = content != null ? content : "";
+            this.reasoning = reasoning != null ? reasoning : "";
+            this.toolCalls = toolCalls;
+            this.finishReason = finishReason != null ? finishReason : "";
+            this.toolsUnsupported = toolsUnsupported;
+        }
+
+        public boolean hasToolCalls() {
+            return toolCalls != null && toolCalls.length() > 0;
+        }
+
+        public boolean isEmpty() {
+            return content.isEmpty() && !hasToolCalls();
+        }
+    }
+
+    /** 原生 OpenAI tools JSON Schema Function Calling（遇不支援 tools 的代理回 400/422 時自動標記 toolsUnsupported 讓呼叫端無縫降級 XML）。 */
+    public static ChatTurnResult chatWithTools(
+        Config cfg,
+        JSONArray messages,
+        JSONArray tools,
+        int maxTokens,
+        float temperature
+    ) {
+        cancelFlag.set(false);
+        lastError = "";
+        lastUsageSummary = "";
+        if (cfg == null || !cfg.isReady()) {
+            lastError = "雲端 API 尚未設定完成（請填入 Base URL 與模型名稱）";
+            return new ChatTurnResult("", "", null, "", false);
+        }
+
+        ChatTurnResult res = callToolsWithRetries(cfg, messages, tools, maxTokens, temperature);
+        if (res.isEmpty() && !cancelFlag.get() && !res.toolsUnsupported
+            && (lastError.contains("HTTP 400") || lastError.contains("HTTP 422"))
+            && containsImagePart(messages)) {
+            JSONArray stripped = stripImageParts(messages);
+            lastError = "";
+            res = callToolsWithRetries(cfg, stripped, tools, maxTokens, temperature);
+        }
+        return res;
+    }
+
+    private static ChatTurnResult callToolsWithRetries(
+        Config cfg,
+        JSONArray messages,
+        JSONArray tools,
+        int maxTokens,
+        float temperature
+    ) {
+        ChatTurnResult out = new ChatTurnResult("", "", null, "", false);
+        for (int attempt = 0; attempt <= MAX_TRANSIENT_RETRIES && !cancelFlag.get(); attempt++) {
+            boolean forceClose = (attempt > 0);
+            long t0 = System.nanoTime();
+            HttpURLConnection conn = null;
+            String endpoint = resolveCompletionsUrl(cfg.baseUrl);
+            boolean retryable = false;
+            long retryAfterMs = 0L;
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("model", cfg.model);
+                payload.put("messages", messages);
+                payload.put("temperature", Math.max(0f, Math.min(2f, temperature)));
+                if (maxTokens > 0) payload.put("max_tokens", maxTokens);
+                payload.put("stream", false);
+                if (tools != null && tools.length() > 0) {
+                    payload.put("tools", tools);
+                    payload.put("tool_choice", "auto");
+                }
+
+                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+                conn = openWithRedirects(endpoint, "POST", bytes, cfg.apiKey, 20000, 120000, false, forceClose);
+                activeConn = conn;
+                if (cancelFlag.get()) return new ChatTurnResult("", "", null, "", false);
+
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    String errBody = readAll(conn.getErrorStream());
+                    lastError = "HTTP " + code + "：" + trimErr(errBody);
+                    String lowErr = errBody.toLowerCase(Locale.US);
+                    if ((code == 400 || code == 422 || code == 501)
+                        && (lowErr.contains("tool") || lowErr.contains("function")
+                            || lowErr.contains("unknown") || lowErr.contains("unrecognized")
+                            || lowErr.contains("unsupported") || lowErr.contains("extra_forbidden"))) {
+                        return new ChatTurnResult("", "", null, "", true);
+                    }
+                    retryable = isRetryableHttpCode(code);
+                    retryAfterMs = parseRetryAfterMs(conn.getHeaderField("Retry-After"));
+                } else {
+                    String body = readAll(conn.getInputStream());
+                    out = parseToolsResponseJson(body, t0);
+                    if (!out.isEmpty() || cancelFlag.get()) {
+                        return out;
+                    }
+                    retryable = lastError.isEmpty();
+                }
+            } catch (Throwable t) {
+                if (cancelFlag.get()) return new ChatTurnResult("", "", null, "", false);
+                lastError = formatNetError(endpoint, t);
+                retryable = (t instanceof SocketTimeoutException
+                    || t instanceof EOFException
+                    || t instanceof SocketException
+                    || t instanceof ProtocolException);
+            } finally {
+                activeConn = null;
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
+            }
+            if (!retryable || attempt == MAX_TRANSIENT_RETRIES || cancelFlag.get()) break;
+            sleepCancelable(retryAfterMs > 0 ? retryAfterMs : (attempt == 0 ? 800L : 1800L));
+            lastError = "";
+        }
+        return out;
+    }
+
+    private static ChatTurnResult parseToolsResponseJson(String body, long t0) {
+        if (body == null || body.trim().isEmpty()) {
+            lastError = "遠端回傳空白回應";
+            return new ChatTurnResult("", "", null, "", false);
+        }
+        try {
+            JSONObject root = new JSONObject(body.trim());
+            if (root.has("error") && !root.isNull("error")) {
+                String errTxt = root.opt("error").toString();
+                lastError = "遠端錯誤：" + trimErr(errTxt);
+                String low = errTxt.toLowerCase(Locale.US);
+                boolean unsup = low.contains("tool") || low.contains("function");
+                return new ChatTurnResult("", "", null, "", unsup);
+            }
+            JSONArray choices = root.optJSONArray("choices");
+            String content = "";
+            String reasoning = "";
+            JSONArray toolCalls = null;
+            String finishReason = "";
+            if (choices != null && choices.length() > 0) {
+                JSONObject c0 = choices.optJSONObject(0);
+                if (c0 != null) {
+                    finishReason = c0.optString("finish_reason", "");
+                    JSONObject msg = c0.optJSONObject("message");
+                    if (msg != null) {
+                        String rawContent = msg.optString("content", "");
+                        if (rawContent != null && !"null".equals(rawContent)) content = rawContent;
+                        String rc = msg.optString("reasoning_content", "");
+                        if (rc.isEmpty() || "null".equals(rc)) rc = msg.optString("reasoning", "");
+                        if (rc != null && !"null".equals(rc)) reasoning = rc;
+                        JSONArray tc = msg.optJSONArray("tool_calls");
+                        if (tc != null && tc.length() > 0) {
+                            toolCalls = tc;
+                        }
+                    }
+                }
+            }
+            JSONObject usage = root.optJSONObject("usage");
+            double sec = (System.nanoTime() - t0) / 1e9;
+            if (usage != null) {
+                int pt = usage.optInt("prompt_tokens", 0);
+                int ct = usage.optInt("completion_tokens", 0);
+                lastUsageSummary = String.format(Locale.US, "☁️ %.1fs · %d→%d tok", sec, pt, ct);
+            } else {
+                lastUsageSummary = String.format(Locale.US, "☁️ %.1fs", sec);
+            }
+            return new ChatTurnResult(content, reasoning, toolCalls, finishReason, false);
+        } catch (Throwable e) {
+            lastError = "JSON 解析失敗：" + trimErr(body);
+            return new ChatTurnResult("", "", null, "", false);
         }
     }
 

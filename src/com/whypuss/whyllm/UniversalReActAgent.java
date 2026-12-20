@@ -66,6 +66,16 @@ public class UniversalReActAgent {
             + "  → 在 Termux 內以 Base64 安全寫入完整多行檔案，並自動按真實鍵盤 Enter 執行（絕不亂碼或卡在貼上列！）。\n"
             + "- termux_run: {\"tool\":\"termux_run\",\"cmd\":\"...\"}\n"
             + "  → 打開 Termux 自動貼上並按真實鍵盤 Enter 執行指令（禁止用 >/dev/null 2>&1 藏報錯，建議導向 ~/server.log 方便檢錯）。\n"
+            + "- list_dir: {\"tool\":\"list_dir\",\"path\":\"\"}\n"
+            + "  → 列出手機網站工作區（Download/whyllm/）內的檔案與子目錄（如 index.html、gallery/）。\n"
+            + "- read_file: {\"tool\":\"read_file\",\"path\":\"index.html\",\"start_line\":1,\"end_line\":200}\n"
+            + "  → 讀取工作區文字檔（含行號），修改網站前請先讀檔確認現有結構與圖片路徑！\n"
+            + "- edit_file: {\"tool\":\"edit_file\",\"path\":\"index.html\",\"target\":\"舊文字\",\"replacement\":\"新文字\"}\n"
+            + "  → 精準替換工作區檔案內容（只改需要改的片段，保留既有圖片與其他功能）。\n"
+            + "- write_file: {\"tool\":\"write_file\",\"path\":\"index.html\",\"content\":\"完整內容\"}\n"
+            + "  → 建立或覆寫工作區檔案，寫入 HTML/CSS/JS 時會自動啟動本機預覽伺服器（http://127.0.0.1:18080/）。\n"
+            + "- http_check: {\"tool\":\"http_check\",\"url\":\"http://127.0.0.1:18080/index.html\"}\n"
+            + "  → 驗證本機網頁是否真的回傳 HTTP 200、檔案大小與標題，確保交付前真實可用！\n"
             + "- serve_local_web: {\"tool\":\"serve_local_web\",\"filename\":\"index.html\",\"content\":\"完整 HTML\"}\n"
             + "  → 直接寫檔並啟動 whyllm 內建的穩定本機 HTTP 伺服器（http://127.0.0.1:18080/index.html），即使 Termux 未安裝 python3 或切出背景被系統殺掉，瀏覽器依然 100% 打得開！\n"
             + "- press_enter: {\"tool\":\"press_enter\"}\n"
@@ -128,7 +138,11 @@ public class UniversalReActAgent {
             || low.contains("搜尋") || low.contains("搜索") || low.contains("網上") || low.contains("网上")
             || low.contains("淘寶") || low.contains("淘宝") || low.contains("拼多多") || low.contains("小紅書") || low.contains("小红书")
             || low.contains("threads") || low.contains("chrome") || low.contains("抖音") || low.contains("京東") || low.contains("京东")
-            || low.contains("寫個") || low.contains("写个") || low.contains("建立") || low.contains("網站") || low.contains("网站");
+            || low.contains("寫個") || low.contains("写个") || low.contains("建立") || low.contains("網站") || low.contains("网站")
+            || low.contains("網頁") || low.contains("网页") || low.contains("美化") || low.contains("改色")
+            || low.contains("改白") || low.contains("改黑") || low.contains("index.html")
+            || low.contains("讀取") || low.contains("读取") || low.contains("修改檔案") || low.contains("修改文件")
+            || low.contains("編輯") || low.contains("编辑");
     }
 
     public static RunResult run(
@@ -181,6 +195,9 @@ public class UniversalReActAgent {
             String primaryPkg = "";
             String lastObsPrompt = "任務：" + userTask;
             WhyLLMAccessibilityService.ScreenFrame lastObsFrame = null;
+            boolean useNativeTools = true;
+            JSONArray nativeToolsSchema = buildNativeToolsSchema();
+            trace.append("⚡ 啟用原生 OpenAI `tools` Function Calling（遇不相容代理將自動降級 XML）");
 
             for (step = 1; step <= MAX_TURNS && !userStopped[0]; step++) {
                 while (userPaused[0] && !userStopped[0]) {
@@ -197,6 +214,155 @@ public class UniversalReActAgent {
 
                 // 僅保留最新一輪截圖（舊輪截圖轉成純文字，避免多輪累積多張圖片拖慢請求與浪費 Token）
                 stripOldImagesExceptLast(messages);
+
+                if (useNativeTools) {
+                    CloudApiEngine.ChatTurnResult turn = CloudApiEngine.chatWithTools(
+                        cloudCfg, messages, nativeToolsSchema, 4096, 0.2f
+                    );
+                    if (userStopped[0]) break;
+                    if (turn.toolsUnsupported) {
+                        useNativeTools = false;
+                        trace.append("\nℹ️ 遠端代理不支援原生 `tools`，已自動切換 XML `<tool_call>` 相容模式。");
+                        emitProgress(listener, trace.toString().trim());
+                    } else if (turn.isEmpty()) {
+                        String err = CloudApiEngine.getLastError();
+                        trace.append("\n⚠️ 步驟 ").append(step).append(" 雲端請求失敗：").append(err);
+                        break;
+                    } else if (turn.hasToolCalls()) {
+                        // 標準 OpenAI tool_calls 回合：完整記錄 assistant tool_calls，逐一執行並回傳 role="tool" 結果
+                        JSONObject asstMsg = new JSONObject();
+                        asstMsg.put("role", "assistant");
+                        asstMsg.put("content", turn.content.isEmpty() ? JSONObject.NULL : turn.content);
+                        asstMsg.put("tool_calls", turn.toolCalls);
+                        messages.put(asstMsg);
+
+                        if (!turn.content.trim().isEmpty()) {
+                            String th = turn.content.replaceAll("\\s+", " ").trim();
+                            if (th.length() > 140) th = th.substring(0, 140) + "…";
+                            trace.append("\n🧠 步驟 ").append(step).append("：").append(th);
+                        }
+
+                        WhyLLMAccessibilityService.ScreenFrame latestFrameFromBatch = null;
+                        for (int ti = 0; ti < turn.toolCalls.length() && !userStopped[0]; ti++) {
+                            JSONObject tc = turn.toolCalls.optJSONObject(ti);
+                            if (tc == null) continue;
+                            String tcId = tc.optString("id", "call_" + step + "_" + ti);
+                            JSONObject fn = tc.optJSONObject("function");
+                            if (fn == null) continue;
+                            String tool = fn.optString("name", "").trim().toLowerCase(Locale.US);
+                            String rawArgs = fn.optString("arguments", "{}");
+                            JSONObject callArgs;
+                            try {
+                                callArgs = (rawArgs == null || rawArgs.trim().isEmpty()) ? new JSONObject() : new JSONObject(rawArgs);
+                            } catch (Throwable pe) {
+                                JSONObject badRes = new JSONObject();
+                                badRes.put("role", "tool");
+                                badRes.put("tool_call_id", tcId);
+                                badRes.put("name", tool);
+                                badRes.put("content", "參數 JSON 解析失敗：" + pe.getMessage() + "，原始 arguments=" + rawArgs);
+                                messages.put(badRes);
+                                continue;
+                            }
+
+                            if ("done".equals(tool)) {
+                                finalSummary = callArgs.optString("summary", callArgs.optString("text", "任務已完成")).trim();
+                                doneCalled = true;
+                                JSONObject doneRes = new JSONObject();
+                                doneRes.put("role", "tool");
+                                doneRes.put("tool_call_id", tcId);
+                                doneRes.put("name", tool);
+                                doneRes.put("content", "ok");
+                                messages.put(doneRes);
+                                break;
+                            }
+
+                            if (curSvc != null) {
+                                curSvc.updateHud("☁️ 步驟 " + step + "：" + tool,
+                                    summarizeToolCall(tool, callArgs),
+                                    AgentFloatingHud.Mood.ACTING, false);
+                            }
+                            trace.append("\n🔧 `").append(tool).append("`：").append(summarizeToolCall(tool, callArgs));
+                            emitProgress(listener, trace.toString().trim());
+
+                            String stepDesc = (recipeSteps.size() + 1) + ". " + tool + "(" + summarizeToolCall(tool, callArgs) + ")";
+                            recipeSteps.add(stepDesc);
+                            String imgRel = (lastObsFrame != null)
+                                ? RlDatasetRecorder.saveStepImage(ctx, teacherEpId, step, lastObsFrame)
+                                : "";
+                            teacherSamples.add(new RlDatasetRecorder.StepSample(
+                                step, imgRel, lastObsPrompt, tc.toString(),
+                                tool + "(" + summarizeToolCall(tool, callArgs) + ")",
+                                50.0, false, true
+                            ));
+
+                            ToolExecOutcome outcome = executeAtomicTool(ctx, tool, callArgs, userStopped);
+                            if (userStopped[0]) break;
+
+                            if ("termux_write_file".equals(tool) || "termux_run".equals(tool)) {
+                                if (primaryPkg.isEmpty()) primaryPkg = TermuxController.PKG_TERMUX;
+                            } else if (curSvc != null) {
+                                String fg = curSvc.getCurrentPackageName();
+                                if (fg != null && !fg.isEmpty() && !"unknown".equals(fg)
+                                    && !AgentMemoryManager.isSystemPackage(fg) && !fg.equals(ctx.getPackageName())) {
+                                    primaryPkg = fg;
+                                }
+                            }
+                            if (outcome.frame != null) {
+                                latestFrameFromBatch = outcome.frame;
+                                lastObsFrame = outcome.frame;
+                            }
+                            lastObsPrompt = "任務：" + userTask + "\n上一步：" + stepDesc + "\n觀察："
+                                + (outcome.observation.length() > 400 ? outcome.observation.substring(0, 400) : outcome.observation);
+
+                            JSONObject toolMsg = new JSONObject();
+                            toolMsg.put("role", "tool");
+                            toolMsg.put("tool_call_id", tcId);
+                            toolMsg.put("name", tool);
+                            toolMsg.put("content", outcome.observation);
+                            messages.put(toolMsg);
+                        }
+                        if (doneCalled || userStopped[0]) break;
+
+                        String steer = pendingSteer[0];
+                        pendingSteer[0] = null;
+                        if (latestFrameFromBatch != null || (steer != null && !steer.isEmpty())) {
+                            String note = (steer != null && !steer.isEmpty())
+                                ? ("【使用者插話指揮（最高優先權！）】：" + steer)
+                                : "【最新手機螢幕截圖如附】請依據畫面與工具結果繼續下一步。";
+                            if (steer != null && !steer.isEmpty()) {
+                                trace.append("\n💬 主人插話：").append(steer);
+                            }
+                            messages.put(CloudApiEngine.makeUserMessage(note, latestFrameFromBatch, cloudCfg.visionEnabled));
+                        }
+                        continue;
+                    } else {
+                        // 原生模式沒回 tool_calls：先相容檢查是否仍混用了 XML <tool_call>
+                        JSONObject fallbackCall = parseToolCallJson(turn.content);
+                        if (fallbackCall == null) {
+                            finalSummary = turn.content.isEmpty() ? turn.reasoning : turn.content;
+                            doneCalled = true;
+                            break;
+                        }
+                        // 落入下方既有 XML 執行路徑
+                        JSONObject asstMsg = new JSONObject();
+                        asstMsg.put("role", "assistant");
+                        asstMsg.put("content", turn.content);
+                        messages.put(asstMsg);
+                        String tool = fallbackCall.optString("tool", "").trim().toLowerCase(Locale.US);
+                        if ("done".equals(tool)) {
+                            finalSummary = fallbackCall.optString("summary", fallbackCall.optString("text", "任務已完成")).trim();
+                            doneCalled = true;
+                            break;
+                        }
+                        trace.append("\n🔧 `").append(tool).append("`：").append(summarizeToolCall(tool, fallbackCall));
+                        emitProgress(listener, trace.toString().trim());
+                        ToolExecOutcome outcome = executeAtomicTool(ctx, tool, fallbackCall, userStopped);
+                        if (userStopped[0]) break;
+                        lastObsFrame = outcome.frame;
+                        messages.put(CloudApiEngine.makeUserMessage("【工具 `" + tool + "` 執行結果】\n" + outcome.observation, outcome.frame, cloudCfg.visionEnabled));
+                        continue;
+                    }
+                }
 
                 String raw = CloudApiEngine.chat(cloudCfg, messages, 4096, 0.2f, false, null).trim();
                 if (userStopped[0]) break;
@@ -434,6 +600,155 @@ public class UniversalReActAgent {
                     "本機沙盒 Shell（Shizuku 未連線，僅有一般 App 權限；若需完整 Linux 環境請改用 termux_run / termux_write_file）:\n" + localOut,
                     null
                 );
+            }
+            case "list_dir": {
+                String rel = call.optString("path", "").trim();
+                try {
+                    File root = getOrCreatePreviewWebDir(ctx);
+                    File target = resolveWorkspaceFile(root, rel);
+                    if (!target.exists() || !target.isDirectory()) {
+                        return new ToolExecOutcome("目錄不存在：" + rel + "（工作區根目錄：" + root.getAbsolutePath() + "）", null);
+                    }
+                    File[] files = target.listFiles();
+                    if (files == null || files.length == 0) {
+                        return new ToolExecOutcome("目錄為空：" + (rel.isEmpty() ? "/" : rel), null);
+                    }
+                    java.util.Arrays.sort(files, java.util.Comparator.comparing(File::getName));
+                    StringBuilder sb = new StringBuilder("工作區目錄 `" + (rel.isEmpty() ? "/" : rel) + "`（" + target.getAbsolutePath() + "）：\n");
+                    for (int i = 0; i < files.length && i < 100; i++) {
+                        File f = files[i];
+                        sb.append(f.isDirectory() ? "[DIR]  " : "[FILE] ")
+                          .append(f.getName())
+                          .append(f.isDirectory() ? "/" : ("  (" + f.length() + " bytes)"))
+                          .append("\n");
+                    }
+                    return new ToolExecOutcome(sb.toString().trim(), null);
+                } catch (Throwable t) {
+                    return new ToolExecOutcome("list_dir 失敗：" + t.getMessage(), null);
+                }
+            }
+            case "read_file": {
+                String rel = call.optString("path", "index.html").trim();
+                int startLine = Math.max(1, call.optInt("start_line", 1));
+                int endLine = Math.max(startLine, Math.min(startLine + 400, call.optInt("end_line", startLine + 250)));
+                try {
+                    File root = getOrCreatePreviewWebDir(ctx);
+                    File target = resolveWorkspaceFile(root, rel);
+                    if (!target.exists() || !target.isFile()) {
+                        return new ToolExecOutcome("檔案不存在：" + rel + "（建議先呼叫 list_dir 查看）", null);
+                    }
+                    String text = new String(java.nio.file.Files.readAllBytes(target.toPath()), StandardCharsets.UTF_8);
+                    String[] lines = text.split("\\r?\\n", -1);
+                    StringBuilder sb = new StringBuilder("檔案 `" + rel + "`（共 " + lines.length + " 行 / " + target.length() + " bytes，顯示 L" + startLine + "-L" + Math.min(endLine, lines.length) + "）：\n");
+                    int bytesOut = 0;
+                    for (int ln = startLine; ln <= Math.min(endLine, lines.length); ln++) {
+                        String row = ln + ": " + lines[ln - 1] + "\n";
+                        bytesOut += row.length();
+                        if (bytesOut > 16000) {
+                            sb.append("…（已截斷，請指定更大的 start_line 繼續讀取）");
+                            break;
+                        }
+                        sb.append(row);
+                    }
+                    return new ToolExecOutcome(sb.toString().trim(), null);
+                } catch (Throwable t) {
+                    return new ToolExecOutcome("read_file 失敗：" + t.getMessage(), null);
+                }
+            }
+            case "edit_file": {
+                String rel = call.optString("path", "").trim();
+                String targetStr = call.optString("target", "");
+                String replacement = call.optString("replacement", "");
+                if (rel.isEmpty() || targetStr.isEmpty()) {
+                    return new ToolExecOutcome("錯誤：edit_file 需要 path 與非空 target。", null);
+                }
+                try {
+                    File root = getOrCreatePreviewWebDir(ctx);
+                    File f = resolveWorkspaceFile(root, rel);
+                    if (!f.exists() || !f.isFile()) {
+                        return new ToolExecOutcome("檔案不存在：" + rel, null);
+                    }
+                    String oldContent = new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+                    if (!oldContent.contains(targetStr)) {
+                        return new ToolExecOutcome("edit_file 失敗：在 `" + rel + "` 中找不到完全匹配的 target 字串，請先呼叫 read_file 確認精確內容。", null);
+                    }
+                    int count = 0;
+                    int pos = 0;
+                    while ((pos = oldContent.indexOf(targetStr, pos)) >= 0) {
+                        count++;
+                        pos += targetStr.length();
+                    }
+                    String updated = oldContent.replace(targetStr, replacement);
+                    try (FileOutputStream fos = new FileOutputStream(f)) {
+                        fos.write(updated.getBytes(StandardCharsets.UTF_8));
+                    }
+                    String extra = "";
+                    String low = rel.toLowerCase(Locale.US);
+                    if (low.endsWith(".html") || low.endsWith(".css") || low.endsWith(".js")) {
+                        ensureLocalPreviewServerRunning(root);
+                        extra = "\n即時預覽：http://127.0.0.1:" + LOCAL_PREVIEW_PORT + "/" + rel.replaceFirst("^/+", "")
+                            + "?v=" + (System.currentTimeMillis() / 1000L);
+                    }
+                    return new ToolExecOutcome("已成功修改 `" + rel + "`（替換 " + count + " 處，新大小 " + f.length() + " bytes）。" + extra, null);
+                } catch (Throwable t) {
+                    return new ToolExecOutcome("edit_file 失敗：" + t.getMessage(), null);
+                }
+            }
+            case "write_file": {
+                String rel = call.optString("path", "index.html").trim();
+                String content = call.optString("content", "");
+                if (rel.isEmpty()) rel = "index.html";
+                try {
+                    File root = getOrCreatePreviewWebDir(ctx);
+                    File f = resolveWorkspaceFile(root, rel);
+                    File parent = f.getParentFile();
+                    if (parent != null && !parent.exists()) parent.mkdirs();
+                    try (FileOutputStream fos = new FileOutputStream(f)) {
+                        fos.write(content.getBytes(StandardCharsets.UTF_8));
+                    }
+                    String extra = "";
+                    String low = rel.toLowerCase(Locale.US);
+                    if (low.endsWith(".html") || low.endsWith(".css") || low.endsWith(".js")) {
+                        ensureLocalPreviewServerRunning(root);
+                        extra = "\n即時預覽：http://127.0.0.1:" + LOCAL_PREVIEW_PORT + "/" + rel.replaceFirst("^/+", "")
+                            + "?v=" + (System.currentTimeMillis() / 1000L);
+                    }
+                    return new ToolExecOutcome("已寫入 `" + rel + "`（" + f.length() + " bytes）。" + extra, null);
+                } catch (Throwable t) {
+                    return new ToolExecOutcome("write_file 失敗：" + t.getMessage(), null);
+                }
+            }
+            case "http_check": {
+                String urlStr = call.optString("url", "http://127.0.0.1:" + LOCAL_PREVIEW_PORT + "/index.html").trim();
+                java.net.HttpURLConnection conn = null;
+                try {
+                    conn = (java.net.HttpURLConnection) new java.net.URL(urlStr).openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(5000);
+                    conn.setReadTimeout(8000);
+                    int code = conn.getResponseCode();
+                    java.io.InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+                    StringBuilder sb = new StringBuilder();
+                    if (is != null) {
+                        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                            String ln;
+                            while ((ln = br.readLine()) != null && sb.length() < 1200) {
+                                sb.append(ln).append("\n");
+                            }
+                        }
+                    }
+                    String body = sb.toString();
+                    String title = "";
+                    Matcher tm = Pattern.compile("<title[^>]*>([^<]*)</title>", Pattern.CASE_INSENSITIVE).matcher(body);
+                    if (tm.find()) title = tm.group(1).trim();
+                    return new ToolExecOutcome("HTTP " + code + " · " + urlStr
+                        + (title.isEmpty() ? "" : ("\nTitle: " + title))
+                        + "\n前段內容：\n" + body.trim(), null);
+                } catch (Throwable t) {
+                    return new ToolExecOutcome("http_check 失敗（" + urlStr + "）：" + t.getMessage(), null);
+                } finally {
+                    if (conn != null) try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
             }
             case "serve_local_web": {
                 String fname = call.optString("filename", "index.html").replaceAll("[^a-zA-Z0-9_.\\-]", "");
@@ -707,9 +1022,18 @@ public class UniversalReActAgent {
     }
 
     private static String summarizeToolCall(String tool, JSONObject call) {
-        if ("termux_write_file".equals(tool) || "serve_local_web".equals(tool)) {
+        if ("termux_write_file".equals(tool) || "serve_local_web".equals(tool) || "write_file".equals(tool)) {
             String p = call.optString("path", call.optString("filename", "index.html"));
             return p + "（" + call.optString("content", "").length() + " 字元）";
+        }
+        if ("read_file".equals(tool) || "list_dir".equals(tool)) {
+            return call.optString("path", "/");
+        }
+        if ("edit_file".equals(tool)) {
+            return call.optString("path", "") + "（替換 " + call.optString("target", "").length() + "→" + call.optString("replacement", "").length() + " 字）";
+        }
+        if ("http_check".equals(tool)) {
+            return call.optString("url", "");
         }
         if ("termux_run".equals(tool) || "shell".equals(tool)) {
             String c = call.optString("cmd", "");
@@ -1034,6 +1358,138 @@ public class UniversalReActAgent {
         File fallback = new File(ctx.getExternalFilesDir(null), "www");
         if (!fallback.exists()) fallback.mkdirs();
         return fallback;
+    }
+
+    /** 安全解析工作區內的相對路徑，防止 .. 路徑穿越。 */
+    private static File resolveWorkspaceFile(File root, String rawRel) throws Exception {
+        String clean = (rawRel == null ? "" : rawRel.trim()).replace('\\', '/');
+        while (clean.startsWith("/")) clean = clean.substring(1);
+        File target = clean.isEmpty() ? root : new File(root, clean);
+        String rootCanon = root.getCanonicalPath();
+        String tgtCanon = target.getCanonicalPath();
+        if (!tgtCanon.equals(rootCanon) && !tgtCanon.startsWith(rootCanon + File.separator)) {
+            throw new SecurityException("禁止存取工作區以外的路徑：" + rawRel);
+        }
+        return target;
+    }
+
+    /** 建構標準 OpenAI Function Calling tools JSON Schema 陣列。 */
+    private static JSONArray buildNativeToolsSchema() {
+        JSONArray arr = new JSONArray();
+        arr.put(fnTool("list_dir", "列出網站工作區 Download/whyllm/ 內的文件與子資料夾（如 index.html、gallery/）。",
+            obj("path", prop("string", "相對路徑，留空表示根目錄")), new String[]{}));
+        arr.put(fnTool("read_file", "讀取工作區文字檔（含行號），修改檔案前請先讀取確認精確內容。",
+            obj3("path", prop("string", "相對路徑，例如 index.html"),
+                 "start_line", prop("integer", "起始行號（預設 1）"),
+                 "end_line", prop("integer", "結束行號")), new String[]{"path"}));
+        arr.put(fnTool("edit_file", "精準替換工作區檔案中的文字片段（target 必須完全符合原檔內容）。",
+            obj3("path", prop("string", "相對路徑，例如 index.html"),
+                 "target", prop("string", "要替換的原文片段"),
+                 "replacement", prop("string", "替換後的新內容")), new String[]{"path", "target", "replacement"}));
+        arr.put(fnTool("write_file", "建立或覆寫工作區檔案，寫入 HTML/CSS/JS 時會自動啟動 http://127.0.0.1:18080/ 預覽伺服器。",
+            obj2("path", prop("string", "相對路徑，例如 index.html"),
+                 "content", prop("string", "完整檔案內容")), new String[]{"path", "content"}));
+        arr.put(fnTool("http_check", "驗證網頁 URL 是否回傳 HTTP 200 OK 並讀回標題與前段 HTML。",
+            obj("url", prop("string", "完整網址，例如 http://127.0.0.1:18080/index.html")), new String[]{"url"}));
+        arr.put(fnTool("serve_local_web", "寫入 HTML 並啟動 whyllm 內建本機 HTTP 預覽伺服器（127.0.0.1:18080）。",
+            obj2("filename", prop("string", "檔名，例如 index.html"),
+                 "content", prop("string", "完整 HTML 內容")), new String[]{"filename", "content"}));
+        arr.put(fnTool("termux_write_file", "在 Termux 內以 Base64 安全寫入多行檔案並自動按 Enter。",
+            obj2("path", prop("string", "例如 ~/mysite/index.html"),
+                 "content", prop("string", "完整多行檔案內容")), new String[]{"path", "content"}));
+        arr.put(fnTool("termux_run", "打開 Termux 自動貼上並執行單行 bash 指令。",
+            obj("cmd", prop("string", "單行 bash 指令")), new String[]{"cmd"}));
+        arr.put(fnTool("press_enter", "精準點擊系統鍵盤右下角真實 Enter / 搜索鍵。", new JSONObject(), new String[]{}));
+        arr.put(fnTool("shell", "執行 Android Shell 指令（已授權 Shizuku 時為 ADB uid=2000）並回傳 stdout/stderr。",
+            obj("cmd", prop("string", "Android sh 指令")), new String[]{"cmd"}));
+        arr.put(fnTool("open_settings", "直達 Android 系統設定子頁。",
+            obj("section", prop("string", "developer | wifi | bluetooth | accessibility | main")), new String[]{"section"}));
+        arr.put(fnTool("open_app", "打開手機上任意已安裝 App（中英文名或包名）。",
+            obj("name", prop("string", "App 名稱或包名")), new String[]{"name"}));
+        arr.put(fnTool("open_url", "用 Chrome / 瀏覽器開啟指定網址（例如 http://127.0.0.1:18080/index.html）。",
+            obj("url", prop("string", "完整網址")), new String[]{"url"}));
+        arr.put(fnTool("observe_screen", "取得目前手機螢幕截圖、前景包名、可點擊元素座標(0~1000)與文字。", new JSONObject(), new String[]{}));
+        arr.put(fnTool("tap", "點擊螢幕歸一化座標 (0~1000)。",
+            obj2("x", prop("integer", "0~1000"), "y", prop("integer", "0~1000")), new String[]{"x", "y"}));
+        arr.put(fnTool("long_press", "長按螢幕歸一化座標 (0~1000)。",
+            obj2("x", prop("integer", "0~1000"), "y", prop("integer", "0~1000")), new String[]{"x", "y"}));
+        arr.put(fnTool("click_text", "點擊畫面上包含指定文字的按鈕。",
+            obj("text", prop("string", "按鈕文字")), new String[]{"text"}));
+        arr.put(fnTool("input_text", "點擊輸入框並注入文字（支援原生與鍵盤剪貼簿貼上），可選擇自動按 Enter。",
+            obj4("x", prop("integer", "0~1000"), "y", prop("integer", "0~1000"),
+                 "text", prop("string", "要輸入的文字"), "enter", prop("boolean", "是否送出")), new String[]{"text"}));
+        arr.put(fnTool("scroll", "滑動螢幕方向（down | up | left | right）。",
+            obj("direction", prop("string", "down | up | left | right")), new String[]{"direction"}));
+        arr.put(fnTool("swipe", "自訂起終點座標（0~1000）精準滑動。",
+            obj4("x1", prop("integer", "起點x"), "y1", prop("integer", "起點y"),
+                 "x2", prop("integer", "終點x"), "y2", prop("integer", "終點y")), new String[]{"x1", "y1", "x2", "y2"}));
+        arr.put(fnTool("back", "按系統返回鍵。", new JSONObject(), new String[]{}));
+        arr.put(fnTool("home", "回到系統主畫面。", new JSONObject(), new String[]{}));
+        arr.put(fnTool("wait", "等待指定毫秒數。",
+            obj("ms", prop("integer", "毫秒數")), new String[]{"ms"}));
+        arr.put(fnTool("web_search", "上網搜尋即時資訊。",
+            obj("query", prop("string", "搜尋關鍵字")), new String[]{"query"}));
+        arr.put(fnTool("done", "任務完成時必須呼叫此工具總結成果。",
+            obj("summary", prop("string", "給使用者的完整繁體中文總結")), new String[]{"summary"}));
+        return arr;
+    }
+
+    private static JSONObject fnTool(String name, String desc, JSONObject props, String[] required) {
+        try {
+            JSONObject params = new JSONObject();
+            params.put("type", "object");
+            params.put("properties", props);
+            if (required != null && required.length > 0) {
+                JSONArray req = new JSONArray();
+                for (String r : required) req.put(r);
+                params.put("required", req);
+            }
+            JSONObject fn = new JSONObject();
+            fn.put("name", name);
+            fn.put("description", desc);
+            fn.put("parameters", params);
+            JSONObject tool = new JSONObject();
+            tool.put("type", "function");
+            tool.put("function", fn);
+            return tool;
+        } catch (Throwable ignored) {
+            return new JSONObject();
+        }
+    }
+
+    private static JSONObject prop(String type, String desc) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", type);
+            o.put("description", desc);
+            return o;
+        } catch (Throwable ignored) {
+            return new JSONObject();
+        }
+    }
+
+    private static JSONObject obj(String k1, JSONObject v1) {
+        JSONObject o = new JSONObject();
+        try { o.put(k1, v1); } catch (Throwable ignored) {}
+        return o;
+    }
+
+    private static JSONObject obj2(String k1, JSONObject v1, String k2, JSONObject v2) {
+        JSONObject o = new JSONObject();
+        try { o.put(k1, v1); o.put(k2, v2); } catch (Throwable ignored) {}
+        return o;
+    }
+
+    private static JSONObject obj3(String k1, JSONObject v1, String k2, JSONObject v2, String k3, JSONObject v3) {
+        JSONObject o = new JSONObject();
+        try { o.put(k1, v1); o.put(k2, v2); o.put(k3, v3); } catch (Throwable ignored) {}
+        return o;
+    }
+
+    private static JSONObject obj4(String k1, JSONObject v1, String k2, JSONObject v2, String k3, JSONObject v3, String k4, JSONObject v4) {
+        JSONObject o = new JSONObject();
+        try { o.put(k1, v1); o.put(k2, v2); o.put(k3, v3); o.put(k4, v4); } catch (Throwable ignored) {}
+        return o;
     }
 
     /** 輕量內建本機 HTTP 伺服器（127.0.0.1:18080），常駐於 whyllm 進程內，絕不被 Android 背景殺掉！ */
