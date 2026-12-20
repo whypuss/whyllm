@@ -49,6 +49,12 @@ public class LiteRtEngine {
     private static final Object LOCK = new Object();
     private static Engine engine = null;
     private static volatile Conversation activeConversation = null;
+    private static Conversation persistentChatConv = null;
+    private static String persistentConvKey = "";
+    private static int persistentTurnsUsed = 0;
+    private static int persistentEstTokens = 0;
+    private static boolean persistentToolsEnabled = false;
+    private static boolean prewarmedReady = false;
     private static volatile boolean cancelRequested = false;
     private static boolean visionEnabled = false;
     private static boolean supportsThinking = false;
@@ -107,8 +113,38 @@ public class LiteRtEngine {
         }
     }
 
+    public static boolean isNativeToolsActive() {
+        return persistentToolsEnabled;
+    }
+
+    public static boolean isKvPrewarmed() {
+        return prewarmedReady;
+    }
+
+    public static void resetPersistentChat() {
+        synchronized (LOCK) {
+            if (persistentChatConv != null) {
+                try { persistentChatConv.close(); } catch (Throwable ignored) {}
+                persistentChatConv = null;
+            }
+            persistentConvKey = "";
+            persistentTurnsUsed = 0;
+            persistentEstTokens = 0;
+            prewarmedReady = false;
+        }
+    }
+
     public static void unload() {
         synchronized (LOCK) {
+            if (persistentChatConv != null) {
+                try { persistentChatConv.close(); } catch (Throwable ignored) {}
+                persistentChatConv = null;
+            }
+            persistentConvKey = "";
+            persistentTurnsUsed = 0;
+            persistentEstTokens = 0;
+            persistentToolsEnabled = false;
+            prewarmedReady = false;
             if (engine != null) {
                 try {
                     engine.close();
@@ -475,6 +511,292 @@ public class LiteRtEngine {
         return (mainType == BackendType.CPU)
             ? new Backend.CPU(Integer.valueOf(cpuThreads), null)
             : new Backend.GPU();
+    }
+
+    /**
+     * 背景預熱持久 KV Cache（prefillPrefaceOnInit=true）：
+     *   在載入模型後立即把精簡系統提示詞 + 原生 OpenApiTool Schema 預先算進 KV Cache，
+     *   讓使用者輸入第一句與後續多輪不再重算 ~2800 tokens，大幅降低 TTFT！
+     */
+    public static boolean prewarmChatSession(Context ctx, String systemPrompt, GenerationConfig cfg) {
+        Engine eng;
+        boolean canThink;
+        synchronized (LOCK) {
+            eng = engine;
+            canThink = supportsThinking;
+        }
+        if (eng == null || !eng.isInitialized()) return false;
+
+        String sys = (systemPrompt != null) ? systemPrompt.trim() : "";
+        String key = buildPersistentKey(sys, true);
+        synchronized (LOCK) {
+            if (persistentChatConv != null && persistentChatConv.isAlive() && key.equals(persistentConvKey)) {
+                return true;
+            }
+        }
+        return createOrReplacePersistentConv(ctx, eng, sys, null, cfg, canThink, true);
+    }
+
+    private static String buildPersistentKey(String sys, boolean withTools) {
+        return (withTools ? "T:" : "N:") + (sys == null ? 0 : sys.hashCode());
+    }
+
+    private static boolean createOrReplacePersistentConv(
+        Context ctx,
+        Engine eng,
+        String systemPrompt,
+        List<String[]> seedHistory,
+        GenerationConfig cfg,
+        boolean canThink,
+        boolean enableTools
+    ) {
+        if (cfg == null) cfg = GenerationConfig.defaults();
+        int maxTok = Math.max(96, Math.min(cfg.nPredict, 1024));
+        int topK = Math.max(1, cfg.topK);
+        double topP = Math.max(0.05, Math.min(1.0, cfg.topP));
+        double temp = Math.max(0.0, Math.min(2.0, cfg.temperature));
+
+        Contents sysContents = (systemPrompt != null && !systemPrompt.trim().isEmpty())
+            ? Contents.Companion.of(systemPrompt) : null;
+        List<Message> initMsgs = new ArrayList<>();
+        int seedChars = systemPrompt != null ? systemPrompt.length() : 0;
+        if (seedHistory != null && !seedHistory.isEmpty()) {
+            int start = Math.max(0, seedHistory.size() - 4);
+            for (int i = start; i < seedHistory.size(); i++) {
+                String[] turn = seedHistory.get(i);
+                if (turn == null || turn.length < 2 || turn[1] == null || turn[1].trim().isEmpty()) continue;
+                String sn = turn[1].trim();
+                if (sn.length() > 300) sn = sn.substring(0, 300) + "…";
+                seedChars += sn.length();
+                if ("user".equals(turn[0])) initMsgs.add(Message.Companion.user(sn));
+                else initMsgs.add(Message.Companion.model(sn));
+            }
+        }
+        SamplerConfig sampler = new SamplerConfig(topK, topP, temp, 0);
+        ThinkingConfig thinkCfg = canThink ? new ThinkingConfig(false) : null;
+
+        List<com.google.ai.edge.litertlm.ToolProvider> tools = enableTools
+            ? LiteRtLocalTools.buildCompactToolProviders(ctx)
+            : Collections.emptyList();
+
+        Conversation created = null;
+        boolean toolsWorked = false;
+        if (enableTools) {
+            try {
+                ConversationConfig convCfg = new ConversationConfig(
+                    sysContents,
+                    initMsgs,
+                    tools,
+                    sampler,
+                    true, // automaticToolCalling
+                    Collections.emptyList(),
+                    Collections.emptyMap(),
+                    null,
+                    true, // prefillPrefaceOnInit：預先將系統提示＋工具定義 Prefill 進 KV Cache！
+                    Integer.valueOf(maxTok),
+                    thinkCfg,
+                    false,
+                    null,
+                    null,
+                    null
+                );
+                created = eng.createConversation(convCfg);
+                toolsWorked = true;
+            } catch (Throwable ignored) {
+                created = null;
+                toolsWorked = false;
+            }
+        }
+        if (created == null) {
+            try {
+                ConversationConfig plainCfg = new ConversationConfig(
+                    sysContents,
+                    initMsgs,
+                    Collections.emptyList(),
+                    sampler,
+                    false,
+                    Collections.emptyList(),
+                    Collections.emptyMap(),
+                    null,
+                    true, // 仍啟用 KV Cache 預熱！
+                    Integer.valueOf(maxTok),
+                    thinkCfg,
+                    false,
+                    null,
+                    null,
+                    null
+                );
+                created = eng.createConversation(plainCfg);
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
+        synchronized (LOCK) {
+            if (persistentChatConv != null) {
+                try { persistentChatConv.close(); } catch (Throwable ignored) {}
+            }
+            persistentChatConv = created;
+            persistentConvKey = buildPersistentKey(systemPrompt, enableTools);
+            persistentToolsEnabled = toolsWorked;
+            persistentTurnsUsed = 0;
+            persistentEstTokens = (seedChars / 2) + (toolsWorked ? 380 : 0);
+            prewarmedReady = true;
+        }
+        return true;
+    }
+
+    /**
+     * 持久 KV Cache ＋ 原生精簡 Tool Calling 聊天推論：
+     *   - 複用已預熱的 Conversation（每輪僅 Prefill 新輸入，免重算 2800 tokens）
+     *   - 模型需要時直接原生執行 LiteRtLocalTools（read_file/edit_file/write_file/open_app/open_url/web_search）
+     *   - 累計接近上下文上限 72% 時自動壓縮重建，失敗自動無縫降級單次 inferWithHistory
+     */
+    public static String inferChatPersistent(
+        Context ctx,
+        String systemPrompt,
+        List<String[]> history,
+        String userPrompt,
+        GenerationConfig cfg,
+        Qwen3NativeEngine.StreamCallback cb
+    ) {
+        Engine eng;
+        boolean canThink;
+        int ctxLimit;
+        synchronized (LOCK) {
+            eng = engine;
+            canThink = supportsThinking;
+            ctxLimit = Math.max(2048, maxContextTokens);
+        }
+        if (eng == null || !eng.isInitialized()) {
+            lastError = "LiteRT-LM 模型尚未載入";
+            return "";
+        }
+        if (cfg == null) cfg = GenerationConfig.defaults();
+        String sys = (systemPrompt != null) ? systemPrompt.trim() : "";
+        String wantedKey = buildPersistentKey(sys, true);
+
+        boolean needRecreate;
+        synchronized (LOCK) {
+            needRecreate = (persistentChatConv == null
+                || !persistentChatConv.isAlive()
+                || !wantedKey.equals(persistentConvKey)
+                || persistentTurnsUsed >= 10
+                || persistentEstTokens >= (int) (ctxLimit * 0.72));
+        }
+        if (needRecreate) {
+            boolean ok = createOrReplacePersistentConv(ctx, eng, sys, history, cfg, canThink, true);
+            if (!ok) {
+                return inferWithHistory(systemPrompt, history, userPrompt, null, cfg, cb);
+            }
+        }
+
+        Conversation conv;
+        synchronized (LOCK) {
+            conv = persistentChatConv;
+        }
+        if (conv == null || !conv.isAlive()) {
+            return inferWithHistory(systemPrompt, history, userPrompt, null, cfg, cb);
+        }
+
+        int maxTok = Math.max(96, Math.min(cfg.nPredict, 1024));
+        ThinkingConfig thinkCfg = canThink ? new ThinkingConfig(false) : null;
+        StringBuilder full = new StringBuilder();
+        StringBuilder toolLog = new StringBuilder();
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<Throwable> errRef = new AtomicReference<>(null);
+        cancelRequested = false;
+
+        LiteRtLocalTools.setActiveListener((toolName, argSummary, resultPreview) -> {
+            String line = "🔧 [本地原生工具] `" + toolName + "`(" + argSummary + ") → " + resultPreview + "\n";
+            toolLog.append(line);
+            if (cb != null) {
+                cb.onUpdate(toolLog.toString() + "\n" + full.toString());
+            }
+        });
+
+        try {
+            activeConversation = conv;
+            Contents inputContents = Contents.Companion.of(userPrompt != null ? userPrompt : "");
+            conv.sendMessageAsync(
+                inputContents,
+                new MessageCallback() {
+                    @Override
+                    public void onMessage(Message message) {
+                        if (message == null) return;
+                        if (cancelRequested) {
+                            try { conv.cancelProcess(); } catch (Throwable ignored) {}
+                            return;
+                        }
+                        String piece = extractText(message);
+                        if (piece.isEmpty()) return;
+                        full.append(piece);
+                        if (cb != null) {
+                            String prefix = toolLog.length() > 0 ? (toolLog.toString() + "\n") : "";
+                            cb.onUpdate(prefix + full.toString());
+                        }
+                    }
+
+                    @Override
+                    public void onDone() {
+                        latch.countDown();
+                    }
+
+                    @Override
+                    public void onError(Throwable throwable) {
+                        errRef.set(throwable);
+                        latch.countDown();
+                    }
+                },
+                Collections.emptyMap(),
+                null,
+                null,
+                null,
+                Integer.valueOf(maxTok),
+                thinkCfg
+            );
+
+            boolean finished = latch.await(180, TimeUnit.SECONDS);
+            if (!finished) {
+                try { conv.cancelProcess(); } catch (Throwable ignored) {}
+                lastError = "LiteRT-LM 推論超時 (180s)";
+            }
+
+            try {
+                BenchmarkInfo bi = conv.getBenchmarkInfo();
+                if (bi != null) {
+                    lastBenchmarkSummary = String.format(
+                        java.util.Locale.US,
+                        "⚡KV複用%s · Prefill %.0f tok/s (%d tok) · Decode %.1f tok/s (%d tok) · TTFT %.2fs",
+                        persistentToolsEnabled ? "+原生工具" : "",
+                        bi.getLastPrefillTokensPerSecond(),
+                        bi.getLastPrefillTokenCount(),
+                        bi.getLastDecodeTokensPerSecond(),
+                        bi.getLastDecodeTokenCount(),
+                        bi.getTimeToFirstTokenInSecond()
+                    );
+                }
+            } catch (Throwable ignored) {}
+
+            Throwable err = errRef.get();
+            if (err != null && full.length() == 0 && toolLog.length() == 0) {
+                resetPersistentChat();
+                return inferWithHistory(systemPrompt, history, userPrompt, null, cfg, cb);
+            }
+
+            synchronized (LOCK) {
+                persistentTurnsUsed++;
+                persistentEstTokens += ((userPrompt != null ? userPrompt.length() : 0) + full.length() + toolLog.length()) / 2;
+            }
+            String prefix = toolLog.length() > 0 ? (toolLog.toString() + "\n") : "";
+            return (prefix + full.toString()).trim();
+        } catch (Throwable t) {
+            resetPersistentChat();
+            return inferWithHistory(systemPrompt, history, userPrompt, null, cfg, cb);
+        } finally {
+            LiteRtLocalTools.setActiveListener(null);
+            activeConversation = null;
+        }
     }
 
     /**

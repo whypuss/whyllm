@@ -143,6 +143,7 @@ javac --release 11 -cp "$ANDROID_JAR:$LITERT_CP" -d "$BUILD_DIR/classes" \
   "$APP_DIR/src/com/whypuss/whyllm/Gemma3NativeEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/Qwen3NativeEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/VlmNativeEngine.java" \
+  "$APP_DIR/src/com/whypuss/whyllm/LiteRtLocalTools.java" \
   "$APP_DIR/src/com/whypuss/whyllm/LiteRtEngine.java" \
   "$APP_DIR/src/com/whypuss/whyllm/ModelCatalog.java" \
   "$APP_DIR/src/com/whypuss/whyllm/WebSearchEngine.java" \

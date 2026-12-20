@@ -216,7 +216,7 @@ public class MainActivity extends Activity {
         systemPrompt = PurgePromptLayer.wrap(this, systemPrompt);
         userPrompt = PurgePromptLayer.wrapUserTurn(this, userPrompt);
         if (litertLoaded) {
-            return LiteRtEngine.inferWithHistory(systemPrompt, history, userPrompt, null, cfg, cb);
+            return LiteRtEngine.inferChatPersistent(getApplicationContext(), systemPrompt, history, userPrompt, cfg, cb);
         }
         // GGUF 引擎亦自動注入近期對話歷史，保持完整上下文連貫
         if (history != null && !history.isEmpty()) {
@@ -2468,7 +2468,11 @@ public class MainActivity extends Activity {
                     Qwen3NativeEngine.unload();
                     VlmNativeEngine.unload();
                     boolean hasVis = LiteRtEngine.load(getApplicationContext(), file, litertBackendPref);
-                    String backendTag = LiteRtEngine.getBackendName();
+                    // 載入後立即在背景預熱持久 KV Cache（prefillPrefaceOnInit=true + 精簡原生工具 Schema），大幅降低首字延遲 TTFT！
+                    String prewarmSys = "你是 whyllm 本地智慧助理。請用自然、直接、清晰的繁體中文（或跟隨使用者語言）回答問題，需要讀寫本地網站檔案、開 App 或上網查詢時直接呼叫工具。";
+                    LiteRtEngine.prewarmChatSession(getApplicationContext(), prewarmSys, genConfig);
+                    String backendTag = LiteRtEngine.getBackendName()
+                        + (LiteRtEngine.isNativeToolsActive() ? " · 原生工具" : "");
                     String fallbackNote = LiteRtEngine.getLastFallbackNote();
                     runOnUiThread(() -> {
                         microAddEngine = null;
@@ -2793,6 +2797,7 @@ public class MainActivity extends Activity {
             "上下文壓縮 · 釋放舊歷史"
         ));
         activeSession.messages.addAll(tail);
+        LiteRtEngine.resetPersistentChat();
         saveChatHistoryToDisk();
         openSession(activeSession);
         Toast.makeText(this, "已壓縮前 " + foldCount + " 則對話，保留最近 " + keepTail + " 則原文！", Toast.LENGTH_LONG).show();
@@ -3463,6 +3468,7 @@ public class MainActivity extends Activity {
     // ==================== 6. 對話與歷史紀錄 ====================
 
     private void startNewChat() {
+        LiteRtEngine.resetPersistentChat();
         if (!activeSession.messages.isEmpty() && !sessions.contains(activeSession)) {
             sessions.add(0, activeSession);
         }
@@ -3474,6 +3480,9 @@ public class MainActivity extends Activity {
     }
 
     private void openSession(ChatSession s) {
+        if (s != activeSession) {
+            LiteRtEngine.resetPersistentChat();
+        }
         if (!activeSession.messages.isEmpty() && !sessions.contains(activeSession)) {
             sessions.add(0, activeSession);
         }
