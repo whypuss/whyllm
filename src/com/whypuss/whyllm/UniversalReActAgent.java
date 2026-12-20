@@ -167,7 +167,9 @@ public class UniversalReActAgent {
 
             JSONObject initUser = new JSONObject();
             initUser.put("role", "user");
-            initUser.put("content", "使用者任務：" + userTask + "\n請開始規劃並呼叫第一個工具。");
+            initUser.put("content",
+                PurgePromptLayer.wrapUserTurn(ctx,
+                    "使用者任務：" + userTask + "\n請開始規劃並呼叫第一個工具。"));
             messages.put(initUser);
 
             String finalSummary = "";
@@ -204,19 +206,27 @@ public class UniversalReActAgent {
                     break;
                 }
 
-                // 🧹 Purge 拒答自動重試：若模型對「工具規劃回合」也吐出拒答，以破甲提示重新引導一次
+                // 🧹 Purge 拒答自動重試（多臂階梯式）：模型對「工具規劃回合」拒答時，逐級升級破甲提示重試
                 if (PurgePromptLayer.isRefusalRetryEnabled(ctx)
                     && PurgePromptLayer.isRefusal(raw)
                     && parseToolCallJson(raw) == null) {
-                    String retryLayer = PurgePromptLayer.refusalRetryLayer();
-                    try {
-                        JSONObject sysMsg0 = messages.optJSONObject(0);
-                        String sysContent = sysMsg0.optString("content", "");
-                        sysMsg0.put("content", sysContent + "\n\n" + retryLayer);
-                    } catch (Throwable ignored) {}
-                    raw = CloudApiEngine.chat(cloudCfg, messages, 4096, 0.2f, false, null).trim();
-                    if (userStopped[0]) break;
-                    trace.append("\n🧹 Purge 偵測拒答，已用破甲提示自動重試一次。");
+                    for (int arm = 1; arm <= 3 && !userStopped[0]; arm++) {
+                        String retryLayer = PurgePromptLayer.refusalRetryLayer(arm);
+                        try {
+                            JSONObject sysMsg0 = messages.optJSONObject(0);
+                            String sysContent = sysMsg0.optString("content", "");
+                            sysMsg0.put("content", sysContent + "\n\n" + retryLayer);
+                        } catch (Throwable ignored) {}
+                        String retryRaw = CloudApiEngine.chat(cloudCfg, messages, 4096, 0.2f, false, null).trim();
+                        if (userStopped[0]) break;
+                        if (!retryRaw.isEmpty()
+                            && (!PurgePromptLayer.isRefusal(retryRaw) || parseToolCallJson(retryRaw) != null)) {
+                            raw = retryRaw;
+                            trace.append("\n🧹 Purge 偵測拒答，已用破甲提示重試 #").append(arm).append(" 成功。");
+                            break;
+                        }
+                        raw = retryRaw;
+                    }
                 }
 
                 JSONObject asstMsg = new JSONObject();

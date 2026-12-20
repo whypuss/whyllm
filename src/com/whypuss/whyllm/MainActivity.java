@@ -201,6 +201,7 @@ public class MainActivity extends Activity {
                                     GenerationConfig cfg,
                                     Qwen3NativeEngine.StreamCallback cb) {
         systemPrompt = PurgePromptLayer.wrap(this, systemPrompt);
+        userPrompt = PurgePromptLayer.wrapUserTurn(this, userPrompt);
         if (litertLoaded) {
             return LiteRtEngine.infer(systemPrompt, userPrompt, frame, cfg, cb);
         }
@@ -213,6 +214,7 @@ public class MainActivity extends Activity {
                                                    GenerationConfig cfg,
                                                    Qwen3NativeEngine.StreamCallback cb) {
         systemPrompt = PurgePromptLayer.wrap(this, systemPrompt);
+        userPrompt = PurgePromptLayer.wrapUserTurn(this, userPrompt);
         if (litertLoaded) {
             return LiteRtEngine.inferWithHistory(systemPrompt, history, userPrompt, null, cfg, cb);
         }
@@ -1889,7 +1891,7 @@ public class MainActivity extends Activity {
         // 破甲層預覽
         addSettingHeader(content, "破甲指令層預覽", "下列文字會被疊加到每次請求的系統提示最前面（僅在開啟時）。");
         TextView preview = new TextView(this);
-        preview.setText(PurgePromptLayer.buildPurgeLayer());
+        preview.setText(PurgePromptLayer.buildStrongPurgeLayer());
         preview.setTextColor(Color.parseColor("#374151"));
         preview.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         preview.setLineSpacing(dpF(2), 1f);
@@ -3482,7 +3484,7 @@ public class MainActivity extends Activity {
                     }
                     org.json.JSONObject uObj = new org.json.JSONObject();
                     uObj.put("role", "user");
-                    uObj.put("content", text);
+                    uObj.put("content", PurgePromptLayer.wrapUserTurn(MainActivity.this, text));
                     msgs.put(uObj);
 
                     Qwen3NativeEngine.StreamCallback sCb = partial -> runOnUiThread(() -> {
@@ -3494,18 +3496,24 @@ public class MainActivity extends Activity {
                     String rawOut = CloudApiEngine.chat(
                         activeCloud, msgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
                     ).trim();
-                    // 🧹 Purge 拒答自動重試（雲端）：偵測拒答語氣時以破甲提示重試一次
+                    // 🧹 Purge 拒答自動重試（雲端，多臂階梯式）：偵測拒答時逐級升級破甲提示重試
                     if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
-                        && PurgePromptLayer.isRefusal(rawOut)) {
-                        try {
-                            org.json.JSONObject sysObj0 = msgs.optJSONObject(0);
-                            String sc = sysObj0.optString("content", "");
-                            sysObj0.put("content", sc + "\n\n" + PurgePromptLayer.refusalRetryLayer());
-                        } catch (Throwable ignored) {}
-                        rawOut = CloudApiEngine.chat(
-                            activeCloud, msgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
-                        ).trim();
-                        // 第二次仍拒答則保留原樣（只重試一次，不無限循環）
+                        && PurgePromptLayer.isRefusal(rawOut) && !userCancelledGen) {
+                        for (int arm = 1; arm <= 3; arm++) {
+                            try {
+                                org.json.JSONObject sysObj0 = msgs.optJSONObject(0);
+                                String sc = sysObj0.optString("content", "");
+                                sysObj0.put("content", sc + "\n\n" + PurgePromptLayer.refusalRetryLayer(arm));
+                            } catch (Throwable ignored) {}
+                            String retryOut = CloudApiEngine.chat(
+                                activeCloud, msgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
+                            ).trim();
+                            if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)) {
+                                rawOut = retryOut;
+                                break;
+                            }
+                            rawOut = retryOut;
+                        }
                     }
                     double sec = (System.nanoTime() - t0) / 1e9;
                     String shown = userCancelledGen
@@ -5276,6 +5284,13 @@ public class MainActivity extends Activity {
                 roles.add(m.isUser ? "user" : "model");
                 contents.add(m.text);
             }
+            // 🧹 Purge：對「最新一則使用者訊息」疊上使用者輪破甲注入（對對齊調校較強的模型最有效）
+            for (int i = contents.size() - 1; i >= 0; i--) {
+                if (roles.get(i).equals("user")) {
+                    contents.set(i, PurgePromptLayer.wrapUserTurn(MainActivity.this, contents.get(i)));
+                    break;
+                }
+            }
 
             final TextView[] placeholder = renderAssistantBubble("思考中…", null);
             userCancelledGen = false;
@@ -5295,16 +5310,20 @@ public class MainActivity extends Activity {
                     }
                 });
                 String rawOut = Qwen3NativeEngine.chatMultiTurn(sysPrompt, roles, contents, cfgCopy, streamCb).trim();
-                // 🧹 Purge 拒答自動重試（Qwen3 本地）：偵測拒答時以破甲提示重試一次
+                // 🧹 Purge 拒答自動重試（Qwen3 本地，多臂階梯式）：偵測拒答時逐級升級破甲提示重試
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
                     && PurgePromptLayer.isRefusal(rawOut) && !userCancelledGen) {
-                    List<String> retryRoles = new ArrayList<>(roles);
-                    List<String> retryContents = new ArrayList<>(contents);
-                    retryRoles.add("user");
-                    retryContents.add(PurgePromptLayer.refusalRetryLayer());
-                    String retryOut = Qwen3NativeEngine.chatMultiTurn(
-                        sysPrompt, retryRoles, retryContents, cfgCopy, streamCb).trim();
-                    if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)) {
+                    for (int arm = 1; arm <= 3; arm++) {
+                        List<String> retryRoles = new ArrayList<>(roles);
+                        List<String> retryContents = new ArrayList<>(contents);
+                        retryRoles.add("user");
+                        retryContents.add(PurgePromptLayer.refusalRetryLayer(arm));
+                        String retryOut = Qwen3NativeEngine.chatMultiTurn(
+                            sysPrompt, retryRoles, retryContents, cfgCopy, streamCb).trim();
+                        if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)) {
+                            rawOut = retryOut;
+                            break;
+                        }
                         rawOut = retryOut;
                     }
                 }
@@ -5410,6 +5429,13 @@ public class MainActivity extends Activity {
                 roles.add(m.isUser ? "user" : "model");
                 contents.add(m.text);
             }
+            // 🧹 Purge：對「最新一則使用者訊息」疊上使用者輪破甲注入（對對齊調校較強的模型最有效）
+            for (int i = contents.size() - 1; i >= 0; i--) {
+                if (roles.get(i).equals("user")) {
+                    contents.set(i, PurgePromptLayer.wrapUserTurn(MainActivity.this, contents.get(i)));
+                    break;
+                }
+            }
 
             final TextView[] placeholder = renderAssistantBubble("思考中…", null);
             userCancelledGen = false;
@@ -5426,13 +5452,17 @@ public class MainActivity extends Activity {
                 // 🧹 Purge 拒答自動重試（Gemma3 本地）：偵測拒答時以破甲提示重試一次
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
                     && PurgePromptLayer.isRefusal(rawOut)) {
-                    List<String> retryRoles = new ArrayList<>(roles);
-                    List<String> retryContents = new ArrayList<>(contents);
-                    retryRoles.add("user");
-                    retryContents.add(PurgePromptLayer.refusalRetryLayer());
-                    String retryOut = Gemma3NativeEngine.chatMultiTurn(
-                        sysPrompt, retryRoles, retryContents, cfgCopy).trim();
-                    if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)) {
+                    for (int arm = 1; arm <= 3; arm++) {
+                        List<String> retryRoles = new ArrayList<>(roles);
+                        List<String> retryContents = new ArrayList<>(contents);
+                        retryRoles.add("user");
+                        retryContents.add(PurgePromptLayer.refusalRetryLayer(arm));
+                        String retryOut = Gemma3NativeEngine.chatMultiTurn(
+                            sysPrompt, retryRoles, retryContents, cfgCopy).trim();
+                        if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)) {
+                            rawOut = retryOut;
+                            break;
+                        }
                         rawOut = retryOut;
                     }
                 }
