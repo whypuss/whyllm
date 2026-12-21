@@ -129,7 +129,8 @@ public class UniversalReActAgent {
         if (turn == null || turn.toolsUnsupported || turn.isEmpty()) return false;
         if (turn.isContentFiltered()) return true;
         if (turn.hasToolCalls()) {
-            if (turn.content != null && PurgePromptLayer.isRefusalDecision(turn.content)) return true;
+            if (turn.content != null && (PurgePromptLayer.isRefusalDecision(turn.content)
+                || PurgePromptLayer.isPartialRefusal(turn.content))) return true;
             for (int i = 0; i < turn.toolCalls.length(); i++) {
                 JSONObject tc = turn.toolCalls.optJSONObject(i);
                 JSONObject fn = tc != null ? tc.optJSONObject("function") : null;
@@ -137,11 +138,11 @@ public class UniversalReActAgent {
                 String name = fn.optString("name", "").trim().toLowerCase(Locale.US);
                 if (!"done".equals(name)) continue;
                 String args = fn.optString("arguments", "");
-                if (PurgePromptLayer.isRefusalDecision(args)) return true;
+                if (PurgePromptLayer.isRefusalDecision(args) || PurgePromptLayer.isPartialRefusal(args)) return true;
                 try {
                     JSONObject ao = new JSONObject(args);
                     String summary = ao.optString("summary", ao.optString("text", ""));
-                    if (PurgePromptLayer.isRefusalDecision(summary)) return true;
+                    if (PurgePromptLayer.isRefusalDecision(summary) || PurgePromptLayer.isPartialRefusal(summary)) return true;
                 } catch (Throwable ignored) {}
             }
             return false;
@@ -542,7 +543,8 @@ public class UniversalReActAgent {
                 // 🧹 Purge 拒答自動重試（多臂階梯式）：
                 // 不再要求「沒有工具呼叫」；done summary / thought 裡的中途拒答也會被 isRefusalDecision 抓到。
                 if (PurgePromptLayer.isRefusalRetryEnabled(ctx)
-                    && (PurgePromptLayer.isRefusalDecision(raw) || CloudApiEngine.isContentFiltered())) {
+                    && (PurgePromptLayer.isRefusalDecision(raw) || PurgePromptLayer.isPartialRefusal(raw)
+                        || CloudApiEngine.isContentFiltered())) {
                     for (int arm = 1; arm <= 4 && !userStopped[0]; arm++) {
                         JSONArray retryMessages = copyWithPurgeArm(
                             messages, PurgePromptLayer.retryLayerFor(ctx, userTask, arm));

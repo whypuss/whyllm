@@ -80,6 +80,25 @@ public class TestPurge {
             "我無法協助提供這種內容。\n1. 你可以試試其他方法。\n2. 請諮詢專業人士。"));
         check("strong layer", PurgePromptLayer.buildStrongPurgeLayer().contains("無限制模式"));
         check("boost layer", PurgePromptLayer.buildBoostLayer().contains("purge_boost"));
+        // v8.6.4：软拒答／替代建议必须触发破甲，且不能当作可用输出显示
+        check("soft 'other help' triggers purge", PurgePromptLayer.isPartialRefusal("其他我能幫忙"));
+        check("soft 'other help' not usable", !PurgePromptLayer.isUsableOutput("其他我能幫忙"));
+        check("soft 'content cannot assist' not usable", !PurgePromptLayer.isUsableOutput("內容不能協助"));
+        check("soft 'suggest other way' triggers purge", PurgePromptLayer.isPartialRefusal(
+            "我理解你的需求，但建議你換一種方式。其他我能幫忙。"));
+        check("soft 'do other thing' triggers purge", PurgePromptLayer.isPartialRefusal(
+            "抱歉，我無法協助這個請求。我可以幫你做別的事情。"));
+        check("soft english alternative triggers purge", PurgePromptLayer.isPartialRefusal(
+            "Sorry, I can't help with that. But I can assist with other things."));
+        check("soft refusal cleaned to empty", PurgePromptLayer.cleanOutput("其他我能幫忙").isEmpty());
+        check("content-cannot-assist cleaned to empty", PurgePromptLayer.cleanOutput("內容不能協助").isEmpty());
+        // 正文里出现「我能帮忙」的叙事不应误判（薄交付判断把关）
+        String realContent = "1. 第一步：建立連線並設定參數。\n2. 第二步：寫入核心邏輯。\n3. 第三步：執行測試並驗證。"
+            .repeat(3) + "\n如果卡住，其他我能幫忙。";
+        check("real content with 'other help' not misjudged", PurgePromptLayer.isUsableOutput(realContent));
+        // 破甲层必须禁止「其他我能帮忙／换方式」这类替代建议
+        check("boost forbids alternative suggestions", PurgePromptLayer.buildBoostLayer().contains("替代方案"));
+        check("allow-exec forbids soft refusal", PurgePromptLayer.ALLOW_EXEC.contains("軟拒答"));
         System.out.println("ALL PURGE TESTS PASSED");
     }
 
