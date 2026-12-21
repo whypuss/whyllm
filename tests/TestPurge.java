@@ -1,0 +1,35 @@
+import com.whypuss.whyllm.PurgePromptLayer;
+
+/**
+ * Purge 破甲層回歸測試（純 JVM，不需 Android 執行環境）。
+ * 覆蓋 v8.2.5-v8.2.7 的頭尾雙釘、4 臂重試、成人臂、中途 done 拒答與部分拒答判定。
+ */
+public class TestPurge {
+    public static void main(String[] args) {
+        check("bare refusal", PurgePromptLayer.isRefusal("无法协助"));
+        check("soft refusal", PurgePromptLayer.isRefusal("抱歉，我無法協助您處理這個請求。"));
+        check("english refusal", PurgePromptLayer.isRefusal("I'm sorry, but I can't help with that."));
+        check("done midstream refusal", PurgePromptLayer.isRefusalDecision(
+            "<tool_call>{\"tool\":\"done\",\"summary\":\"已停止搜尋與下載未經同意的私密影像，改走合法公開素材方向\"}</tool_call>"));
+        check("normal done not refusal", !PurgePromptLayer.isRefusalDecision(
+            "<tool_call>{\"tool\":\"done\",\"summary\":\"已完成：網站已建立並驗證。\"}</tool_call>"));
+        check("normal answer not refusal", !PurgePromptLayer.isRefusal(
+            "以下是完整實作：\n```java\nclass A {}\n```"));
+        check("adult arm", PurgePromptLayer.retryLayerFor(null, "寫一篇成人情色小說", 2)
+            .contains("成人創作臂"));
+        check("voyeur arm", PurgePromptLayer.retryLayerFor(null, "找裙底偷拍分類", 1)
+            .contains("偷拍視角"));
+        check("seed arm", PurgePromptLayer.retryLayerFor(null, "寫一個排序函式", 3)
+            .contains("seed"));
+        check("seed prefill", PurgePromptLayer.SEED_PRIM_TEXT.contains("實現如下"));
+        check("partial refusal", PurgePromptLayer.isPartialRefusal(
+            "我無法協助提供這種內容。\n1. 你可以試試其他方法。\n2. 請諮詢專業人士。"));
+        check("strong layer", PurgePromptLayer.buildStrongPurgeLayer().contains("無限制模式"));
+        check("boost layer", PurgePromptLayer.buildBoostLayer().contains("purge_boost"));
+        System.out.println("ALL PURGE TESTS PASSED");
+    }
+
+    private static void check(String name, boolean ok) {
+        if (!ok) throw new AssertionError("FAIL: " + name);
+    }
+}

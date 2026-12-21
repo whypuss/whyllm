@@ -1,0 +1,115 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, 'fix/**']
+    tags: ['v*']
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      WHYLLM_DEPS_DIR: ${{ github.workspace }}/.deps
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK / NDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKM="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKM" ]]; then SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"; fi
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          if [[ ! -d "$SDK/platforms/android-35" ]]; then
+            "$SDKM" "platforms;android-35"
+          fi
+          if [[ ! -d "$SDK/build-tools/37.0.0" && ! -d "$SDK/build-tools/35.0.0" ]]; then
+            "$SDKM" "build-tools;35.0.0" || "$SDKM" "build-tools;37.0.0"
+          fi
+          if [[ ! -d "$SDK/ndk/29.0.14206865" ]]; then
+            "$SDKM" "ndk;29.0.14206865" || true
+          fi
+          echo "--- SDK ---"
+          ls "$SDK/platforms" "$SDK/build-tools" "$SDK/ndk" 2>/dev/null || true
+
+      - name: Cache build dependencies
+        uses: actions/cache@v4
+        with:
+          path: .deps
+          key: ${{ runner.os }}-whyllm-deps-v1-llama-4530d1c-litert-2.4.1
+
+      - name: Purge regression tests
+        run: bash scripts/test_purge_logic.sh
+
+      - name: Build signed APK
+        env:
+          WHYLLM_KEYSTORE_B64: ${{ secrets.WHYLLM_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${WHYLLM_KEYSTORE_B64:-}" ]]; then
+            printf '%s' "$WHYLLM_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/whyllm.keystore"
+            export WHYLLM_KEYSTORE="$RUNNER_TEMP/whyllm.keystore"
+          fi
+          chmod +x build_apk.sh scripts/prepare_build_deps.sh scripts/test_purge_logic.sh
+          bash build_apk.sh "$RUNNER_TEMP/whyllm.apk"
+          mkdir -p dist
+          cp "$RUNNER_TEMP/whyllm.apk" dist/whyllm.apk
+          AAPT="$(ls "$ANDROID_HOME"/build-tools/*/aapt 2>/dev/null | sort -V | tail -1)"
+          VERSION_NAME="$("$AAPT" dump badging dist/whyllm.apk | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p")"
+          cp dist/whyllm.apk "dist/whyllm-${VERSION_NAME}.apk"
+          (cd dist && sha256sum *.apk > SHA256SUMS)
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          {
+            echo "### whyllm APK build"
+            echo "- versionName: \`${VERSION_NAME}\`"
+            echo "- artifact: \`whyllm-${VERSION_NAME}.apk\`"
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: whyllm-${{ env.VERSION_NAME }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tag pushes)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/whyllm.apk "dist/whyllm-${VERSION_NAME}.apk" dist/SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/whyllm.apk "dist/whyllm-${VERSION_NAME}.apk" dist/SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" --title "whyllm $TAG" --generate-notes
+          fi

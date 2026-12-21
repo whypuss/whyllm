@@ -1,3 +1,5 @@
 build/
+.deps/
+dist/
 *.idsig
 .DS_Store

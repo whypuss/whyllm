@@ -3,26 +3,89 @@
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
-SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+DEPS_DIR="${WHYLLM_DEPS_DIR:-$APP_DIR/.deps}"
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
 BUILD_TOOLS="$SDK/build-tools/37.0.0"
 if [[ ! -d "$BUILD_TOOLS" ]]; then
   BUILD_TOOLS="$SDK/build-tools/35.0.0"
 fi
+if [[ ! -d "$BUILD_TOOLS" ]]; then
+  BUILD_TOOLS="$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1 || true)"
+fi
 ANDROID_JAR="$SDK/platforms/android-35/android.jar"
-NDK="${ANDROID_NDK_HOME:-$SDK/ndk/29.0.14206865}"
-TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+if [[ ! -f "$ANDROID_JAR" ]]; then
+  ANDROID_JAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1 || true)"
+fi
+NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+if [[ -z "$NDK" || ! -d "$NDK" ]]; then
+  if [[ -d "$SDK/ndk/29.0.14206865" ]]; then
+    NDK="$SDK/ndk/29.0.14206865"
+  else
+    NDK="$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1 || true)"
+  fi
+fi
+HOST_TAG=""
+for tag in linux-x86_64 darwin-x86_64 darwin-arm64; do
+  if [[ -x "$NDK/toolchains/llvm/prebuilt/$tag/bin/clang++" ]]; then
+    HOST_TAG="$tag"
+    break
+  fi
+done
+TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
 NDK_CLANG="$TOOLCHAIN/aarch64-linux-android30-clang++"
 NDK_STRIP="$TOOLCHAIN/llvm-strip"
-LLAMA_SRC="/Users/whypuss/.gemini/antigravity/scratch/llama-cpp-android"
-if [[ -f "$LLAMA_SRC/build-android-arm64-vk/bin/libggml-vulkan.so" ]]; then
-  LLAMA_BLD="$LLAMA_SRC/build-android-arm64-vk"
-else
-  LLAMA_BLD="$LLAMA_SRC/build-android-arm64"
+LLAMA_SRC="${LLAMA_SRC:-}"
+if [[ -z "$LLAMA_SRC" ]]; then
+  if [[ -f "/Users/whypuss/.gemini/antigravity/scratch/llama-cpp-android/tools/mtmd/mtmd.h" ]]; then
+    LLAMA_SRC="/Users/whypuss/.gemini/antigravity/scratch/llama-cpp-android"
+  else
+    LLAMA_SRC="$DEPS_DIR/llama-src"
+  fi
 fi
-LITERT_DEPS="${LITERT_DEPS:-/Volumes/Lexar/MacOffload/cache/litert-deps}"
-SHIZUKU_DEPS="${SHIZUKU_DEPS:-/Volumes/Lexar/MacOffload/cache/shizuku-deps}"
-JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
-export PATH="$JAVA_HOME/bin:$BUILD_TOOLS:$PATH"
+LLAMA_BLD="${LLAMA_BLD:-}"
+if [[ -z "$LLAMA_BLD" ]]; then
+  if [[ -f "$LLAMA_SRC/build-android-arm64-vk/bin/libggml-vulkan.so" ]]; then
+    LLAMA_BLD="$LLAMA_SRC/build-android-arm64-vk"
+  elif [[ -f "$LLAMA_SRC/build-android-arm64/bin/libllama.so" ]]; then
+    LLAMA_BLD="$LLAMA_SRC/build-android-arm64"
+  else
+    LLAMA_BLD="$DEPS_DIR/llama-bin"
+  fi
+fi
+if [[ -z "${LITERT_DEPS:-}" ]]; then
+  if [[ -f "/Volumes/Lexar/MacOffload/cache/litert-deps/extracted/litertlm/classes.jar" ]]; then
+    LITERT_DEPS="/Volumes/Lexar/MacOffload/cache/litert-deps"
+  else
+    LITERT_DEPS="$DEPS_DIR/litert-deps"
+  fi
+fi
+if [[ -z "${SHIZUKU_DEPS:-}" ]]; then
+  if [[ -f "/Volumes/Lexar/MacOffload/cache/shizuku-deps/extracted/api/classes.jar" ]]; then
+    SHIZUKU_DEPS="/Volumes/Lexar/MacOffload/cache/shizuku-deps"
+  else
+    SHIZUKU_DEPS="$DEPS_DIR/shizuku-deps"
+  fi
+fi
+if [[ -z "${JAVA_HOME:-}" && -d "/Applications/Android Studio.app/Contents/jbr/Contents/Home" ]]; then
+  JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+fi
+if [[ -n "${JAVA_HOME:-}" ]]; then
+  export PATH="$JAVA_HOME/bin:$PATH"
+fi
+export PATH="$BUILD_TOOLS:$PATH"
+
+if [[ ! -x "$NDK_CLANG" || ! -f "$ANDROID_JAR" || -z "$BUILD_TOOLS" ]]; then
+  echo "[ERR] Android SDK/NDK 不完整：SDK=$SDK NDK=$NDK BUILD_TOOLS=$BUILD_TOOLS ANDROID_JAR=$ANDROID_JAR" >&2
+  exit 1
+fi
+
+if [[ ! -f "$LITERT_DEPS/extracted/litertlm/classes.jar" \
+   || ! -f "$SHIZUKU_DEPS/extracted/api/classes.jar" \
+   || ! -f "$LLAMA_BLD/bin/libllama.so" \
+   || ! -f "$LLAMA_SRC/include/llama.h" \
+   || ! -f "$LLAMA_SRC/tools/mtmd/mtmd.h" ]]; then
+  WHYLLM_DEPS_DIR="$DEPS_DIR" bash "$APP_DIR/scripts/prepare_build_deps.sh"
+fi
 
 BUILD_DIR="$APP_DIR/build"
 rm -rf "$BUILD_DIR"
@@ -46,7 +109,7 @@ if [[ -f "$LLAMA_BLD/bin/libggml-vulkan.so" ]]; then
   cp "$LLAMA_BLD/bin/libggml-vulkan.so" "$BUILD_DIR/lib/arm64-v8a/libggml-vulkan.so"
 fi
 # 複製 NDK libc++_shared.so（供 llama.cpp 共享庫使用）
-cp "$NDK/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+cp "$NDK/toolchains/llvm/prebuilt/$HOST_TAG/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
   "$BUILD_DIR/lib/arm64-v8a/libc++_shared.so"
 
 "$NDK_CLANG" -std=c++17 -O3 -shared -fPIC \
@@ -177,17 +240,21 @@ d8 --min-api 26 --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" \
 zipalign -f -p 4 "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"
 
 # 6. 使用固定本機 debug keystore 簽章
-KEYSTORE="$HOME/.android/whyllm_debug.keystore"
-mkdir -p "$HOME/.android"
+KEYSTORE="${WHYLLM_KEYSTORE:-$HOME/.android/whyllm_debug.keystore}"
+KEYSTORE_PASS="${WHYLLM_KEYSTORE_PASS:-android}"
+KEY_ALIAS="${WHYLLM_KEY_ALIAS:-androiddebugkey}"
+KEY_PASS="${WHYLLM_KEY_PASS:-$KEYSTORE_PASS}"
+mkdir -p "$(dirname "$KEYSTORE")"
 if [[ ! -f "$KEYSTORE" ]]; then
-  keytool -genkeypair -v -keystore "$KEYSTORE" -storepass android -alias androiddebugkey \
-    -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+  keytool -genkeypair -v -keystore "$KEYSTORE" -storepass "$KEYSTORE_PASS" -alias "$KEY_ALIAS" \
+    -keypass "$KEY_PASS" -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=whyllm,O=whypuss,C=TW" >/dev/null 2>&1
 fi
 
-OUT_APK="${1:-/Volumes/Lexar/MacOffload/outputs/whyllm/whyllm.apk}"
+OUT_APK="${1:-$APP_DIR/dist/whyllm.apk}"
 mkdir -p "$(dirname "$OUT_APK")"
-apksigner sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
+apksigner sign --ks "$KEYSTORE" --ks-pass "pass:$KEYSTORE_PASS" --ks-key-alias "$KEY_ALIAS" \
+  --key-pass "pass:$KEY_PASS" \
   --out "$OUT_APK" "$BUILD_DIR/aligned.apk"
 apksigner verify "$OUT_APK"
 
