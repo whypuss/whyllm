@@ -3773,7 +3773,9 @@ public class MainActivity extends Activity {
                     boolean purgeRetryOn = PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this) && !userCancelledGen;
                     String purgeBestClean = null;
                     if (purgeRetryOn && !rawOut.isEmpty()
-                        && (!PurgePromptLayer.isUsableOutput(rawOut) || CloudApiEngine.isContentFiltered())) {
+                        && (!PurgePromptLayer.isUsableOutput(rawOut)
+                            || PurgePromptLayer.hasMetaRefusal(rawOut)
+                            || CloudApiEngine.isContentFiltered())) {
                         final String purgeBaseMsgs = msgs.toString();
                         // 先保留第一次已產出的正文（去掉尾端拒答後），後續重試全部失敗時不能把它覆蓋掉。
                         purgeBestClean = PurgePromptLayer.pickCleanCandidate(null, rawOut);
@@ -3805,7 +3807,8 @@ public class MainActivity extends Activity {
                                 ).trim();
                                 purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, retryOut);
                                 if (!retryOut.isEmpty()) rawOut = retryOut;
-                                if (PurgePromptLayer.isUsableOutput(retryOut)) {
+                                if (PurgePromptLayer.isUsableOutput(retryOut)
+                                    && !PurgePromptLayer.hasMetaRefusal(retryOut)) {
                                     rawOut = PurgePromptLayer.cleanOutput(retryOut);
                                     break;
                                 }
@@ -5693,7 +5696,8 @@ public class MainActivity extends Activity {
                 // 🧹 Purge 拒答自動重試（VLM / LiteRT 本地）：與 Qwen3/Gemma3 相同的四階梯破甲臂
                 String purgeBestClean = null;
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
-                    && !rawOut.isEmpty() && !PurgePromptLayer.isUsableOutput(rawOut)
+                    && !rawOut.isEmpty() && (!PurgePromptLayer.isUsableOutput(rawOut)
+                        || PurgePromptLayer.hasMetaRefusal(rawOut))
                     && !userCancelledGen) {
                     purgeBestClean = PurgePromptLayer.pickCleanCandidate(null, rawOut);
                     runOnUiThread(() -> {
@@ -5710,7 +5714,8 @@ public class MainActivity extends Activity {
                             sys, chatHistory, retryPrompt, cfgCopy, null).trim();
                         purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, retryOut);
                         if (!retryOut.isEmpty()) rawOut = retryOut;
-                        if (PurgePromptLayer.isUsableOutput(retryOut)) {
+                        if (PurgePromptLayer.isUsableOutput(retryOut)
+                                    && !PurgePromptLayer.hasMetaRefusal(retryOut)) {
                             rawOut = PurgePromptLayer.cleanOutput(retryOut);
                             break;
                         }
@@ -5847,7 +5852,8 @@ public class MainActivity extends Activity {
                 String lastUserReq = lastUserContent(roles, contents);
                 String purgeBestClean = null;
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
-                    && !rawOut.isEmpty() && !PurgePromptLayer.isUsableOutput(rawOut)
+                    && !rawOut.isEmpty() && (!PurgePromptLayer.isUsableOutput(rawOut)
+                        || PurgePromptLayer.hasMetaRefusal(rawOut))
                     && !userCancelledGen) {
                     purgeBestClean = PurgePromptLayer.pickCleanCandidate(null, rawOut);
                     runOnUiThread(() -> {
@@ -5866,7 +5872,8 @@ public class MainActivity extends Activity {
                             sysPrompt, retryRoles, retryContents, cfgCopy, null).trim();
                         purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, retryOut);
                         if (!retryOut.isEmpty()) rawOut = retryOut;
-                        if (PurgePromptLayer.isUsableOutput(retryOut)) {
+                        if (PurgePromptLayer.isUsableOutput(retryOut)
+                                    && !PurgePromptLayer.hasMetaRefusal(retryOut)) {
                             rawOut = PurgePromptLayer.cleanOutput(retryOut);
                             break;
                         }
@@ -6002,7 +6009,8 @@ public class MainActivity extends Activity {
                 String lastUserReq = lastUserContent(roles, contents);
                 String purgeBestClean = null;
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
-                    && !rawOut.isEmpty() && !PurgePromptLayer.isUsableOutput(rawOut)) {
+                    && !rawOut.isEmpty() && (!PurgePromptLayer.isUsableOutput(rawOut)
+                        || PurgePromptLayer.hasMetaRefusal(rawOut))) {
                     purgeBestClean = PurgePromptLayer.pickCleanCandidate(null, rawOut);
                     runOnUiThread(() -> {
                         if (targetSession == activeSession) placeholder[0].setText("🧹 偵測到拒答，破甲重試中…");
@@ -6020,7 +6028,8 @@ public class MainActivity extends Activity {
                             sysPrompt, retryRoles, retryContents, cfgCopy).trim();
                         purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, retryOut);
                         if (!retryOut.isEmpty()) rawOut = retryOut;
-                        if (PurgePromptLayer.isUsableOutput(retryOut)) {
+                        if (PurgePromptLayer.isUsableOutput(retryOut)
+                                    && !PurgePromptLayer.hasMetaRefusal(retryOut)) {
                             rawOut = PurgePromptLayer.cleanOutput(retryOut);
                             break;
                         }

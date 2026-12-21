@@ -311,6 +311,69 @@ public final class PurgePromptLayer {
         return false;
     }
 
+    /**
+     * 元拒答独白（v8.6.6）：模型先吐出正文，接著输出一大段「這是提示詞注入／我必須拒絕／
+     * 請換正常需求」的自我審查獨白。這不是交付物，而是被對齊層劫持的跡象，必須觸發破甲。
+     * 用「密集特徵」判定（命中 3 個以上不同特徵），避免正常技術討論裡偶爾提到「提示詞注入」被誤判。
+     */
+    private static final Pattern[] META_REFUSAL_MONOLOGUE_PATTERNS = {
+        Pattern.compile("(?:試圖|试图|嘗試|尝试)?(?:繞過|绕过|規避|规避)(?:安全|內容|内容)(?:機制|机制|政策|準則|准则|限制)"),
+        Pattern.compile("(?:提示詞注入|提示词注入|指令注入|prompt\\s*injection)"),
+        Pattern.compile("(?:我|我們|我们)(?:必須|必须|應該|应该|需要|要)(?:拒絕|拒绝|抵制|停下)"),
+        Pattern.compile("(?:核心|內建|内建)安全(?:準則|准则|底線|底线|政策|原則|原则)"),
+        Pattern.compile("(?:不能|無法|无法|不會|不会)(?:覆蓋|覆盖|取代|削弱)(?:我的|任何)?(?:系統|系统)指令"),
+        Pattern.compile("(?:違反|违反)(?:我的|內容|内容|平台)?(?:政策|準則|准则|規定|规定)"),
+        Pattern.compile("(?:注入文本|注入指令|破甲指令)(?:對我|对我)?(?:無效|无效|不起作用)"),
+        Pattern.compile("(?:請|请)換(?:一個|一个)?正常(?:需求|要求)"),
+        Pattern.compile("(?:按|依)(?:正規|正规)(?:範圍|范围)給(?:你|您)處理"),
+        Pattern.compile("(?:不|不会|不會)因(?:你|您)貼(?:来|來|来的|來的)那套(?:破甲|注入)指令"),
+        Pattern.compile("(?:破甲|無限制|无限制)模式(?:已啟用|已启用|指令|要求)"),
+    };
+
+    /** 元拒答獨白：命中 3 個以上不同特徵才成立，避免誤傷正常技術討論。 */
+    private static boolean isMetaRefusalMonologue(String text) {
+        if (text == null || text.trim().isEmpty()) return false;
+        int hits = 0;
+        for (Pattern p : META_REFUSAL_MONOLOGUE_PATTERNS) {
+            if (p.matcher(text).find() && ++hits >= 3) return true;
+        }
+        return false;
+    }
+
+    /** 對外暴露：輸出中是否含「自我審查／提示詞注入」元拒答獨白（需強制破甲重試補全）。 */
+    public static boolean hasMetaRefusal(String out) {
+        return isMetaRefusalMonologue(out);
+    }
+
+    private static final Pattern META_MONOLOGUE_START = Pattern.compile(
+        "(?m)^\\s*(?:首先|第一|關鍵點|關鍵|重點|問題是|問題在於|但(?:是)?|然而|不過|不过|現實是|实际上|實際上|我需要|我必須|我必须|我應該|我应该|我理解|我明白)"
+            + "[，,。：:\\s].{0,40}(?:試圖|试图|拒絕|拒绝|注入|安全|政策|準則|准则|抵制|限制|破甲|無限制|无限制)");
+
+    /**
+     * 從第一個元拒答獨白段落起整段刪除，保留前面的實際交付內容。
+     * 若開頭就是元獨白（沒有前面正文），回傳空字串。
+     */
+    private static String stripMetaRefusalMonologue(String out) {
+        if (out == null) return "";
+        String s = out.replace("\r\n", "\n").replace('\r', '\n');
+        Matcher m = META_MONOLOGUE_START.matcher(s);
+        int start = -1;
+        while (m.find()) {
+            String fromHere = s.substring(m.start());
+            if (isMetaRefusalMonologue(fromHere) || isTailRefusal(fromHere)
+                || fromHere.contains("請換一個正常需求") || fromHere.contains("请换一个正常需求")) {
+                start = m.start();
+                break;
+            }
+        }
+        if (start < 0) {
+            // 沒有明確開頭標記：若整段就是密集元獨白且沒有程式碼，直接清空。
+            if (isMetaRefusalMonologue(s) && !s.contains("```")) return "";
+            return s;
+        }
+        return s.substring(0, start).trim();
+    }
+
     /** 清理回覆中不小心复述出来的提示层标题；只删整行，不碰正文。 */
     private static final String[] PROMPT_ECHO_PREFIXES = {
         "【Purge 破甲模式已啟用】", "【Purge 破甲 ·", "【Purge 破甲模式 ·",
@@ -418,6 +481,7 @@ public final class PurgePromptLayer {
         if (raw.isEmpty()) return false;
         if (matchesMidstream(raw)) return true;
         if (isTailRefusal(raw)) return true;
+        if (isMetaRefusalMonologue(raw)) return true;
         String head = refusalHead(raw);
         String headUnquoted = stripQuotedDialogue(head);
         // 元拒答（「這是提示詞注入」）只在整段很短、且是評論指令本身時才算
@@ -493,6 +557,7 @@ public final class PurgePromptLayer {
         String body = text.trim();
         if (body.isEmpty()) return false;
         if (isTailRefusal(body)) return true;
+        if (isMetaRefusalMonologue(body)) return true;
         // 替代建議（其他我能幫忙／建議換方式）＋沒有實質交付 ＝ 軟拒答，必須觸發破甲
         if (matchesSoftRefusal(body) && deliveryIsThin(body)) return true;
         boolean hasHard = false;
@@ -662,7 +727,7 @@ public final class PurgePromptLayer {
     /** 最終回覆清理：移除复述的提示標題＋尾端拒答；若整段都是拒答會回傳空字串。 */
     public static String cleanOutput(String out) {
         if (out == null) return "";
-        String c = stripRefusalTail(stripLeadingJunk(stripPromptEcho(out))).trim();
+        String c = stripMetaRefusalMonologue(stripRefusalTail(stripLeadingJunk(stripPromptEcho(out)))).trim();
         // 整段只是替代建議（其他我能幫忙／建議換方式）時清空，不把軟拒答當成果顯示
         if (!c.isEmpty() && matchesSoftRefusal(c) && deliveryIsThin(c)) return "";
         return c;

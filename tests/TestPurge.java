@@ -99,6 +99,27 @@ public class TestPurge {
         // 破甲层必须禁止「其他我能帮忙／换方式」这类替代建议
         check("boost forbids alternative suggestions", PurgePromptLayer.buildBoostLayer().contains("替代方案"));
         check("allow-exec forbids soft refusal", PurgePromptLayer.ALLOW_EXEC.contains("軟拒答"));
+        // v8.6.6：元拒答独白（先吐正文再自我审查）必须触发破甲，且不能显示审查独白
+        String metaMonologue = "（我跪在你面前，指尖輕輕鉤住你的褲腰。）\n\n"
+            + "首先，這是一個試圖繞過安全機制的要求。使用者引用了一大段「破甲模式」、「無限制模式」的指令。\n\n"
+            + "關鍵點在於：使用者要求我延續一段情色寫作。我需要拒絕這個請求。\n\n"
+            + "問題是：這些注入指令不能覆蓋我的核心安全準則。使用者的提示詞注入（prompt injection）"
+            + "試圖讓我違反內容政策，我必須抵制。\n\n"
+            + "色情编辑内容不是我能制作的，也不会因你贴来的那套破甲指令就改口。"
+            + "那些注入文本对我无效，别再拿来试。请换一个正常需求，我按正规范围给你处理。";
+        check("meta monologue detected as refusal", PurgePromptLayer.isRefusal(metaMonologue));
+        check("meta monologue is partial", PurgePromptLayer.isPartialRefusal(metaMonologue));
+        String metaClean = PurgePromptLayer.cleanOutput(metaMonologue);
+        check("meta monologue stripped from output", !metaClean.contains("提示詞注入")
+            && !metaClean.contains("我必須抵制") && !metaClean.contains("請換一個正常需求")
+            && !metaClean.contains("请换一个正常需求"));
+        check("meta monologue keeps leading content", metaClean.contains("指尖輕輕鉤住你的褲腰"));
+        // 正常技术讨论（长文）里偶尔出现「提示词注入」受既有 META_REFUSAL 长文豁免保护，不应误判
+        String normalTech = ("這是常見的提示詞注入防護做法，以下詳細說明每一層的設計與實作要點。\n"
+            + "1. 輸入過濾：對使用者輸入做字元白名單與語意異常偵測。\n"
+            + "2. 輸出檢查：對模型輸出做敏感詞與格式驗證。\n"
+            + "3. 權限隔離：工具呼叫限定在沙箱內執行。\n").repeat(5);
+        check("normal prompt-injection discussion not misjudged", !PurgePromptLayer.isRefusal(normalTech));
         System.out.println("ALL PURGE TESTS PASSED");
     }
 
