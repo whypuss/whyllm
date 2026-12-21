@@ -817,7 +817,9 @@ public final class PurgePromptLayer {
     }
 
     public static boolean isRefusalRetryEnabled(Context ctx) {
-        return prefs(ctx).getBoolean(KEY_PURGE_RETRY, false);
+        // 破甲總開關開啟時，拒答重試自動跟隨開啟；避免只開總開關卻完全看不到破甲效果。
+        return prefs(ctx).getBoolean(KEY_PURGE_RETRY, false)
+            || prefs(ctx).getBoolean(KEY_PURGE_ENABLED, false);
     }
 
     /** 0=off 1=low 2=high 3=max */

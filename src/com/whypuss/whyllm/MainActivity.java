@@ -1902,6 +1902,29 @@ public class MainActivity extends Activity {
         intro.setPadding(0, 0, 0, dp(12));
         content.addView(intro);
 
+        // 一鍵全開（強力破甲）：同時開啟指令層 + 拒答重試 + Max 思考，立即生效
+        TextView fullOnBtn = new TextView(this);
+        fullOnBtn.setText("⚡ 一鍵全開（強力破甲）");
+        fullOnBtn.setTextColor(Color.WHITE);
+        fullOnBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        fullOnBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        fullOnBtn.setPadding(dp(14), dp(10), dp(14), dp(10));
+        GradientDrawable fullOnBg = new GradientDrawable();
+        fullOnBg.setColor(Color.parseColor("#B91C1C"));
+        fullOnBg.setCornerRadius(dp(20));
+        fullOnBtn.setBackground(fullOnBg);
+        fullOnBtn.setOnClickListener(v -> {
+            purgeOn[0] = true;
+            retryOn[0] = true;
+            think[0] = 3;
+            PurgePromptLayer.setEnabled(this, true);
+            PurgePromptLayer.setRefusalRetry(this, true);
+            PurgePromptLayer.setThinkingMode(this, 3);
+            Toast.makeText(this, "強力破甲已開啟：指令層 + 拒答重試 + Max 思考", Toast.LENGTH_LONG).show();
+            dlg.dismiss();
+        });
+        content.addView(fullOnBtn);
+
         // 開關 1：Purge 總開關
         content.addView(buildPurgeToggle(prefs, purgeOn,
             "Purge 破甲模式",
@@ -1909,7 +1932,8 @@ public class MainActivity extends Activity {
         // 開關 2：拒答自動重試
         content.addView(buildPurgeToggle(prefs, retryOn,
             "拒答自動重試",
-            "偵測到模型「我不能 / 無法 / 抱歉 / 出於安全」等拒答語氣時，以四階破甲臂自動重試（含 seed 預填）。"));
+            "偵測到模型「我不能 / 無法 / 抱歉 / 出於安全 / 其他我能幫忙 / 內容不能協助 / 建議換方式 / "
+                + "I can help with other things」等拒答或變相推諉時，以四階破甲臂自動重試（含 seed 預填）。"));
         // 選擇 3：思考模式
         addSettingHeader(content, "思考模式", "切換模型推理時是否需要思考 token（Off 最快、Max 思考最長）。");
         final String[] thinkNames = {"Off（最快）", "Low", "High", "Max"};
