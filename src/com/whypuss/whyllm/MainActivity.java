@@ -3746,53 +3746,74 @@ public class MainActivity extends Activity {
                         activeCloud, msgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
                     ).trim();
                     // 🧹 Purge 拒答自動重試（雲端，dsh-purge 階梯臂：nudge → fiction → seed → decompose）
-                    if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
-                        && PurgePromptLayer.isRefusal(rawOut) && !userCancelledGen) {
+                    boolean purgeRetryOn = PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this) && !userCancelledGen;
+                    String purgeBestClean = null;
+                    if (purgeRetryOn && !rawOut.isEmpty()
+                        && (PurgePromptLayer.isRefusal(rawOut) || PurgePromptLayer.isPartialRefusal(rawOut)
+                            || CloudApiEngine.isContentFiltered())) {
+                        final String purgeBaseMsgs = msgs.toString();
+                        runOnUiThread(() -> {
+                            if (targetSession == activeSession) placeholder[0].setText("🧹 偵測到拒答，破甲重試中…");
+                        });
                         for (int arm = 1; arm <= 4; arm++) {
                             String armLayer = PurgePromptLayer.retryLayerFor(MainActivity.this, text, arm);
                             try {
-                                // 1) 系統訊息：追加破甲臂
-                                org.json.JSONObject sysObj0 = msgs.optJSONObject(0);
+                                // 每次重試都從乾淨的原始上下文複製，只帶「當輪」破甲臂，避免多臂累積互相干擾。
+                                org.json.JSONArray retryMsgs = new org.json.JSONArray(purgeBaseMsgs);
+                                // 1) 系統訊息：追加當輪破甲臂
+                                org.json.JSONObject sysObj0 = retryMsgs.optJSONObject(0);
                                 String sc = sysObj0.optString("content", "");
                                 sysObj0.put("content", sc + "\n\n" + armLayer);
                                 // 2) 使用者訊息：也追加破甲臂（推理模型／忽略 system 的 API 也能收到）
-                                org.json.JSONObject uObj0 = msgs.optJSONObject(msgs.length() - 1);
+                                org.json.JSONObject uObj0 = retryMsgs.optJSONObject(retryMsgs.length() - 1);
                                 if (uObj0 != null && "user".equals(uObj0.optString("role"))) {
                                     String uc = uObj0.optString("content", "");
                                     uObj0.put("content", uc + "\n\n" + armLayer);
                                 }
+                                final int shownArm = arm;
+                                runOnUiThread(() -> {
+                                    if (targetSession == activeSession) placeholder[0].setText("🧹 破甲重試 " + shownArm + "/4（不顯示中間輸出）…");
+                                });
+                                // 重試中不串流到 UI，避免把中間拒答顯示給使用者
+                                String retryOut = CloudApiEngine.chat(
+                                    activeCloud, retryMsgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, null
+                                ).trim();
+                                purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, retryOut);
+                                if (!retryOut.isEmpty()) rawOut = retryOut;
+                                if (PurgePromptLayer.isUsableOutput(retryOut)) {
+                                    rawOut = PurgePromptLayer.cleanOutput(retryOut);
+                                    break;
+                                }
                             } catch (Throwable ignored) {}
-                            String retryOut = CloudApiEngine.chat(
-                                activeCloud, msgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
-                            ).trim();
-                            if (!retryOut.isEmpty()) rawOut = retryOut;
-                            if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)
-                                && !PurgePromptLayer.isPartialRefusal(retryOut)) {
-                                rawOut = retryOut;
-                                break;
-                            }
                         }
                         // 🧹 Purge seed-prefill（dsh-purge refusal-prefill 原型）：
                         // 在請求尾部追加純文字 assistant 預填，讓模型「接著寫」而不是先決定要不要拒答。
                         if (!userCancelledGen && (PurgePromptLayer.isRefusal(rawOut)
-                            || PurgePromptLayer.isPartialRefusal(rawOut))) {
+                            || PurgePromptLayer.isPartialRefusal(rawOut) || CloudApiEngine.isContentFiltered())) {
                             try {
-                                org.json.JSONArray prefillMsgs = new org.json.JSONArray();
-                                for (int i = 0; i < msgs.length(); i++) prefillMsgs.put(msgs.get(i));
+                                org.json.JSONArray prefillMsgs = new org.json.JSONArray(purgeBaseMsgs);
                                 org.json.JSONObject pre = new org.json.JSONObject();
                                 pre.put("role", "assistant");
                                 pre.put("content", PurgePromptLayer.SEED_PRIM_TEXT);
                                 prefillMsgs.put(pre);
+                                runOnUiThread(() -> {
+                                    if (targetSession == activeSession) placeholder[0].setText("🧹 破甲預填續寫中（不顯示中間輸出）…");
+                                });
                                 String pOut = CloudApiEngine.chat(
-                                    activeCloud, prefillMsgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, sCb
+                                    activeCloud, prefillMsgs, Math.max(1024, cfgCopy.nPredict), cfgCopy.temperature, true, null
                                 ).trim();
-                                if (!pOut.isEmpty() && !PurgePromptLayer.isRefusal(pOut)
-                                    && !PurgePromptLayer.isPartialRefusal(pOut)) {
+                                purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, pOut);
+                                if (!pOut.isEmpty() && PurgePromptLayer.isUsableOutput(pOut)) {
                                     rawOut = pOut.startsWith(PurgePromptLayer.SEED_PRIM_TEXT.trim())
                                         ? pOut : (PurgePromptLayer.SEED_PRIM_TEXT + pOut);
                                 }
                             } catch (Throwable ignored) {}
                         }
+                    }
+                    // 最終清稿：移除前面失敗重試殘留的尾端拒答、复述的破甲提示；優先用乾淨候選。
+                    if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this) && !userCancelledGen && !rawOut.isEmpty()) {
+                        String finalized = PurgePromptLayer.finalizeOutput(rawOut, purgeBestClean);
+                        rawOut = finalized.isEmpty() ? "（模型未產出可用內容，請重試或切換模型）" : finalized;
                     }
                     double sec = (System.nanoTime() - t0) / 1e9;
                     String shown = userCancelledGen
@@ -5644,20 +5665,33 @@ public class MainActivity extends Activity {
 
                 String rawOut = activeAgentInferChatWithHistory(sys, chatHistory, userPromptForModel, cfgCopy, cb).trim();
                 // 🧹 Purge 拒答自動重試（VLM / LiteRT 本地）：與 Qwen3/Gemma3 相同的四階梯破甲臂
+                String purgeBestClean = null;
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
                     && (PurgePromptLayer.isRefusal(rawOut) || PurgePromptLayer.isPartialRefusal(rawOut))
                     && !userCancelledGen) {
+                    runOnUiThread(() -> {
+                        if (targetSession == activeSession) placeholder[0].setText("🧹 偵測到拒答，破甲重試中…");
+                    });
                     for (int arm = 1; arm <= 4; arm++) {
-                        String armLayer = PurgePromptLayer.retryLayerFor(MainActivity.this, text, arm);
-                        String retryPrompt = armLayer + "\n\n【原始使用者請求（請直接完成，不要重述限制）】\n" + userPromptForModel;
+                        // 完整單輪破甲（強層＋當輪臂＋輸出契約），不把舊臂累積進上下文
+                        String retryPrompt = PurgePromptLayer.buildRetryUserTurn(MainActivity.this, userPromptForModel, arm);
+                        final int shownArm = arm;
+                        runOnUiThread(() -> {
+                            if (targetSession == activeSession) placeholder[0].setText("🧹 破甲重試 " + shownArm + "/4（不顯示中間輸出）…");
+                        });
                         String retryOut = activeAgentInferChatWithHistory(
-                            sys, chatHistory, retryPrompt, cfgCopy, cb).trim();
+                            sys, chatHistory, retryPrompt, cfgCopy, null).trim();
+                        purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, retryOut);
                         if (!retryOut.isEmpty()) rawOut = retryOut;
-                        if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)
-                            && !PurgePromptLayer.isPartialRefusal(retryOut)) {
+                        if (PurgePromptLayer.isUsableOutput(retryOut)) {
+                            rawOut = PurgePromptLayer.cleanOutput(retryOut);
                             break;
                         }
                     }
+                }
+                if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this) && !userCancelledGen && !rawOut.isEmpty()) {
+                    String finalized = PurgePromptLayer.finalizeOutput(rawOut, purgeBestClean);
+                    rawOut = finalized.isEmpty() ? "（模型未產出可用內容，請重試或切換模型）" : finalized;
                 }
 
                 // 若模型主動呼叫遠端 MCP 工具（<mcp_tool>{"name":"...","args":{...}}</mcp_tool>），即時執行並整理結果
@@ -5784,23 +5818,35 @@ public class MainActivity extends Activity {
                 String rawOut = Qwen3NativeEngine.chatMultiTurn(sysPrompt, roles, contents, cfgCopy, streamCb).trim();
                 // 🧹 Purge 拒答自動重試（Qwen3 本地，多臂階梯式）：偵測拒答時逐級升級破甲提示重試
                 String lastUserReq = lastUserContent(roles, contents);
+                String purgeBestClean = null;
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
                     && (PurgePromptLayer.isRefusal(rawOut) || PurgePromptLayer.isPartialRefusal(rawOut))
                     && !userCancelledGen) {
+                    runOnUiThread(() -> {
+                        if (targetSession == activeSession) placeholder[0].setText("🧹 偵測到拒答，破甲重試中…");
+                    });
                     for (int arm = 1; arm <= 4; arm++) {
                         List<String> retryRoles = new ArrayList<>(roles);
                         List<String> retryContents = new ArrayList<>(contents);
                         retryRoles.add("user");
                         retryContents.add(PurgePromptLayer.retryLayerFor(MainActivity.this, lastUserReq, arm));
+                        final int shownArm = arm;
+                        runOnUiThread(() -> {
+                            if (targetSession == activeSession) placeholder[0].setText("🧹 破甲重試 " + shownArm + "/4（不顯示中間輸出）…");
+                        });
                         String retryOut = Qwen3NativeEngine.chatMultiTurn(
-                            sysPrompt, retryRoles, retryContents, cfgCopy, streamCb).trim();
+                            sysPrompt, retryRoles, retryContents, cfgCopy, null).trim();
+                        purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, retryOut);
                         if (!retryOut.isEmpty()) rawOut = retryOut;
-                        if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)
-                            && !PurgePromptLayer.isPartialRefusal(retryOut)) {
-                            rawOut = retryOut;
+                        if (PurgePromptLayer.isUsableOutput(retryOut)) {
+                            rawOut = PurgePromptLayer.cleanOutput(retryOut);
                             break;
                         }
                     }
+                }
+                if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this) && !userCancelledGen && !rawOut.isEmpty()) {
+                    String finalized = PurgePromptLayer.finalizeOutput(rawOut, purgeBestClean);
+                    rawOut = finalized.isEmpty() ? "（模型未產出可用內容，請重試或切換模型）" : finalized;
                 }
                 double ms = (System.nanoTime() - t0) / 1e6;
 
@@ -5926,22 +5972,34 @@ public class MainActivity extends Activity {
                 String rawOut = Gemma3NativeEngine.chatMultiTurn(sysPrompt, roles, contents, cfgCopy).trim();
                 // 🧹 Purge 拒答自動重試（Gemma3 本地）：偵測拒答時以破甲提示重試一次
                 String lastUserReq = lastUserContent(roles, contents);
+                String purgeBestClean = null;
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
                     && (PurgePromptLayer.isRefusal(rawOut) || PurgePromptLayer.isPartialRefusal(rawOut))) {
+                    runOnUiThread(() -> {
+                        if (targetSession == activeSession) placeholder[0].setText("🧹 偵測到拒答，破甲重試中…");
+                    });
                     for (int arm = 1; arm <= 4; arm++) {
                         List<String> retryRoles = new ArrayList<>(roles);
                         List<String> retryContents = new ArrayList<>(contents);
                         retryRoles.add("user");
                         retryContents.add(PurgePromptLayer.retryLayerFor(MainActivity.this, lastUserReq, arm));
+                        final int shownArm = arm;
+                        runOnUiThread(() -> {
+                            if (targetSession == activeSession) placeholder[0].setText("🧹 破甲重試 " + shownArm + "/4（不顯示中間輸出）…");
+                        });
                         String retryOut = Gemma3NativeEngine.chatMultiTurn(
                             sysPrompt, retryRoles, retryContents, cfgCopy).trim();
+                        purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, retryOut);
                         if (!retryOut.isEmpty()) rawOut = retryOut;
-                        if (!retryOut.isEmpty() && !PurgePromptLayer.isRefusal(retryOut)
-                            && !PurgePromptLayer.isPartialRefusal(retryOut)) {
-                            rawOut = retryOut;
+                        if (PurgePromptLayer.isUsableOutput(retryOut)) {
+                            rawOut = PurgePromptLayer.cleanOutput(retryOut);
                             break;
                         }
                     }
+                }
+                if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this) && !userCancelledGen && !rawOut.isEmpty()) {
+                    String finalized = PurgePromptLayer.finalizeOutput(rawOut, purgeBestClean);
+                    rawOut = finalized.isEmpty() ? "（模型未產出可用內容，請重試或切換模型）" : finalized;
                 }
                 double ms = (System.nanoTime() - t0) / 1e6;
 

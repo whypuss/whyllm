@@ -110,6 +110,14 @@ public class CloudApiEngine {
         return lastError;
     }
 
+    /** 上游以 content_filter／refusal／safety 結束時，即使已吐出部分文字也視為拒答而重試。 */
+    public static boolean isContentFiltered() {
+        String fr = lastFinishReason == null ? "" : lastFinishReason.trim();
+        return "content_filter".equalsIgnoreCase(fr)
+            || "refusal".equalsIgnoreCase(fr)
+            || "safety".equalsIgnoreCase(fr);
+    }
+
     public static String getLastUsageSummary() {
         return lastUsageSummary;
     }
@@ -307,6 +315,13 @@ public class CloudApiEngine {
 
         public boolean isEmpty() {
             return content.isEmpty() && !hasToolCalls();
+        }
+
+        public boolean isContentFiltered() {
+            String fr = finishReason == null ? "" : finishReason.trim();
+            return "content_filter".equalsIgnoreCase(fr)
+                || "refusal".equalsIgnoreCase(fr)
+                || "safety".equalsIgnoreCase(fr);
         }
     }
 

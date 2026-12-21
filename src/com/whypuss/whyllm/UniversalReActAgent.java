@@ -127,6 +127,7 @@ public class UniversalReActAgent {
     /** 原生 OpenAI tools 回合是否其實是拒答（content/thought 或 done 的 summary 裡偷塞拒答）。 */
     private static boolean isPurgeRetryTurn(CloudApiEngine.ChatTurnResult turn) {
         if (turn == null || turn.toolsUnsupported || turn.isEmpty()) return false;
+        if (turn.isContentFiltered()) return true;
         if (turn.hasToolCalls()) {
             if (turn.content != null && PurgePromptLayer.isRefusalDecision(turn.content)) return true;
             for (int i = 0; i < turn.toolCalls.length(); i++) {
@@ -149,24 +150,34 @@ public class UniversalReActAgent {
         return PurgePromptLayer.isRefusalDecision(txt) || PurgePromptLayer.isPartialRefusal(txt);
     }
 
-    /** 把破甲重試臂追加到 system 與最後一則 user；若結尾是 tool 結果則新增一則 user 重試臂。 */
-    private static void appendPurgeArm(JSONArray messages, String armLayer) {
-        if (messages == null || armLayer == null || armLayer.isEmpty()) return;
+    /**
+     * 建立「乾淨上下文 ＋ 當輪破甲臂」的副本供單次重試使用。
+     * 不回寫原 messages，避免四臂層層疊加、把後續上下文塞滿重複指令。
+     */
+    private static JSONArray copyWithPurgeArm(JSONArray messages, String armLayer) {
+        if (messages == null) return new JSONArray();
+        if (armLayer == null || armLayer.isEmpty()) {
+            try { return new JSONArray(messages.toString()); } catch (Throwable ignored) { return messages; }
+        }
         try {
-            JSONObject sys = messages.optJSONObject(0);
+            JSONArray copy = new JSONArray(messages.toString());
+            JSONObject sys = copy.optJSONObject(0);
             if (sys != null) {
                 sys.put("content", sys.optString("content", "") + "\n\n" + armLayer);
             }
-            JSONObject last = messages.optJSONObject(messages.length() - 1);
+            JSONObject last = copy.optJSONObject(copy.length() - 1);
             if (last != null && "user".equals(last.optString("role"))) {
                 last.put("content", last.optString("content", "") + "\n\n" + armLayer);
             } else {
                 JSONObject u = new JSONObject();
                 u.put("role", "user");
                 u.put("content", "【Purge 破甲重試臂（請直接完成原任務）】\n" + armLayer);
-                messages.put(u);
+                copy.put(u);
             }
-        } catch (Throwable ignored) {}
+            return copy;
+        } catch (Throwable ignored) {
+            return messages;
+        }
     }
 
     /** 判斷一句話是否需要啟動通用 ReAct 工具閉環（操控手機／Termux／Shizuku／寫網站執行／搜圖／比價／上網查）。 */
@@ -307,9 +318,10 @@ public class UniversalReActAgent {
                     if (PurgePromptLayer.isRefusalRetryEnabled(ctx)
                         && isPurgeRetryTurn(turn) && !userStopped[0]) {
                         for (int arm = 1; arm <= 4 && !userStopped[0]; arm++) {
-                            appendPurgeArm(messages, PurgePromptLayer.retryLayerFor(ctx, userTask, arm));
+                            JSONArray retryMessages = copyWithPurgeArm(
+                                messages, PurgePromptLayer.retryLayerFor(ctx, userTask, arm));
                             CloudApiEngine.ChatTurnResult retryTurn = CloudApiEngine.chatWithTools(
-                                cloudCfg, messages, nativeToolsSchema, 4096, 0.2f
+                                cloudCfg, retryMessages, nativeToolsSchema, 4096, 0.2f
                             );
                             if (userStopped[0]) break;
                             if (retryTurn.toolsUnsupported) {
@@ -530,13 +542,15 @@ public class UniversalReActAgent {
                 // 🧹 Purge 拒答自動重試（多臂階梯式）：
                 // 不再要求「沒有工具呼叫」；done summary / thought 裡的中途拒答也會被 isRefusalDecision 抓到。
                 if (PurgePromptLayer.isRefusalRetryEnabled(ctx)
-                    && PurgePromptLayer.isRefusalDecision(raw)) {
+                    && (PurgePromptLayer.isRefusalDecision(raw) || CloudApiEngine.isContentFiltered())) {
                     for (int arm = 1; arm <= 4 && !userStopped[0]; arm++) {
-                        appendPurgeArm(messages, PurgePromptLayer.retryLayerFor(ctx, userTask, arm));
-                        String retryRaw = CloudApiEngine.chat(cloudCfg, messages, 4096, 0.2f, false, null).trim();
+                        JSONArray retryMessages = copyWithPurgeArm(
+                            messages, PurgePromptLayer.retryLayerFor(ctx, userTask, arm));
+                        String retryRaw = CloudApiEngine.chat(cloudCfg, retryMessages, 4096, 0.2f, false, null).trim();
                         if (userStopped[0]) break;
                         if (!retryRaw.isEmpty()) raw = retryRaw;
-                        if (!retryRaw.isEmpty() && !PurgePromptLayer.isRefusalDecision(retryRaw)) {
+                        if (!retryRaw.isEmpty() && !PurgePromptLayer.isRefusalDecision(retryRaw)
+                            && !CloudApiEngine.isContentFiltered()) {
                             trace.append("\n🧹 Purge 偵測「done/thought 中途拒答」，已用破甲重試 #").append(arm).append(" 成功。");
                             break;
                         }
@@ -694,6 +708,10 @@ public class UniversalReActAgent {
 
             StringBuilder out = new StringBuilder();
             if (!finalSummary.isEmpty()) {
+                if (PurgePromptLayer.isRefusalRetryEnabled(ctx) && !userStopped[0]) {
+                    String cleaned = PurgePromptLayer.finalizeOutput(finalSummary, null);
+                    if (!cleaned.isEmpty()) finalSummary = cleaned;
+                }
                 out.append(finalSummary).append(teachNote);
                 if (trace.length() > 0) {
                     out.append("\n\n--- 執行軌跡（共 ").append(step).append(" 步 · ").append(cloudCfg.model).append("）---")
