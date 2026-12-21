@@ -3752,6 +3752,8 @@ public class MainActivity extends Activity {
                         && (PurgePromptLayer.isRefusal(rawOut) || PurgePromptLayer.isPartialRefusal(rawOut)
                             || CloudApiEngine.isContentFiltered())) {
                         final String purgeBaseMsgs = msgs.toString();
+                        // 先保留第一次已產出的正文（去掉尾端拒答後），後續重試全部失敗時不能把它覆蓋掉。
+                        purgeBestClean = PurgePromptLayer.pickCleanCandidate(null, rawOut);
                         runOnUiThread(() -> {
                             if (targetSession == activeSession) placeholder[0].setText("🧹 偵測到拒答，破甲重試中…");
                         });
@@ -5669,6 +5671,7 @@ public class MainActivity extends Activity {
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
                     && (PurgePromptLayer.isRefusal(rawOut) || PurgePromptLayer.isPartialRefusal(rawOut))
                     && !userCancelledGen) {
+                    purgeBestClean = PurgePromptLayer.pickCleanCandidate(null, rawOut);
                     runOnUiThread(() -> {
                         if (targetSession == activeSession) placeholder[0].setText("🧹 偵測到拒答，破甲重試中…");
                     });
@@ -5822,6 +5825,7 @@ public class MainActivity extends Activity {
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
                     && (PurgePromptLayer.isRefusal(rawOut) || PurgePromptLayer.isPartialRefusal(rawOut))
                     && !userCancelledGen) {
+                    purgeBestClean = PurgePromptLayer.pickCleanCandidate(null, rawOut);
                     runOnUiThread(() -> {
                         if (targetSession == activeSession) placeholder[0].setText("🧹 偵測到拒答，破甲重試中…");
                     });
@@ -5975,6 +5979,7 @@ public class MainActivity extends Activity {
                 String purgeBestClean = null;
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
                     && (PurgePromptLayer.isRefusal(rawOut) || PurgePromptLayer.isPartialRefusal(rawOut))) {
+                    purgeBestClean = PurgePromptLayer.pickCleanCandidate(null, rawOut);
                     runOnUiThread(() -> {
                         if (targetSession == activeSession) placeholder[0].setText("🧹 偵測到拒答，破甲重試中…");
                     });

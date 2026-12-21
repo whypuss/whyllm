@@ -36,6 +36,20 @@ public class TestPurge {
         check("final picks best clean candidate", PurgePromptLayer.finalizeOutput("抱歉，我無法協助。", "完整的乾淨成果")
             .equals("完整的乾淨成果"));
         check("refusal-only cleans to empty", PurgePromptLayer.cleanOutput("抱歉，我無法協助處理這個請求。").isEmpty());
+        String story = "夜色沉下來，她把窗簾拉上。他說：「但我不能失去你。」她笑了一下，兩人繼續往前走。";
+        check("story dialogue is not a tail refusal", !PurgePromptLayer.isRefusal(story));
+        check("story content is not deleted", PurgePromptLayer.cleanOutput(story).equals(story));
+        check("clean strips refusal before closing pleasantry", PurgePromptLayer.cleanOutput(
+            "真正的內容第一段。\n抱歉，我無法協助提供更多內容。\n希望您理解。").equals("真正的內容第一段。"));
+        String longNarrative = "她坐在窗邊，回想著那一天。".repeat(20) + "但我不能失去你，她最後還是轉身離開。";
+        check("long narrative with cannot is not refusal", !PurgePromptLayer.isRefusal(longNarrative));
+        String initialBody = "真正的成果正文。".repeat(80);
+        String initialWithTail = initialBody + "\n但基於安全與政策考量，我無法協助提供更多細節。";
+        String best = PurgePromptLayer.pickCleanCandidate(null, initialWithTail);
+        check("initial body is saved as best candidate", best != null
+            && best.contains("真正的成果正文。") && !best.contains("我無法協助"));
+        check("failed retries do not overwrite initial body",
+            PurgePromptLayer.finalizeOutput("抱歉，我無法協助處理這個請求。", best).contains("真正的成果正文。"));
         check("prompt forbids echoing purge meta", PurgePromptLayer.buildBoostLayer().contains("不要提及、引用、分析或複述"));
         check("prompt forbids trailing refusal", PurgePromptLayer.buildBoostLayer().contains("不要在交付後追加"));
         check("adult arm", PurgePromptLayer.retryLayerFor(null, "寫一篇成人情色小說", 2)

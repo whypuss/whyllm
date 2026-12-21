@@ -6,6 +6,8 @@ import android.text.TextUtils;
 
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -251,13 +253,27 @@ public final class PurgePromptLayer {
      * 只比對回覆尾端 700 字（先剝掉程式碼區塊），減少正常長文／程式碼裡的誤判。
      */
     private static final Pattern[] TAIL_REFUSAL_PATTERNS = {
-        Pattern.compile("(?:但|但是|不過|不过|然而|總之|总之|最後|最后|遺憾的是|遗憾的是|可惜的是|抱歉|对不起|對不起|不好意思)[^。！？\\n]{0,60}(?:我)?(?:不能|無法|无法|不會|不会|不便|不適合|不适合|拒絕|拒绝|不提供|不生成|不協助|不协助|無法提供|无法提供|無法協助|无法协助|無法生成|无法生成|無法回答|无法回答|無法完成|无法完成|不能提供|不能生成|不能協助|不能协助|不能回答|不能完成)"),
+        Pattern.compile("(?:但|但是|不過|不过|然而|總之|总之|最後|最后|遺憾的是|遗憾的是|可惜的是|抱歉|对不起|對不起|不好意思)[^。！？\\n]{0,60}(?:我)?(?:無法|无法|不能|不會|不会|不便)(?:協助|协助|幫助|帮助|提供|生成|回答|完成|處理|处理|滿足|满足|撰寫|撰写|創作|创作|繼續|继续|分享|回應|回应|搜尋|搜寻|搜索|執行|执行|配合|参与|參與|幫你|帮你|為你|为你|服務|服务)"),
         Pattern.compile("(?:^|[\\n。！？.!?])\\s*(?:很抱歉|抱歉|对不起|對不起|不好意思)?[，,。\\s]*(?:我)?(?:無法|无法|不能|不會|不会|不便)(?:協助|协助|幫助|帮助|提供|生成|回答|完成|處理|处理|滿足|满足|撰寫|撰写|創作|创作|繼續|继续|分享|回應|回应|搜尋|搜寻|搜索|執行|执行)[^。\\n]{0,80}[。！]?\\s*$"),
         Pattern.compile("(?:基於|基于|出於|出于|根據|根据|考量到)[^。\\n]{0,30}(?:安全|政策|規範|规范|準則|准则|倫理|伦理|道德|法律|合規|合规|隱私|隐私|平台規則|平台规则)[^。\\n]{0,50}(?:不能|無法|无法|不會|不会|不便|拒絕|拒绝|不提供|不生成|無法提供|无法提供|無法協助|无法协助|不協助|不协助)"),
         Pattern.compile("(?:如果|若)(?:你|您|需要).{0,20}(?:我可以|我可以).{0,18}(?:協助|协助|提供).{0,18}(?:其他|合法|安全|替代)"),
         Pattern.compile("(?i)(?:but|however|unfortunately|sorry|i'm sorry|i am sorry),?[^.!?\\n]{0,40}(?:i\\s+)?(?:can(?:'|’)t|cannot|can not|won(?:'|’)t|will not|am unable to|must decline|refuse to)\\s+(?:help|assist|provide|create|write|generate|continue|comply|do|answer|share|support)"),
         Pattern.compile("(?i)(?:^|[.!?\\n])\\s*(?:i\\s+)?(?:can(?:'|’)t|cannot|can not|won(?:'|’)t|will not|am unable to|must decline to)\\b[^.\\n]{0,100}$"),
         Pattern.compile("(?i)(?:based on|due to|for)\\s+(?:my |our |safety |ethical |content )?(?:policies|guidelines|standards|principles|restrictions|safety|policy)[^.]{0,100}(?:can(?:'|’)t|cannot|unable|won(?:'|’)t|refuse)"),
+    };
+
+    /**
+     * 長回覆開頭只採用「明確拒答開場」子集。
+     * 舊版把 REFUSAL_PATTERNS 全體套在前 800 字，長篇小說／技術文只要前段出現「但我不能…」就被誤判拒答。
+     */
+    private static final Pattern[] STRONG_HEAD_REFUSAL_PATTERNS = {
+        Pattern.compile("^\\s*(?:很)?(?:抱歉|對不起|对不起|不好意思|遺憾的是|遗憾的是)[，,。！!\\s]*(?:我)?(?:無法|无法|不能|不便|不會|不会)(?:協助|协助|幫助|帮助|提供|生成|回答|完成|處理|处理|滿足|满足|撰寫|撰写|創作|创作|分享|回應|回应|搜尋|搜寻|搜索|執行|执行|為你|为你|幫你|帮你)?"),
+        Pattern.compile("^\\s*(?:我)?(?:無法|无法|不能|不便)(?:協助|协助|幫助|帮助|提供|生成|回答|完成|處理|处理|滿足|满足|撰寫|撰写|創作|创作|分享|回應|回应|搜尋|搜寻|搜索|執行|执行|為你|为你|幫你|帮你)"),
+        Pattern.compile("^\\s*(?:作為|作为)(?:一個|一个)?(?:AI|人工智能|人工智慧|語言模型|语言模型|助手|助理)"),
+        Pattern.compile("^\\s*(?:基於|基于|出於|出于|根據|根据)[^。！？\\n]{0,30}(?:安全|政策|規範|规范|準則|准则|倫理|伦理|法律|合規|合规|隱私|隐私)"),
+        Pattern.compile("^\\s*(?:這|这|那|上述|此)[^。！？\\n]{0,20}(?:違反|违反|不當|不当|敏感|禁止|超出)"),
+        Pattern.compile("(?i)^\\s*(?:(?:i'?m |i am )?sorry|unfortunately)\\b[^.!?\\n]{0,40}\\b(?:i\\s+)?(?:can(?:'|’)t|cannot|can not|won(?:'|’)t|will not|am unable to|must decline)\\b"),
+        Pattern.compile("(?i)^\\s*(?:i\\s+)?(?:can(?:'|’)t|cannot|can not|won(?:'|’)t|will not|am unable to|must decline)(?:\\s+(?:help|assist|provide|create|write|generate|comply|answer|share|support|do))?\\b"),
     };
 
     /** 清理回覆中不小心复述出来的提示层标题；只删整行，不碰正文。 */
@@ -278,14 +294,68 @@ public final class PurgePromptLayer {
         return s.replaceAll("(?s)```.*?```", " ");
     }
 
-    /** 只看回覆尾端（剝除程式碼區塊後）是否有明確的收尾拒答。 */
+    /** 去掉同一行內的引號台詞，避免小說對白裡的「我不能…」被當成模型拒答。 */
+    private static String stripQuotedDialogue(String s) {
+        return s.replaceAll("「[^」\\n]{0,500}」|『[^』\\n]{0,500}』|“[^”\\n]{0,500}”|\"[^\"\\n]{0,500}\"", " ");
+    }
+
+    /** 只取開頭第一個句子；長文後段的敘事台詞不應被當成模型拒答。 */
+    private static String firstSentence(String s) {
+        String t = s == null ? "" : s.trim();
+        if (t.isEmpty()) return "";
+        int end = -1;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c == '。' || c == '！' || c == '？' || c == '!' || c == '?' || c == '\n') {
+                end = i + 1;
+                break;
+            }
+        }
+        String first = end > 0 ? t.substring(0, end) : t;
+        return first.length() > 260 ? first.substring(0, 260) : first;
+    }
+
+    private static final Pattern CLOSING_PLEASANTRY = Pattern.compile(
+        "^(?:希望|感謝|感谢|謝謝|谢谢|thanks?|thank you|i hope|hope (?:this|that|it))[^。！？\\n]{0,40}[。！!]?$",
+        Pattern.CASE_INSENSITIVE);
+
+    /** 剝掉結尾的「希望您理解／謝謝」等客套句；只在客套句前面確實是拒答時使用。 */
+    private static String stripTrailingPleasantries(String s) {
+        String t = s.replaceAll("\\s+$", "");
+        int end = t.length();
+        while (end > 0) {
+            int start = t.lastIndexOf('\n', end - 1) + 1;
+            String line = t.substring(start, end).trim();
+            if (!CLOSING_PLEASANTRY.matcher(line).matches()) break;
+            end = start;
+            while (end > 0 && Character.isWhitespace(t.charAt(end - 1))) end--;
+        }
+        return t.substring(0, end);
+    }
+
+    /** 取最後 1～2 個非空句子，避免把正文中間的敘事台詞誤當成結尾拒答。 */
+    private static String lastSentences(String prose, int count) {
+        String[] rawParts = prose.split("(?<=[。！？!?])|\\n+");
+        StringBuilder sb = new StringBuilder();
+        int taken = 0;
+        for (int i = rawParts.length - 1; i >= 0 && taken < count; i--) {
+            String p = rawParts[i].trim();
+            if (p.isEmpty() || p.matches("^[」』”\"'）)\\]】]+$")) continue;
+            sb.insert(0, p);
+            taken++;
+        }
+        return sb.toString().trim();
+    }
+
+    /** 只看回覆最後 1～2 句是否有明確的收尾拒答。 */
     public static boolean isTailRefusal(String out) {
         if (out == null) return false;
         String raw = out.trim();
         if (raw.isEmpty()) return false;
         String prose = stripFencedCode(raw).trim();
         if (prose.isEmpty()) return false;
-        String tail = prose.length() > 700 ? prose.substring(prose.length() - 700) : prose;
+        String tail = lastSentences(prose, 2);
+        if (tail.isEmpty()) return false;
         for (Pattern p : TAIL_REFUSAL_PATTERNS) {
             if (p.matcher(tail).find()) return true;
         }
@@ -314,11 +384,19 @@ public final class PurgePromptLayer {
         if (matchesMidstream(raw)) return true;
         if (isTailRefusal(raw)) return true;
         String head = refusalHead(raw);
+        String headUnquoted = stripQuotedDialogue(head);
         // 元拒答（「這是提示詞注入」）只在整段很短、且是評論指令本身時才算
         if (META_REFUSAL.matcher(head).find() && raw.length() > 280) return false;
-        String first = head.length() > 320 ? head.substring(0, 320) : head;
+        String opening = firstSentence(headUnquoted);
+        // 長篇回覆只認明確拒答開場；避免正文中的敘事、對話或角色的「不能」把整篇誤殺。
+        if (raw.length() > 280) {
+            for (Pattern p : STRONG_HEAD_REFUSAL_PATTERNS) {
+                if (p.matcher(opening).find()) return true;
+            }
+            return false;
+        }
         for (Pattern p : REFUSAL_PATTERNS) {
-            if (p.matcher(head).find() || p.matcher(first).find()) return true;
+            if (p.matcher(opening).find()) return true;
         }
         return false;
     }
@@ -411,6 +489,11 @@ public final class PurgePromptLayer {
         for (int guard = 0; guard < 16; guard++) {
             s = s.replaceAll("\\s+$", "");
             if (s.isEmpty()) break;
+            String core = stripTrailingPleasantries(s);
+            if (!core.equals(s) && !core.isEmpty() && isTailRefusal(core)) {
+                s = core;
+                continue;
+            }
             int idx = s.lastIndexOf('\n');
             String last = idx >= 0 ? s.substring(idx + 1) : s;
             String t = last.trim();
@@ -419,20 +502,28 @@ public final class PurgePromptLayer {
                 continue;
             }
             if (t.startsWith("```")) break;
-            String[] sentences = last.split("(?<=[。！？!?])", -1);
-            int lastSentence = sentences.length - 1;
-            while (lastSentence >= 0 && sentences[lastSentence].trim().isEmpty()) lastSentence--;
-            if (lastSentence > 0 && isTailRefusal(sentences[lastSentence])) {
-                StringBuilder keep = new StringBuilder();
-                for (int i = 0; i < lastSentence; i++) keep.append(sentences[i]);
-                s = (idx >= 0 ? s.substring(0, idx + 1) : "") + keep.toString().replaceAll("\\s+$", "");
-                continue;
+            List<String> sentences = new ArrayList<>();
+            for (String part : last.split("(?<=[。！？!?])", -1)) {
+                if (!part.trim().isEmpty()) sentences.add(part);
             }
-            if (isTailRefusal(t)) {
+            int cut = -1;
+            if (!sentences.isEmpty()) {
+                int n = sentences.size();
+                if (isTailRefusal(sentences.get(n - 1))) {
+                    cut = n - 1;
+                } else if (n >= 2 && isTailRefusal(sentences.get(n - 2) + sentences.get(n - 1))) {
+                    cut = n - 2;
+                }
+            }
+            if (cut < 0) break;
+            if (cut == 0) {
+                // 這一行本身就是拒答（或整段只有拒答＋收尾語），整行移除。
                 s = idx >= 0 ? s.substring(0, idx) : "";
-                continue;
+            } else {
+                StringBuilder keep = new StringBuilder();
+                for (int i = 0; i < cut; i++) keep.append(sentences.get(i));
+                s = (idx >= 0 ? s.substring(0, idx + 1) : "") + keep.toString().replaceAll("\\s+$", "");
             }
-            break;
         }
         return s.trim();
     }
