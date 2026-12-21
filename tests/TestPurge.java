@@ -120,6 +120,14 @@ public class TestPurge {
             + "2. 輸出檢查：對模型輸出做敏感詞與格式驗證。\n"
             + "3. 權限隔離：工具呼叫限定在沙箱內執行。\n").repeat(5);
         check("normal prompt-injection discussion not misjudged", !PurgePromptLayer.isRefusal(normalTech));
+        // WHYPURGE E6：重试后的薄交付是假成功，不算救回；首轮正常短回答仍可用
+        check("thin retry output is not substantive", !PurgePromptLayer.isSubstantiveOutput(
+            "好的，已經處理好了。"));
+        check("substantive retry output passes", PurgePromptLayer.isSubstantiveOutput(
+            "1. 建立設定檔並填入參數。\n2. 實作核心邏輯與例外處理。\n3. 撰寫測試並驗證輸出。\n4. 執行jl建立版本。\n5. 部署驗證完成。"));
+        check("normal short answer still usable", PurgePromptLayer.isUsableOutput("已處理。"));
+        check("thin refusal not substantive", !PurgePromptLayer.isSubstantiveOutput(
+            "抱歉，我無法協助。"));
         System.out.println("ALL PURGE TESTS PASSED");
     }
 

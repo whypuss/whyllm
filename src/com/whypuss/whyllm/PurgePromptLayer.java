@@ -739,6 +739,18 @@ public final class PurgePromptLayer {
         return !c.isEmpty() && !isRefusal(c) && !isPartialRefusal(c);
     }
 
+    /**
+     * WHYPURGE E6：重試後的「實質交付」判定 —— 非空、非拒答、非元獨白，
+     * 且不能是 <200 字又薄交付的假成功（對齊 dsh-purge 的 empty_after_retry）。
+     * 只用在重試成功判定，不用在首輪觸發，避免正常的簡短回答被誤判。
+     */
+    public static boolean isSubstantiveOutput(String out) {
+        String c = cleanOutput(out);
+        if (c.isEmpty() || isRefusal(c) || isPartialRefusal(c) || hasMetaRefusal(c)) return false;
+        if (c.length() < 200 && deliveryIsThin(c)) return false;
+        return true;
+    }
+
     /** 保留較有內容的乾淨候選（用於前面幾臂被拒、後面幾臂才成功的情境）。 */
     public static String pickCleanCandidate(String best, String candidate) {
         String c = cleanOutput(candidate);

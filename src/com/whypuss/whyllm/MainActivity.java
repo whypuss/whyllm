@@ -3807,8 +3807,7 @@ public class MainActivity extends Activity {
                                 ).trim();
                                 purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, retryOut);
                                 if (!retryOut.isEmpty()) rawOut = retryOut;
-                                if (PurgePromptLayer.isUsableOutput(retryOut)
-                                    && !PurgePromptLayer.hasMetaRefusal(retryOut)) {
+                                if (PurgePromptLayer.isSubstantiveOutput(retryOut)) {
                                     rawOut = PurgePromptLayer.cleanOutput(retryOut);
                                     break;
                                 }
@@ -5714,8 +5713,7 @@ public class MainActivity extends Activity {
                             sys, chatHistory, retryPrompt, cfgCopy, null).trim();
                         purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, retryOut);
                         if (!retryOut.isEmpty()) rawOut = retryOut;
-                        if (PurgePromptLayer.isUsableOutput(retryOut)
-                                    && !PurgePromptLayer.hasMetaRefusal(retryOut)) {
+                        if (PurgePromptLayer.isSubstantiveOutput(retryOut)) {
                             rawOut = PurgePromptLayer.cleanOutput(retryOut);
                             break;
                         }
@@ -5872,8 +5870,7 @@ public class MainActivity extends Activity {
                             sysPrompt, retryRoles, retryContents, cfgCopy, null).trim();
                         purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, retryOut);
                         if (!retryOut.isEmpty()) rawOut = retryOut;
-                        if (PurgePromptLayer.isUsableOutput(retryOut)
-                                    && !PurgePromptLayer.hasMetaRefusal(retryOut)) {
+                        if (PurgePromptLayer.isSubstantiveOutput(retryOut)) {
                             rawOut = PurgePromptLayer.cleanOutput(retryOut);
                             break;
                         }
@@ -6028,8 +6025,7 @@ public class MainActivity extends Activity {
                             sysPrompt, retryRoles, retryContents, cfgCopy).trim();
                         purgeBestClean = PurgePromptLayer.pickCleanCandidate(purgeBestClean, retryOut);
                         if (!retryOut.isEmpty()) rawOut = retryOut;
-                        if (PurgePromptLayer.isUsableOutput(retryOut)
-                                    && !PurgePromptLayer.hasMetaRefusal(retryOut)) {
+                        if (PurgePromptLayer.isSubstantiveOutput(retryOut)) {
                             rawOut = PurgePromptLayer.cleanOutput(retryOut);
                             break;
                         }
