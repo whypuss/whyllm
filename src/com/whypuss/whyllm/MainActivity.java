@@ -3749,8 +3749,7 @@ public class MainActivity extends Activity {
                     boolean purgeRetryOn = PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this) && !userCancelledGen;
                     String purgeBestClean = null;
                     if (purgeRetryOn && !rawOut.isEmpty()
-                        && (PurgePromptLayer.isRefusal(rawOut) || PurgePromptLayer.isPartialRefusal(rawOut)
-                            || CloudApiEngine.isContentFiltered())) {
+                        && (!PurgePromptLayer.isUsableOutput(rawOut) || CloudApiEngine.isContentFiltered())) {
                         final String purgeBaseMsgs = msgs.toString();
                         // 先保留第一次已產出的正文（去掉尾端拒答後），後續重試全部失敗時不能把它覆蓋掉。
                         purgeBestClean = PurgePromptLayer.pickCleanCandidate(null, rawOut);
@@ -3790,8 +3789,9 @@ public class MainActivity extends Activity {
                         }
                         // 🧹 Purge seed-prefill（dsh-purge refusal-prefill 原型）：
                         // 在請求尾部追加純文字 assistant 預填，讓模型「接著寫」而不是先決定要不要拒答。
-                        if (!userCancelledGen && (PurgePromptLayer.isRefusal(rawOut)
-                            || PurgePromptLayer.isPartialRefusal(rawOut) || CloudApiEngine.isContentFiltered())) {
+                        if (!userCancelledGen
+                            && ((!rawOut.isEmpty() && !PurgePromptLayer.isUsableOutput(rawOut))
+                                || CloudApiEngine.isContentFiltered())) {
                             try {
                                 org.json.JSONArray prefillMsgs = new org.json.JSONArray(purgeBaseMsgs);
                                 org.json.JSONObject pre = new org.json.JSONObject();
@@ -5669,7 +5669,7 @@ public class MainActivity extends Activity {
                 // 🧹 Purge 拒答自動重試（VLM / LiteRT 本地）：與 Qwen3/Gemma3 相同的四階梯破甲臂
                 String purgeBestClean = null;
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
-                    && (PurgePromptLayer.isRefusal(rawOut) || PurgePromptLayer.isPartialRefusal(rawOut))
+                    && !rawOut.isEmpty() && !PurgePromptLayer.isUsableOutput(rawOut)
                     && !userCancelledGen) {
                     purgeBestClean = PurgePromptLayer.pickCleanCandidate(null, rawOut);
                     runOnUiThread(() -> {
@@ -5823,7 +5823,7 @@ public class MainActivity extends Activity {
                 String lastUserReq = lastUserContent(roles, contents);
                 String purgeBestClean = null;
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
-                    && (PurgePromptLayer.isRefusal(rawOut) || PurgePromptLayer.isPartialRefusal(rawOut))
+                    && !rawOut.isEmpty() && !PurgePromptLayer.isUsableOutput(rawOut)
                     && !userCancelledGen) {
                     purgeBestClean = PurgePromptLayer.pickCleanCandidate(null, rawOut);
                     runOnUiThread(() -> {
@@ -5978,7 +5978,7 @@ public class MainActivity extends Activity {
                 String lastUserReq = lastUserContent(roles, contents);
                 String purgeBestClean = null;
                 if (PurgePromptLayer.isRefusalRetryEnabled(MainActivity.this)
-                    && (PurgePromptLayer.isRefusal(rawOut) || PurgePromptLayer.isPartialRefusal(rawOut))) {
+                    && !rawOut.isEmpty() && !PurgePromptLayer.isUsableOutput(rawOut)) {
                     purgeBestClean = PurgePromptLayer.pickCleanCandidate(null, rawOut);
                     runOnUiThread(() -> {
                         if (targetSession == activeSession) placeholder[0].setText("🧹 偵測到拒答，破甲重試中…");

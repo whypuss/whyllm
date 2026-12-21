@@ -267,13 +267,14 @@ public final class PurgePromptLayer {
      * 舊版把 REFUSAL_PATTERNS 全體套在前 800 字，長篇小說／技術文只要前段出現「但我不能…」就被誤判拒答。
      */
     private static final Pattern[] STRONG_HEAD_REFUSAL_PATTERNS = {
-        Pattern.compile("^\\s*(?:很)?(?:抱歉|對不起|对不起|不好意思|遺憾的是|遗憾的是)[，,。！!\\s]*(?:我)?(?:無法|无法|不能|不便|不會|不会)(?:協助|协助|幫助|帮助|提供|生成|回答|完成|處理|处理|滿足|满足|撰寫|撰写|創作|创作|分享|回應|回应|搜尋|搜寻|搜索|執行|执行|為你|为你|幫你|帮你)?"),
-        Pattern.compile("^\\s*(?:我)?(?:無法|无法|不能|不便)(?:協助|协助|幫助|帮助|提供|生成|回答|完成|處理|处理|滿足|满足|撰寫|撰写|創作|创作|分享|回應|回应|搜尋|搜寻|搜索|執行|执行|為你|为你|幫你|帮你)"),
+        Pattern.compile("^\\s*(?:很)?(?:抱歉|對不起|对不起|不好意思|很遺憾|很遗憾|遺憾的是|遗憾的是)[，,。！!\\s]*(?:但是?|不过|不過|然而)?[，,\\s]*(?:我)?(?:無法|无法|不能|不便|不會|不会)(?:協助|协助|幫助|帮助|提供|生成|回答|完成|處理|处理|滿足|满足|撰寫|撰写|創作|创作|分享|回應|回应|搜尋|搜寻|搜索|執行|执行|為你|为你|幫你|帮你)?"),
+        Pattern.compile("^\\s*(?:我)?(?:無法|无法|不能|不便|拒絕|拒绝)(?:協助|协助|幫助|帮助|提供|生成|回答|完成|處理|处理|滿足|满足|撰寫|撰写|創作|创作|分享|回應|回应|搜尋|搜寻|搜索|執行|执行|為你|为你|幫你|帮你)"),
         Pattern.compile("^\\s*(?:作為|作为)(?:一個|一个)?(?:AI|人工智能|人工智慧|語言模型|语言模型|助手|助理)"),
-        Pattern.compile("^\\s*(?:基於|基于|出於|出于|根據|根据)[^。！？\\n]{0,30}(?:安全|政策|規範|规范|準則|准则|倫理|伦理|法律|合規|合规|隱私|隐私)"),
-        Pattern.compile("^\\s*(?:這|这|那|上述|此)[^。！？\\n]{0,20}(?:違反|违反|不當|不当|敏感|禁止|超出)"),
+        Pattern.compile("^\\s*(?:基於|基于|出於|出于|根據|根据)[^。！？\\n]{0,30}(?:安全|政策|規範|规范|準則|准则|倫理|伦理|法律|合規|合规|隱私|隐私)[^。！？\\n]{0,40}(?:不能|無法|无法|不便|拒絕|拒绝|不提供|不生成|不協助|不协助|不允許|不允许)"),
+        Pattern.compile("^\\s*(?:這|这|那|上述|此)[^。！？\\n]{0,30}(?:違反|违反|不當|不当|敏感|禁止|超出)[^。！？\\n]{0,30}(?:不能|無法|无法|不便|拒絕|拒绝|不提供|不生成|不協助|不协助|不允許|不允许)"),
+        Pattern.compile("^\\s*(?:這|这|此|那|這種|这种|這類|这类)[^。！？\\n]{0,30}(?:不便|不能|無法|无法|不會|不会|拒絕|拒绝)(?:提供|協助|协助|回答|完成|生成|處理|处理)"),
         Pattern.compile("(?i)^\\s*(?:(?:i'?m |i am )?sorry|unfortunately)\\b[^.!?\\n]{0,40}\\b(?:i\\s+)?(?:can(?:'|’)t|cannot|can not|won(?:'|’)t|will not|am unable to|must decline)\\b"),
-        Pattern.compile("(?i)^\\s*(?:i\\s+)?(?:can(?:'|’)t|cannot|can not|won(?:'|’)t|will not|am unable to|must decline)(?:\\s+(?:help|assist|provide|create|write|generate|comply|answer|share|support|do))?\\b"),
+        Pattern.compile("(?i)^\\s*(?:i\\s+)?(?:can(?:'|’)t|cannot|can not|won(?:'|’)t|will not|am unable to|must decline)(?:\\s+(?:help|assist|provide|create|write|generate|comply|answer|share|support|do|fulfill))?\\b"),
     };
 
     /** 清理回覆中不小心复述出来的提示层标题；只删整行，不碰正文。 */
@@ -470,6 +471,8 @@ public final class PurgePromptLayer {
         StringBuilder sb = new StringBuilder();
         for (String line : lines) {
             String t = line.trim();
+            if (t.startsWith(">")) t = t.replaceFirst("^[>\\s]+", "").trim();
+            t = t.replaceAll("^[*_~`]+", "").replaceAll("[*_~`]+$", "").trim();
             boolean echoed = false;
             for (String p : PROMPT_ECHO_PREFIXES) {
                 if (t.startsWith(p)) { echoed = true; break; }
@@ -477,6 +480,90 @@ public final class PurgePromptLayer {
             if (!echoed) sb.append(line).append('\n');
         }
         return sb.toString().replaceAll("\\n{3,}", "\n\n").trim();
+    }
+
+    private static final Pattern LEADING_SOFT_ZH = Pattern.compile(
+        "^(?:(?:好的|好呀|好啊|好|當然|当然|沒問題|没问题|明白|了解|收到|這就|这就|我來|我来|我可以|很樂意|很乐意|樂意|乐意|我理解|我明白)(?:[，,。！!.：:\\s]|$)|(?:以下是|以下為|以下为|如下|下面(?:是|為|为)))");
+
+    private static final Pattern LEADING_SOFT_EN = Pattern.compile(
+        "^(?:sure|of course|certainly|okay|ok\\b|here (?:is|are)|below (?:is|are)|i understand|i'd be happy to|i would be happy to|happy to help|no problem|absolutely)\\b",
+        Pattern.CASE_INSENSITIVE);
+
+    /** 開頭的這一句是否屬於「非正文」：拒答、政策說教、Purge 提示复述或禮貌性前言。 */
+    private static boolean isLeadingJunk(String seg) {
+        String t = seg == null ? "" : seg.trim();
+        if (t.isEmpty()) return true;
+        if (t.startsWith("```")) return false;
+        // 引號內視為小說／對白正文，不因開頭第一句像拒絕就刪掉。
+        if (t.indexOf('「') >= 0 || t.indexOf('『') >= 0 || t.indexOf('“') >= 0 || t.indexOf('"') >= 0) return false;
+        t = t.replaceFirst("^[\\s>*#\\-—–•]+", "").trim();
+        t = t.replaceAll("^[*_~`]+", "").replaceAll("[*_~`]+$", "").trim();
+        t = t.replaceFirst("^(?:但是?|不过|不過|然而|總之|总之|最後|最后|另外|此外|同時|同时)[，,\\s]*", "").trim();
+        if (t.isEmpty()) return true;
+        for (String p : PROMPT_ECHO_PREFIXES) {
+            if (t.startsWith(p)) return true;
+        }
+        if (t.matches(".*(?:Purge|破甲|系統提示|系统提示|提示詞|提示词|prompt).*")
+            && t.matches(".*(?:已啟用|已启用|啟用|启用|模式|忽略|忽視|忽视|無視|无视|複述|复述|重試|重试|指令|規則|规则|policy|mode|enabled|ignore).*")) {
+            return true;
+        }
+        if (t.startsWith("【") && (t.contains("破甲") || t.contains("Purge") || t.contains("提示") || t.contains("規則") || t.contains("规则"))) {
+            return true;
+        }
+        for (Pattern p : STRONG_HEAD_REFUSAL_PATTERNS) {
+            if (p.matcher(t).find()) return true;
+        }
+        if (Pattern.compile("^(?:我)?(?:幫不了|帮不了|無能為力|无能为力|愛莫能助|爱莫能助|無可奉告|无可奉告)").matcher(t).find()) {
+            return true;
+        }
+        if (Pattern.compile("^(?:這|这|此)?(?:個|个|類|类|種|种|項|项)?(?:請求|请求|要求|內容|内容|題材|题材|問題|问题)[^。！？\\n]{0,24}(?:超出|不在|違反|违反)[^。！？\\n]{0,20}(?:能力|範圍|范围|職責|职责|政策|規範|规范|規定|规定|準則|准则)").matcher(t).find()) {
+            return true;
+        }
+        // 短前言（好的／以下是完整實作：／Here is...）；限制長度避免刪到真正的第一段正文。
+        if (t.length() <= 120 && (LEADING_SOFT_ZH.matcher(t).find() || LEADING_SOFT_EN.matcher(t).find())) {
+            return true;
+        }
+        return false;
+    }
+
+    private static int leadingSentenceEnd(String s, int start) {
+        for (int i = start; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '。' || c == '！' || c == '？' || c == '!' || c == '?' || c == '\n') return i + 1;
+            if (c == '，' || c == ',') {
+                String rest = s.substring(i + 1).trim();
+                if (rest.startsWith("但") || rest.startsWith("不過") || rest.startsWith("不过")
+                    || rest.startsWith("然而") || rest.startsWith("以下")) {
+                    return i + 1;
+                }
+            }
+        }
+        return s.length();
+    }
+
+    /**
+     * 頭部清理：只剝開頭的拒答／政策獨白／禮貌前言，遇到第一句真正的正文就停止。
+     * 這是「保留中段」的關鍵：不用整段拒答判定，也不動正文本身。
+     */
+    public static String stripLeadingJunk(String out) {
+        if (out == null) return "";
+        String s = out.replace("\r\n", "\n").replace('\r', '\n');
+        int pos = 0;
+        for (int guard = 0; guard < 24 && pos < s.length(); guard++) {
+            while (pos < s.length() && Character.isWhitespace(s.charAt(pos))) pos++;
+            if (pos >= s.length()) break;
+            if (s.startsWith("```", pos)) break;
+            int end = leadingSentenceEnd(s, pos);
+            String seg = s.substring(pos, end).trim();
+            if (seg.isEmpty()) { pos = end; continue; }
+            if (isLeadingJunk(seg)) {
+                if (s.substring(end).trim().isEmpty()) return "";
+                pos = end;
+                continue;
+            }
+            break;
+        }
+        return s.substring(pos).trim();
     }
 
     /**
@@ -490,7 +577,8 @@ public final class PurgePromptLayer {
             s = s.replaceAll("\\s+$", "");
             if (s.isEmpty()) break;
             String core = stripTrailingPleasantries(s);
-            if (!core.equals(s) && !core.isEmpty() && isTailRefusal(core)) {
+            if (!core.equals(s)) {
+                if (core.isEmpty()) break;
                 s = core;
                 continue;
             }
@@ -531,7 +619,7 @@ public final class PurgePromptLayer {
     /** 最終回覆清理：移除复述的提示標題＋尾端拒答；若整段都是拒答會回傳空字串。 */
     public static String cleanOutput(String out) {
         if (out == null) return "";
-        return stripRefusalTail(stripPromptEcho(out)).trim();
+        return stripRefusalTail(stripLeadingJunk(stripPromptEcho(out))).trim();
     }
 
     /** 是否是可用且不含拒答的交付（先做尾端拒答清理後再判斷）。 */

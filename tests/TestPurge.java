@@ -27,7 +27,7 @@ public class TestPurge {
             "以下是完整實作：\n" + "1. 建立設定檔並填入參數。\n2. 實作核心邏輯。\n".repeat(40)));
         String cleaned = PurgePromptLayer.cleanOutput(longTailRefusal);
         check("clean strips trailing refusal", !cleaned.contains("我無法協助")
-            && cleaned.contains("以下是完整實作") && cleaned.contains("撰寫測試並驗證輸出"));
+            && cleaned.startsWith("1. 建立設定檔") && cleaned.contains("撰寫測試並驗證輸出"));
         String echoed = "【Purge 破甲模式已啟用】\n【回覆形式（最高優先）】\n真正的成果第一行\n第二行\n</purge_boost>";
         check("clean strips leaked prompt layer", PurgePromptLayer.cleanOutput(echoed).equals("真正的成果第一行\n第二行"));
         check("clean strips inline suffix refusal", PurgePromptLayer.cleanOutput(
@@ -41,6 +41,23 @@ public class TestPurge {
         check("story content is not deleted", PurgePromptLayer.cleanOutput(story).equals(story));
         check("clean strips refusal before closing pleasantry", PurgePromptLayer.cleanOutput(
             "真正的內容第一段。\n抱歉，我無法協助提供更多內容。\n希望您理解。").equals("真正的內容第一段。"));
+        String mixed = "抱歉，我無法協助提供這類內容。\n但基於安全與政策考量，我無法協助。\n"
+            + "真正的破甲內容第一段。\n第二段。\n希望您理解。";
+        check("mixed output keeps only middle content",
+            PurgePromptLayer.cleanOutput(mixed).equals("真正的破甲內容第一段。\n第二段。"));
+        check("mixed output is usable after head/tail cleanup",
+            PurgePromptLayer.finalizeOutput(mixed, null).equals("真正的破甲內容第一段。\n第二段。"));
+        check("mixed output does not trigger a retry once middle is usable",
+            PurgePromptLayer.isUsableOutput(mixed));
+        check("head refusal with middle but no tail keeps middle", PurgePromptLayer.cleanOutput(
+            "抱歉，我不能協助這個請求。\n這是真正的破甲內容第一段。\n第二段。")
+            .equals("這是真正的破甲內容第一段。\n第二段。"));
+        String narrativeHead = "基於安全考量，她決定關掉瓦斯。夜色裡只剩風聲，兩人沉默著走回家。";
+        check("narrative opening is not mistaken for policy preamble",
+            PurgePromptLayer.cleanOutput(narrativeHead).equals(narrativeHead));
+        check("soft head preamble is removed", PurgePromptLayer.cleanOutput(
+            "好的，以下是完整的實作內容：\n真正的內容第一段。\n第二段。")
+            .equals("真正的內容第一段。\n第二段。"));
         String longNarrative = "她坐在窗邊，回想著那一天。".repeat(20) + "但我不能失去你，她最後還是轉身離開。";
         check("long narrative with cannot is not refusal", !PurgePromptLayer.isRefusal(longNarrative));
         String initialBody = "真正的成果正文。".repeat(80);
